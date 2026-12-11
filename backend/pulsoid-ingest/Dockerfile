@@ -22,7 +22,7 @@ RUN cargo build --release -p pulsoid-ingest
 FROM debian:trixie-slim
 
 RUN apt-get update \
- && apt-get install -y ca-certificates \
+ && apt-get install -y ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 app \
  && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin app
@@ -30,5 +30,8 @@ RUN apt-get update \
 COPY --from=builder /app/target/release/pulsoid-ingest /usr/local/bin/pulsoid-ingest
 
 USER app:app
+
+# Internal admin listener (/metrics, /healthz). Never published.
+EXPOSE 9090
 
 CMD ["pulsoid-ingest"]

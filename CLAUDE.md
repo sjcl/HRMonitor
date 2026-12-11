@@ -9,7 +9,8 @@ backend/
   common/             共有 crate (NATS メッセージ型, TokenEncryption, PulsoidOAuthConfig / DiscordOAuthConfig,
                       jwt feature で Claims/JwtVerifier/JwtSigner, web feature で auth/access/error/origin,
                       redis-conn feature で redis_conn (ConnectionManager 構築 — 再接続/タイムアウト設定の一元管理),
-                      ingest feature で ingest (心拍書き込みパイプライン: DB → latest_bpm CAS → hr.received))
+                      ingest feature で ingest (心拍書き込みパイプライン: DB → latest_bpm CAS → hr.received),
+                      telemetry feature で telemetry (ログ初期化 LOG_FORMAT=json|pretty, Prometheus recorder, :9090 管理リスナー))
   api-backend/        Rust (axum + sqlx + Redis + NATS) HTTP API + 認証 — ポート 3001
   ws-gateway/         Rust (axum ws) WebSocket 配信専用 — ポート 3002
   pulsoid-ingest/     Pulsoid WS ingest サービス (NATS)
@@ -135,6 +136,11 @@ docker compose up --build
 
 ## アーキテクチャ要点
 
+- 可観測性: 4 サービスとも `common::telemetry` でログ初期化 (`LOG_FORMAT=json` で JSON)。`/metrics` と `/healthz` は
+  **内部専用の `:9090`** (Compose は `expose` のみ、nginx はルーティングしない)。api-backend は `X-Request-Id`
+  (nginx が `$request_id` を付与、無ければ UUID) を span に載せ全ログに付与し、レスポンスにも返す。
+  メトリクスのラベル値は固定文字列のみ (ユーザー ID・生パス禁止。route は `MatchedPath`)。一覧は docs/architecture.md「可観測性」
+
 - 認証: Rust に集約。Discord OAuth (Authorization Code + PKCE S256) → Ed25519 JWT + Redis リフレッシュセッション
   - アクセス JWT: 30 分、`__Host-hrmonitor_session`。**検証はローカル署名検証のみで DB/Redis を参照しない**
   - リフレッシュ: 30 日、`__Host-hrmonitor_refresh`、値は `{sid}.{secret}`。Redis には HMAC のみ保存
@@ -188,6 +194,7 @@ docker compose up --build
 - [x] Auth: nginx /api/auth/ を backend へルーティング + セキュリティヘッダ
 - [x] Frontend: Next.js → Vite SPA 移行 (本番から Node.js を排除)
 - [x] Ingest: 書き込みパイプラインを `common::ingest` に共通化 + 自前クライアント API (`ingest_tokens`, `/settings` で発行・失効)
+- [x] 可観測性: 構造化ログ (`LOG_FORMAT`)、リクエスト ID、`:9090/metrics`、pulsoid-ingest / refresher の Healthcheck
 - [ ] Cloudflare Access: `/api/ingest/*` 用ルール (Bypass + WAF、または Service Token) — ダッシュボードで設定 (docs/architecture.md)
 - [ ] README.md 更新
 - [ ] E2E テスト (実際の Pulsoid トークンで動作確認)

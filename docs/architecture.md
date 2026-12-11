@@ -236,6 +236,52 @@ ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒�
 | `auth:rotation:v1:{sid}` | 直近発行 secret の AEAD 暗号文 | 10 秒 |
 | `auth:oauth:discord:v1:{state}` | OAuth チケット (JSON) | 5 分 |
 
+## 可観測性
+
+### ログ
+
+- 4 サービス (api-backend / ws-gateway / pulsoid-ingest / pulsoid-refresher) は `common::telemetry::init_tracing` で初期化する。
+  `LOG_FORMAT=json` で 1 行 1 JSON (本番のログ収集向け)、未指定または `pretty` で従来の人間向け表示。それ以外の値は起動時 panic。
+  フィルタは従来どおり `RUST_LOG` が優先。
+- api-backend はリクエストごとに `http` span (`request_id`, `method`, `route`) を張り、その中のログすべてに `request_id` が付く。
+  - nginx が `X-Request-Id: $request_id` を付けて (クライアント指定値は上書き) プロキシするので、nginx と backend のログを突き合わせられる。
+  - nginx を経由しない場合は受け取った `X-Request-Id` を引き継ぐが、`[A-Za-z0-9._-]{1,128}` 以外は捨てて UUID v4 を振り直す (ログ汚染対策)。
+  - レスポンスにも `X-Request-Id` を返す (ユーザーからの不具合報告に添えてもらえる)。
+
+### メトリクス (`/metrics`)
+
+- 各サービスは**内部専用の管理リスナー `:9090`** で `/metrics` (Prometheus text) と `/healthz` を提供する。
+  Compose では `expose` のみ (`ports` なし)、nginx はこのポートにルーティングしないので、公開経路から到達する手段はない。
+  4 サービスとも同じポート・同じパスなので scrape 設定も 1 種類で済む。`ADMIN_ADDR` で bind 先を変更可 (開発時に同一ホストで複数起動する場合)。
+- ラベル値はすべて固定文字列。ユーザー ID・生パス・エラーメッセージはラベルにしない (カーディナリティと情報漏洩の両対策)。
+
+| サービス | メトリクス | 型 | ラベル |
+|---|---|---|---|
+| api-backend | `http_requests_total` | counter | `method`, `route` (`MatchedPath`、未マッチは `unmatched`), `status` |
+| api-backend | `http_request_duration_seconds` | histogram | `method`, `route` |
+| api-backend | `ingest_samples_total` | counter (サンプル数) | `source="http"`, `outcome` = `accepted` / `stale` / `superseded` / `latest_error` / `db_error` |
+| api-backend | `ingest_auth_failures_total` | counter | `reason` = `missing` / `invalid` / `revoked` / `expired` |
+| ws-gateway | `ws_active_connections` | gauge | `endpoint` = `me` / `users` / `groups` |
+| ws-gateway | `ws_hub_watched_users` | gauge | — (`HrHub` のマップサイズ) |
+| ws-gateway | `ws_connections_rejected_total` | counter | `reason` = `rate_limit_429` / `auth` / `origin` / `forbidden` |
+| ws-gateway | `ws_disconnects_total` | counter | `endpoint`, `reason` = `client_close` / `shutdown` / `token_expired_4401` / `perm_revoked_4403` / `idle_timeout` / `write_timeout` / `error` |
+| ws-gateway | `ws_broadcast_lagged_total` / `ws_broadcast_lagged_messages_total` | counter | `channel` = `hr` / `perm` (発生回数 / 欠落件数) |
+| pulsoid-ingest | `pulsoid_workers_active` | gauge | — |
+| pulsoid-ingest | `pulsoid_ws_connected` | gauge | — (Pulsoid WS が接続中のワーカー数) |
+| pulsoid-ingest | `pulsoid_disconnects_total` | counter | `reason` = `server_close` / `read_error` / `stream_ended` / `idle_timeout` / `ping_failed` / `ping_timed_out` |
+| pulsoid-ingest | `pulsoid_connect_failures_total` | counter | — |
+| pulsoid-ingest | `pulsoid_samples_received_total` | counter | — |
+| pulsoid-refresher | `pulsoid_token_refreshes_total` | counter | `outcome` = `ok` / `skipped` / `retryable_err` / `terminal_err` |
+
+- ws-gateway の拒否理由は、Origin 検証・認証の各ガードを「内側でスタンプ、外側でスタンプ無しのエラーを数える」層で挟んで判定する
+  (Origin の 403 とハンドラの閲覧権限 403 をステータスだけでは区別できないため)。
+- `ws_disconnects_total` は接続ごとのドロップガードで数えるので、早期 return やパニックでも漏れない (理由未設定なら `error`)。
+
+### Healthcheck
+
+- api-backend / ws-gateway は従来どおり公開ポートの `/healthz`。pulsoid-ingest / pulsoid-refresher には HTTP リスナーが無かったので、
+  `:9090/healthz` を Compose の `healthcheck` に使う。いずれも liveness のみ (依存先の再接続中に unhealthy にしてもリスタートを招くだけ)。
+
 ## キャッシュとセキュリティヘッダ (nginx)
 
 - `/assets/*` — Vite のハッシュ付き成果物なので `immutable`、365 日。

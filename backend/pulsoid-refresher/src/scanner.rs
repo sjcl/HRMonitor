@@ -100,6 +100,8 @@ pub async fn scan_and_refresh_once(
     }
 
     while let Some(outcome) = in_flight.next().await {
+        metrics::counter!("pulsoid_token_refreshes_total", "outcome" => outcome.as_label())
+            .increment(1);
         match outcome {
             RefreshOutcome::Refreshed => refreshed += 1,
             RefreshOutcome::Skipped => skipped += 1,

@@ -4,20 +4,20 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-common = { path = "../common", features = ["web", "signal", "redis-conn"] }
+common = { path = "../common", features = ["web", "signal", "redis-conn", "telemetry"] }
 axum = { version = "0.8.8", features = ["ws"] }
 tokio = { version = "1.51.1", features = ["full"] }
 sqlx = { version = "0.9.0", features = ["runtime-tokio", "postgres"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 async-nats = "0.53.0"
 futures-util = "0.3.32"
 redis = { version = "1.5", features = ["tokio-comp", "aio", "connection-manager"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = "0.7.18"
 url = "2.5.4"
+metrics = "0.25.1"
 
 [dev-dependencies]
 # `start_paused = true` in the keepalive tests needs tokio's test clock.
@@ -25,3 +25,5 @@ tokio = { version = "1.51.1", features = ["test-util"] }
 # In-memory Stream/Sink pair standing in for a WebSocket in those tests.
 futures-channel = { version = "0.3", features = ["sink"] }
 reqwest = "0.13.2"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
+tower = { version = "0.5.3", features = ["util"] }

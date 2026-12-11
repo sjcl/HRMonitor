@@ -10,6 +10,7 @@ pub mod handlers;
 pub mod keygen;
 pub mod models;
 pub mod sessions;
+pub mod telemetry;
 pub mod validation;
 
 use common::signal::{shutdown_signal, spawn_critical_task};
@@ -20,6 +21,7 @@ use axum::middleware;
 use axum::routing::get;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 use common::auth::{AuthConfig, AuthContext};
 use common::discord_oauth::DiscordOAuthConfig;
@@ -135,12 +137,19 @@ pub async fn run() {
         _ => {}
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "api_backend=info".parse().unwrap()),
-        )
-        .init();
+    // No `tower_http` here: access logs are nginx's job, and TraceLayer's own
+    // per-request events are DEBUG anyway. The request span that carries
+    // `request_id` is created in `api_backend::telemetry`, so `api_backend=info`
+    // (also what Compose sets in RUST_LOG) is enough for correlation.
+    common::telemetry::init_tracing("api_backend=info");
+    let metrics_handle = common::telemetry::install_metrics_recorder();
+
+    // One token for both listeners: the public API and the internal admin
+    // listener (`/metrics`, `/healthz` on :9090, never routed by nginx).
+    let shutdown = CancellationToken::new();
+    let admin =
+        common::telemetry::serve_admin(metrics_handle, shutdown.clone().cancelled_owned()).await;
+    let admin_task = tokio::spawn(admin);
 
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://hrmonitor:hrmonitor@localhost:5432/hrmonitor".into());
@@ -377,7 +386,7 @@ pub async fn run() {
         axum::routing::post(handlers::ingest::ingest_heart_rates),
     );
 
-    let app = compose_app(state, browser_routes, ingest_routes);
+    let app = telemetry::with_observability(compose_app(state, browser_routes, ingest_routes));
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3001")
         .await
@@ -386,11 +395,19 @@ pub async fn run() {
     tracing::info!("Server listening on 0.0.0.0:3001");
 
     let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            shutdown_signal().await;
-            tracing::info!("Received shutdown signal");
+        .with_graceful_shutdown({
+            let shutdown = shutdown.clone();
+            async move {
+                shutdown_signal().await;
+                tracing::info!("Received shutdown signal");
+                shutdown.cancel();
+            }
         })
         .await;
+
+    // Ends the admin listener too; a scrape mid-shutdown just misses.
+    shutdown.cancel();
+    let _ = admin_task.await;
 
     if let Err(e) = serve_result {
         tracing::error!("Server error: {e}");

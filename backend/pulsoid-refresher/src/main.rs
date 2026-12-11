@@ -31,12 +31,8 @@ const SCAN_INTERVAL_SECS: u64 = 60;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "pulsoid_refresher=info".parse().unwrap()),
-        )
-        .init();
+    common::telemetry::init_tracing("pulsoid_refresher=info");
+    let metrics_handle = common::telemetry::install_metrics_recorder();
 
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://hrmonitor:hrmonitor@localhost:5432/hrmonitor".into());
@@ -87,6 +83,18 @@ async fn main() {
     let oauth = PulsoidOAuthConfig::from_env_for_refresh();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // Internal-only `/metrics` + `/healthz` on :9090, stopped by the same
+    // shutdown flag as the scan loop.
+    let admin = common::telemetry::serve_admin(metrics_handle, {
+        let mut rx = shutdown_rx.clone();
+        async move {
+            // Err = sender dropped, which the loop below treats as fatal anyway.
+            let _ = rx.wait_for(|&v| v).await;
+        }
+    })
+    .await;
+    let admin_task = tokio::spawn(admin);
     // Detached task: sets the shutdown flag when SIGTERM/SIGINT arrives.
     // Cleaned up automatically when the tokio runtime drops at end of main.
     tokio::spawn(async move {
@@ -152,5 +160,6 @@ async fn main() {
     }
 
     nats.flush().await.ok();
+    let _ = admin_task.await;
     tracing::info!("pulsoid-refresher shut down gracefully");
 }
