@@ -49,7 +49,7 @@ async fn db() -> Option<sqlx::PgPool> {
 
 async fn create_user(db: &sqlx::PgPool) -> String {
     sqlx::query_scalar(
-        "INSERT INTO users (id, name, timezone)
+        "INSERT INTO users (id, display_name, timezone)
          VALUES ('test-daily-' || gen_random_uuid()::text, 'daily stats test', $1)
          RETURNING id",
     )
