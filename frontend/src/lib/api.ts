@@ -130,6 +130,45 @@ export function deletePulsoidToken() {
   });
 }
 
+// --- Ingest tokens (self-hosted heart-rate clients) ---
+
+export interface IngestTokenItem {
+  id: string;
+  name: string;
+  /** First characters of the token (`hrm_` + 8), safe to display. */
+  token_prefix: string;
+  created_at: number;
+  last_used_at: number | null;
+  /** `null`: never expires. */
+  expires_at: number | null;
+}
+
+export interface CreateIngestTokenResponse extends IngestTokenItem {
+  /** The raw token. Returned by the create call only, never again. */
+  token: string;
+}
+
+export function listIngestTokens() {
+  return fetchJson<IngestTokenItem[]>(`/api/users/me/ingest-tokens`);
+}
+
+export function createIngestToken(data: {
+  name: string;
+  expires_in_days: number | null;
+}) {
+  return fetchJson<CreateIngestTokenResponse>(
+    `/api/users/me/ingest-tokens`,
+    jsonBody("POST", data),
+  );
+}
+
+export function revokeIngestToken(id: string) {
+  return fetchJson<void>(
+    `/api/users/me/ingest-tokens/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+}
+
 export interface DailyStats {
   day: string;
   avg_bpm: number;
