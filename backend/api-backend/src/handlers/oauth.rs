@@ -13,28 +13,20 @@ use common::auth::AuthenticatedUser;
 
 use crate::AppState;
 
-// --- ReturnTo enum (open redirect prevention) ---
+// --- return_to allowlist (open redirect prevention) ---
 
-#[derive(Debug, Clone, Copy)]
-enum ReturnTo {
-    Settings,
-    Dashboard,
-}
+/// Where the Pulsoid OAuth flow may send the browser back to. Anything not
+/// listed falls back to [`DEFAULT_RETURN_TO`], so a stored or submitted value
+/// can never become an arbitrary redirect target.
+const RETURN_TO_ALLOWLIST: &[&str] = &[DEFAULT_RETURN_TO];
+const DEFAULT_RETURN_TO: &str = "/settings";
 
-impl ReturnTo {
-    fn from_str(s: &str) -> Self {
-        match s {
-            "/dashboard" => ReturnTo::Dashboard,
-            _ => ReturnTo::Settings,
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            ReturnTo::Settings => "/settings",
-            ReturnTo::Dashboard => "/dashboard",
-        }
-    }
+fn allowed_return_to(s: &str) -> &'static str {
+    RETURN_TO_ALLOWLIST
+        .iter()
+        .copied()
+        .find(|p| *p == s)
+        .unwrap_or(DEFAULT_RETURN_TO)
 }
 
 // --- Request / Response types ---
@@ -64,7 +56,7 @@ pub async fn create_connect(
     Json(body): Json<CreateConnectRequest>,
 ) -> Result<Json<CreateConnectResponse>, AppError> {
     let user_id = &auth_user.id;
-    let return_to = ReturnTo::from_str(body.return_to.as_deref().unwrap_or("/settings"));
+    let return_to = allowed_return_to(body.return_to.as_deref().unwrap_or(DEFAULT_RETURN_TO));
 
     // Invalidate existing unused tickets for this user+provider
     sqlx::query(
@@ -84,7 +76,7 @@ pub async fn create_connect(
     )
     .bind(user_id)
     .bind(&state_value)
-    .bind(return_to.as_str())
+    .bind(return_to)
     .fetch_one(&state.db)
     .await?;
 
@@ -173,7 +165,7 @@ pub async fn callback(
     };
 
     let user_id = &auth_user.id;
-    let return_to = ReturnTo::from_str(&return_to_str).as_str();
+    let return_to = allowed_return_to(&return_to_str);
 
     // 3. Error from Pulsoid (user denied)
     if params.error.is_some() {
@@ -262,4 +254,27 @@ pub async fn callback(
 
     tracing::info!(user_id = %user_id, revision, "Pulsoid authorized successfully");
     Redirect::to(&format!("{return_to}?pulsoid=authorized")).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn return_to_keeps_allowlisted_path() {
+        assert_eq!(allowed_return_to("/settings"), "/settings");
+    }
+
+    #[test]
+    fn return_to_falls_back_for_anything_else() {
+        for s in [
+            "",
+            "/dashboard",
+            "https://evil.example/",
+            "//evil.example",
+            "/settings/../x",
+        ] {
+            assert_eq!(allowed_return_to(s), DEFAULT_RETURN_TO, "{s}");
+        }
+    }
 }

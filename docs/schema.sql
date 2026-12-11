@@ -102,7 +102,7 @@ GROUP BY user_id, bucket;
 CREATE TABLE groups (
     id            TEXT PRIMARY KEY DEFAULT gen_random_uuid()::TEXT,
     name          TEXT,
-    -- 'group':  members may invite. 'group+': owner only.
+    -- 'group':  owner only may invite. 'group+': any active member may invite.
     invite_policy TEXT NOT NULL DEFAULT 'group'
         CHECK (invite_policy IN ('group', 'group+')),
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
