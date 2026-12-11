@@ -153,6 +153,39 @@ fn parse_group_raw_period(s: &str) -> Result<i64, AppError> {
     Ok(seconds)
 }
 
+/// `$1` = user id, `$2` = `YYYY-MM-DD` in that user's timezone. Public so
+/// the equivalence with the raw-table aggregation can be tested against a
+/// real database (`tests/daily_stats.rs`).
+pub const DAILY_STATS_SQL: &str = "WITH tz AS (SELECT timezone FROM users WHERE id = $1)
+         SELECT
+             $2::date::text AS day,
+             ROUND(
+                 SUM(ROUND((m.avg_bpm * m.sample_count)::numeric)) / SUM(m.sample_count),
+                 1
+             )::FLOAT8 AS avg_bpm,
+             MIN(m.min_bpm) AS min_bpm,
+             MAX(m.max_bpm) AS max_bpm,
+             SUM(m.sample_count)::BIGINT AS count
+         FROM heart_rate_1m m, tz
+         WHERE m.user_id = $1
+           AND m.bucket >= ($2::date::timestamp AT TIME ZONE tz.timezone)
+           AND m.bucket <  (($2::date + INTERVAL '1 day')::timestamp AT TIME ZONE tz.timezone)
+         HAVING COUNT(*) > 0";
+
+/// One day's summary, read from the `heart_rate_1m` continuous aggregate:
+/// at most 1,440 rows a day instead of up to 86,400 raw rows (and no
+/// decompression of raw chunks for days older than a week).
+///
+/// Exactly equal to aggregating the raw rows:
+/// * `heart_rate_1m.avg_bpm` is an unrounded `FLOAT8` of integer bpm, so
+///   `ROUND(avg_bpm * sample_count)` recovers each minute's integer sum
+///   (float error is many orders of magnitude below 0.5). Summing those in
+///   `numeric` and dividing once gives the same value, and the same rounding
+///   at .x5 boundaries, as `ROUND(AVG(bpm)::numeric, 1)` over the raw rows.
+/// * Minute buckets never straddle a day boundary: every current UTC offset
+///   is a whole number of minutes.
+/// * The view has real-time aggregation on (`materialized_only = false`), so
+///   today's not-yet-materialized minutes are included.
 pub async fn daily_stats(
     State(state): State<Arc<AppState>>,
     ViewableUserId(user_id): ViewableUserId,
@@ -160,25 +193,13 @@ pub async fn daily_stats(
 ) -> Result<Json<Option<DailyStatsResponse>>, AppError> {
     parse_date(&params.date)?;
 
-    let record: Option<DailyStatsResponse> = sqlx::query_as(
-        "WITH tz AS (SELECT timezone FROM users WHERE id = $1)
-         SELECT
-             (time_bucket(INTERVAL '1 day', r.recorded_at, timezone => tz.timezone)
-                 AT TIME ZONE tz.timezone)::date::text AS day,
-             ROUND(AVG(r.bpm)::numeric, 1)::FLOAT8 AS avg_bpm,
-             MIN(r.bpm) AS min_bpm,
-             MAX(r.bpm) AS max_bpm,
-             COUNT(*)::BIGINT AS count
-         FROM heart_rate_records r, tz
-         WHERE r.user_id = $1
-           AND r.recorded_at >= ($2::date::timestamp AT TIME ZONE tz.timezone)
-           AND r.recorded_at <  (($2::date + INTERVAL '1 day')::timestamp AT TIME ZONE tz.timezone)
-         GROUP BY 1",
-    )
-    .bind(&user_id)
-    .bind(&params.date)
-    .fetch_optional(&state.db)
-    .await?;
+    // No GROUP BY: one aggregate row, dropped by HAVING when the day is empty
+    // (or the user does not exist), so "no data" stays `null` as before.
+    let record: Option<DailyStatsResponse> = sqlx::query_as(DAILY_STATS_SQL)
+        .bind(&user_id)
+        .bind(&params.date)
+        .fetch_optional(&state.db)
+        .await?;
 
     Ok(Json(record))
 }

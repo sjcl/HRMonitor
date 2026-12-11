@@ -182,16 +182,34 @@ ingest を Origin 検証から外してよいのは、`require_ingest_token` が
 ## リアルタイムデータフロー
 
 ```
-Pulsoid WS → pulsoid-ingest → TimescaleDB 保存
-                            → Redis 更新 (latest_bpm:v2:{user_id}, TTL 6h)
-                            → NATS publish (hr.received)
-                                   ↓
-                              ws-gateway → ユーザー別 broadcast (HrHub) → その user を見ている WS クライアントのみ
+Pulsoid WS → pulsoid-ingest ワーカー ─(即時)→ Redis 更新 (latest_bpm:v2:{user_id}, TTL 6h)
+                               │              → NATS publish (hr.received)
+                               │                     ↓
+                               │                ws-gateway → ユーザー別 broadcast (HrHub) → その user を見ている WS クライアントのみ
+                               └─(try_send)→ BatchWriter (全ワーカー共有) ─(500 件 or 5 秒)→ TimescaleDB へ一括 INSERT
 ```
+
+pulsoid-ingest はライブ経路と履歴の永続化を分離している (以前は 1 フレームごとに 1 トランザクションで、ユーザー数 × 1 Hz が
+5 接続のプールに流れていた):
+
+1. フレームをパースしたら、まず `common::ingest::record_live` (latest_bpm CAS → 書き込んだときだけ `hr.received`) を実行する。
+   WS 配信のレイテンシは従来どおり。
+2. 履歴行は `BatchSender::enqueue` (`try_send`、容量 4096) で共有 `BatchWriter` に渡す。チャネルが満杯ならブロックせず捨てて
+   `pulsoid_batch_dropped_total` を加算し警告する (過負荷が続いても警告は 1 回、次のフラッシュ成功で再アーム)。
+   ワーカーの読み取りループや Ping/Pong は DB の速度に左右されない。Redis 失敗時も履歴は投入する。
+3. `BatchWriter` はバッファが 500 件に達するか、最古の行から 5 秒経つかの早い方で `insert_samples_multi`
+   (複数ユーザー混在の `UNNEST` 1 クエリ) を実行する。DB エラーは 200ms → 400ms のバックオフで最大 2 回リトライし、
+   それでも失敗したらそのバッチを破棄して `pulsoid_batch_flush_errors_total` を記録する (メモリを無制限に膨らませない)。
+4. 終了時は `shutdown_all()` (全ワーカー停止) → `flush_and_join()` (受付停止 → チャネルを drain → 残りをフラッシュ) の順なので、
+   終了直前の最大 5 秒分の履歴も失わない。
+
+そのため `heart_rate_records` は最大 5 秒程度遅れて反映される (ライブ値と `latest_bpm` は即時)。
 
 pulsoid-ingest の Pulsoid WS ワーカーは接続中、30 秒ごとに WebSocket Ping を送る。Text / Binary / Ping / Pong を 90 秒間ひとつも受信しなければ transport がサイレントに停止したとみなし、接続を捨てて既存の再接続経路 (状態を `pending` に戻してバックオフ後に再接続) へ合流する。これは terminal な `error` ではないので再認可は不要。Pong が返らないこと単独では切断しない — 心拍 Text が流れていれば接続は維持され、逆にセンサーが offline でも Pong が届く限り維持される。
 
-自前クライアントの `POST /api/ingest/heart-rates` (api-backend) も同じ書き込み関数 `common::ingest::record_samples` を通る:
+自前クライアントの `POST /api/ingest/heart-rates` (api-backend) は一括版の `common::ingest::record_samples` を通る
+(クライアントのリクエスト自体がバッチで、履歴が保存されたかを応答で知る必要があるため同期書き込みのまま)。
+最新値の判定 (2〜4) は pulsoid-ingest と同じ `record_live` なので、staleness / 巻き戻り防止のルールは 1 か所:
 
 1. 全サンプルを `UNNEST` で 1 クエリにまとめて `heart_rate_records` へ INSERT (失敗したら何も保存されずエラー)。
 2. バッチ中で `recorded_at` が最大のサンプルだけを最新値の候補にする。`latest_bpm_ttl_secs` で 6 時間以上前なら最新値を更新しない。
@@ -218,6 +236,20 @@ WebSocket はアップグレード時に一度だけ認証されるため、ト�
 ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒間何も届かなければ (Pong 含む) 切断する。1 ユーザーの同時接続数は `WS_MAX_CONNECTIONS_PER_USER` (既定 10) で制限し、超過時はアップグレード前に 429 を返す。
 
 ブラウザは失敗した WebSocket アップグレードのステータスや本文を読めないため、SPA は接続前に `GET /api/auth/session` でトークンの鮮度を確認する。
+
+## 日別統計と `heart_rate_1m`
+
+`GET /api/users/{id}/heart-rates/daily-stats` は生の `heart_rate_records` (1 日最大 86,400 行、7 日超は圧縮チャンクの展開が必要) ではなく、
+連続集約 `heart_rate_1m` (1 日最大 1,440 行) から計算する。
+
+- `heart_rate_1m.avg_bpm` は丸めていない `FLOAT8` なので、`ROUND(avg_bpm * sample_count)` で各分の整数合計を正確に復元できる。
+  それを `numeric` で合計して 1 回だけ割るので、`.x5` の丸めも含めて生データの `ROUND(AVG(bpm)::numeric, 1)` と完全に一致する
+  (`api-backend/tests/daily_stats.rs` が実 DB で検証)。
+- 現行の UTC オフセットはすべて分単位なので、分バケットが日付境界をまたぐことはない。
+- `materialized_only = false` なので当日の未マテリアライズ分も含まれる。
+- 連続集約のリフレッシュポリシーは `start_offset => 25 hours`。ingest API は 24 時間前までのバックフィルを受け付けるので、
+  旧設定 (5 分) のままだとマテリアライズ済みの分への遅延 INSERT が集約に反映されず、日別統計が生データとずれる。
+  リフレッシュは無効化された範囲だけを再計算し、ライブの行はウォーターマークより先に入るので無効化を生まない。
 
 ## NATS サブジェクト
 
@@ -271,6 +303,10 @@ ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒�
 | pulsoid-ingest | `pulsoid_disconnects_total` | counter | `reason` = `server_close` / `read_error` / `stream_ended` / `idle_timeout` / `ping_failed` / `ping_timed_out` |
 | pulsoid-ingest | `pulsoid_connect_failures_total` | counter | — |
 | pulsoid-ingest | `pulsoid_samples_received_total` | counter | — |
+| pulsoid-ingest | `pulsoid_batch_dropped_total` | counter | `reason` = `full` / `closed` |
+| pulsoid-ingest | `pulsoid_batch_flush_errors_total` / `pulsoid_batch_rows_discarded_total` | counter | — (リトライ後に破棄したバッチ数 / 行数) |
+| pulsoid-ingest | `pulsoid_batch_rows_written_total` | counter | — |
+| pulsoid-ingest | `pulsoid_batch_flush_duration_seconds` | histogram | — (リトライ込み) |
 | pulsoid-refresher | `pulsoid_token_refreshes_total` | counter | `outcome` = `ok` / `skipped` / `retryable_err` / `terminal_err` |
 
 - ws-gateway の拒否理由は、Origin 検証・認証の各ガードを「内側でスタンプ、外側でスタンプ無しのエラーを数える」層で挟んで判定する

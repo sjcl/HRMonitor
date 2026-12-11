@@ -1,3 +1,4 @@
+mod batch_writer;
 mod models;
 mod worker;
 mod worker_manager;
@@ -7,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+use batch_writer::{BatchConfig, BatchWriter, PgSink};
 use common::messages::{ConnectionChangeCommand, subjects};
 use common::nats_backoff::{INITIAL_BACKOFF, advance_backoff};
 use common::signal::{shutdown_signal, spawn_critical_task};
@@ -59,8 +61,14 @@ async fn main() {
     // its own afterwards. The only failure left is a malformed URL.
     let redis_conn = common::redis_conn::connect_lazy(&redis_url).expect("Invalid REDIS_URL");
 
+    // One history writer shared by every worker: rows of all users are
+    // inserted together instead of one statement per frame.
+    let (batch_writer, batch_sender) =
+        BatchWriter::spawn(PgSink(pool.clone()), BatchConfig::default());
+
     // Create worker manager and start all active workers
-    let worker_manager = WorkerManager::new(pool, nats.clone(), redis_conn, encryption);
+    let worker_manager =
+        WorkerManager::new(pool, nats.clone(), redis_conn, batch_sender, encryption);
     worker_manager.start_all_active().await;
 
     let wm_events = worker_manager.clone();
@@ -144,8 +152,11 @@ async fn main() {
     shutdown_signal().await;
     tracing::info!("Received shutdown signal");
 
-    // Stop all workers (abort + join each)
+    // Stop all workers (abort + join each), so nothing new is queued...
     worker_manager.shutdown_all().await;
+
+    // ...then write out what is still buffered (up to `max_delay` of history).
+    batch_writer.flush_and_join().await;
 
     // Flush outbound NATS messages
     nats.flush().await.ok();

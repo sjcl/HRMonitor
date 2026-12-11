@@ -57,8 +57,10 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 
 ### Pulsoid Ingest (pulsoid-ingest)
 - Pulsoid WS ワーカー: ユーザーごとに1つ spawned、指数バックオフでリトライ
-- 心拍データ: `common::ingest::record_samples` (DB 書き込み → latest_bpm CAS → NATS `hr.received` publish)。
-  api-backend の ingest API と同じ関数なので、staleness / 巻き戻り防止のルールは 1 か所
+- 心拍データ: ライブ経路と履歴を分離。フレームごとに `common::ingest::record_live` (latest_bpm CAS → NATS `hr.received`) を即時実行し、
+  履歴行は全ワーカー共有の `BatchWriter` (`src/batch_writer.rs`、bounded mpsc 4096、`try_send`) へ。満杯ならドロップ + `pulsoid_batch_dropped_total`。
+  500 件 or 5 秒で `insert_samples_multi` (複数ユーザー 1 クエリ)、DB エラーは 2 回リトライ後に破棄。終了時は `shutdown_all` → `flush_and_join`。
+  最新値の判定は api-backend の ingest API と同じ `record_live` なので、staleness / 巻き戻り防止のルールは 1 か所
 - OAuth token 期限は passive に検知: 期限に近い行への WS 接続を見送り、pulsoid-refresher が `revision` を bump したら自然に世代交代
 - 接続中は 30 秒ごとに WS Ping を送信。Text/Binary/Ping/Pong を 90 秒間まったく受信しなければ半開き接続とみなし、
   既存の再接続経路 (pending + backoff) へ合流する (terminal error にはしない)
@@ -169,7 +171,9 @@ docker compose up --build
   - `PUBLIC_ORIGIN` と完全一致しなければ 403。Origin 欠落も 403 (fail-closed)。CORS レイヤーは無い
   - GET の OAuth コールバックは safe メソッドなので自然に対象外 (CSRF 対策は state + nonce + PKCE が担う)
   - axum 0.8 では**最後に付けた `.layer()` が最外**。Origin 検証を後から付けて認証より先に走らせている
-- 心拍更新フロー: Pulsoid WS / ingest API → `common::ingest` (DB保存 → Redis latest_bpm を「キャッシュより古くなければ」更新 → 更新時のみ NATS publish) → ws-gateway broadcast → 購読クライアントにpush
+- 心拍更新フロー: Pulsoid WS / ingest API → `common::ingest` (Redis latest_bpm を「キャッシュより古くなければ」更新 → 更新時のみ NATS publish。
+  DB 保存は ingest API では同期、pulsoid-ingest では BatchWriter で最大 5 秒遅延) → ws-gateway broadcast → 購読クライアントにpush
+- 日別統計 (`daily-stats`) は `heart_rate_1m` から計算 (生データと完全一致)。集約のリフレッシュ窓は 25 時間 (ingest API の 24h バックフィルを取りこぼさない)
 - DB マイグレーション: 専用 migration crate (docker-compose で service_completed_successfully 依存)
 - 共通 web コード (error / auth / access / origin) は `common` crate の `web` feature 配下。`AppError` / `AuthConfig` / `require_auth` / `AuthContext` / `UserIdParam` / `ensure_can_view_user` / `ensure_active_member` / `OriginContext` を api-backend と ws-gateway が共有利用
 - `common` の feature 分割: `jwt` (検証のみ) と `jwt-issue` (署名)。ws-gateway は前者だけを有効にするため、

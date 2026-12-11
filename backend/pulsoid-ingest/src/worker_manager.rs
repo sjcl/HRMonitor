@@ -6,6 +6,7 @@ use tokio::task::JoinHandle;
 
 use common::token_encryption::TokenEncryption;
 
+use crate::batch_writer::BatchSender;
 use crate::worker::run_worker;
 
 type ReconcileSnapshot = (HashMap<String, i32>, Vec<(String, JoinHandle<()>)>);
@@ -46,6 +47,7 @@ pub struct WorkerManager {
     db: PgPool,
     nats: async_nats::Client,
     redis: redis::aio::ConnectionManager,
+    batch: BatchSender,
     encryption: Arc<TokenEncryption>,
     state: Mutex<HashMap<String, WorkerState>>,
 }
@@ -55,12 +57,14 @@ impl WorkerManager {
         db: PgPool,
         nats: async_nats::Client,
         redis: redis::aio::ConnectionManager,
+        batch: BatchSender,
         encryption: Arc<TokenEncryption>,
     ) -> Arc<Self> {
         Arc::new(Self {
             db,
             nats,
             redis,
+            batch,
             encryption,
             state: Mutex::new(HashMap::new()),
         })
@@ -273,7 +277,10 @@ impl WorkerManager {
         let redis = self.redis.clone();
         let encryption = self.encryption.clone();
         let uid = user_id.to_string();
-        let handle = tokio::spawn(run_worker(db, nats, redis, encryption, uid, revision));
+        let batch = self.batch.clone();
+        let handle = tokio::spawn(run_worker(
+            db, nats, redis, batch, encryption, uid, revision,
+        ));
         WorkerState { handle, revision }
     }
 
