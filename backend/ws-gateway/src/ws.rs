@@ -4,7 +4,7 @@ use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, close_code};
 use axum::extract::{Path, State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use redis::{AsyncCommands, RedisError};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -33,9 +33,13 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// answers our Ping with — for this long is gone (sleeping laptop, dropped
 /// NAT mapping). Three Ping intervals, so two lost Pongs are tolerated.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-/// Upper bound on writing one Ping. A socket whose send buffer is wedged by a
-/// peer that stopped reading must not keep the task alive indefinitely.
-const PING_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on any single write to the client (data, Ping or Close).
+///
+/// A half-open TCP connection (a phone that lost signal) stops draining our
+/// send buffer; once it is full, `send` never completes. Without a bound the
+/// whole socket loop would stall inside that write — including the idle check,
+/// which only runs between writes — and the task would never end.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Periodic re-authorization for sockets that watch someone else. Since
 /// `perm.changed` makes revocation immediate, this is only the safety net for
 /// a lost NATS event.
@@ -218,7 +222,7 @@ async fn handle_single_user_ws(
         match check_single_view(&state, auth_user, &target_user_id).await {
             Reauth::Allowed => {}
             Reauth::Revoked => {
-                let _ = sender.send(permission_revoked_close_frame()).await;
+                send_close(&mut sender, permission_revoked_close_frame()).await;
                 return;
             }
             Reauth::Failed => return,
@@ -256,17 +260,22 @@ async fn handle_single_user_ws(
         tokio::select! {
             biased;
             _ = state.shutdown.cancelled() => {
-                let _ = sender.send(shutdown_close_frame()).await;
+                send_close(&mut sender, shutdown_close_frame()).await;
                 break;
             }
             _ = &mut token_deadline => {
-                let _ = sender.send(token_expired_close_frame()).await;
+                send_close(&mut sender, token_expired_close_frame()).await;
                 break;
             }
-            should_disconnect = poll_receiver_or_ping(
-                &mut receiver, &mut sender, &mut keepalive,
-            ) => {
-                if should_disconnect { break; }
+            // Read and Ping are separate arms so that the Ping write runs in
+            // an arm body, which select! never cancels. Nested inside one
+            // branch future, a Ping still pending when another arm became
+            // ready would be dropped mid-write with its tick already spent.
+            msg = receiver.next() => {
+                if on_client_frame(msg, &mut keepalive) { break; }
+            }
+            _ = keepalive.ping_interval.tick() => {
+                if on_ping_tick(&mut sender, &keepalive).await { break; }
             }
             signal = next_perm_signal(&mut perm_rx) => {
                 if let Some(ref auth_user) = reauth {
@@ -326,7 +335,7 @@ async fn handle_single_user_ws(
             match check_single_view(&state, auth_user, &target_user_id).await {
                 Reauth::Allowed => {}
                 Reauth::Revoked => {
-                    let _ = sender.send(permission_revoked_close_frame()).await;
+                    send_close(&mut sender, permission_revoked_close_frame()).await;
                     break;
                 }
                 // Fail closed, as before: without an answer we cannot keep
@@ -410,7 +419,7 @@ async fn handle_group_ws(
             Ok(m) => m,
             Err(e) => {
                 if Reauth::from_denial(&e) == Reauth::Revoked {
-                    let _ = sender.send(permission_revoked_close_frame()).await;
+                    send_close(&mut sender, permission_revoked_close_frame()).await;
                 }
                 return;
             }
@@ -457,17 +466,22 @@ async fn handle_group_ws(
         tokio::select! {
             biased;
             _ = state.shutdown.cancelled() => {
-                let _ = sender.send(shutdown_close_frame()).await;
+                send_close(&mut sender, shutdown_close_frame()).await;
                 break;
             }
             _ = &mut token_deadline => {
-                let _ = sender.send(token_expired_close_frame()).await;
+                send_close(&mut sender, token_expired_close_frame()).await;
                 break;
             }
-            should_disconnect = poll_receiver_or_ping(
-                &mut receiver, &mut sender, &mut keepalive,
-            ) => {
-                if should_disconnect { break; }
+            // Read and Ping are separate arms so that the Ping write runs in
+            // an arm body, which select! never cancels. Nested inside one
+            // branch future, a Ping still pending when another arm became
+            // ready would be dropped mid-write with its tick already spent.
+            msg = receiver.next() => {
+                if on_client_frame(msg, &mut keepalive) { break; }
+            }
+            _ = keepalive.ping_interval.tick() => {
+                if on_ping_tick(&mut sender, &keepalive).await { break; }
             }
             signal = next_perm_signal(&mut perm_rx) => {
                 resync = match signal {
@@ -534,7 +548,7 @@ async fn handle_group_ws(
             {
                 GroupResync::Continue => {}
                 GroupResync::Revoked => {
-                    let _ = sender.send(permission_revoked_close_frame()).await;
+                    send_close(&mut sender, permission_revoked_close_frame()).await;
                     break;
                 }
                 GroupResync::Disconnect => break,
@@ -652,9 +666,37 @@ async fn make_ws_intervals() -> (Interval, Interval) {
     (reauth, self_heal)
 }
 
-/// Serialize `msg` and send it. Returns `false` iff the socket send failed —
-/// caller should `break` the loop. Returns `true` on success and also on
-/// `serde_json::to_string` failure, preserving the original
+/// Writes one frame, giving up after [`SEND_TIMEOUT`]. Returns `true` only
+/// if the frame was accepted; on `false` the caller must drop the socket.
+async fn send_with_timeout<Si>(sender: &mut Si, msg: Message) -> bool
+where
+    Si: Sink<Message> + Unpin,
+{
+    match tokio::time::timeout(SEND_TIMEOUT, sender.send(msg)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            tracing::debug!(
+                timeout_secs = SEND_TIMEOUT.as_secs(),
+                "WebSocket write timed out; disconnecting"
+            );
+            false
+        }
+    }
+}
+
+/// Best-effort Close frame before the loop ends. Bounded like every other
+/// write: a client that cannot take a Close frame is closed anyway.
+async fn send_close<Si>(sender: &mut Si, frame: Message)
+where
+    Si: Sink<Message> + Unpin,
+{
+    let _ = send_with_timeout(sender, frame).await;
+}
+
+/// Serialize `msg` and send it. Returns `false` iff the socket send failed or
+/// timed out — caller should `break` the loop. Returns `true` on success and
+/// also on `serde_json::to_string` failure, preserving the original
 /// `if let Ok(json) = … && sender.send(…).is_err() { break }` semantics that
 /// silently skip unsendable messages rather than tearing down the connection.
 async fn send_ws_message<Si>(sender: &mut Si, msg: &WsServerMessage) -> bool
@@ -664,7 +706,7 @@ where
     let Ok(json) = serde_json::to_string(msg) else {
         return true;
     };
-    sender.send(Message::Text(json.into())).await.is_ok()
+    send_with_timeout(sender, Message::Text(json.into())).await
 }
 
 /// Client liveness tracking for one socket.
@@ -686,42 +728,39 @@ impl Keepalive {
     }
 }
 
-/// Reads one client frame or, on the Ping timer, checks liveness and sends a
-/// Ping. Returns `true` when the socket should be closed.
+/// Arm body for `receiver.next()`. Returns `true` when the socket should be
+/// closed.
 ///
 /// Any Text/Binary/Ping/Pong frame counts as activity. Browsers answer our
 /// Ping with a Pong automatically, so a live but silent viewer stays well
-/// inside [`IDLE_TIMEOUT`]; a vanished one is dropped instead of lingering as
-/// a zombie that still costs a hub subscription and periodic DB/Redis work.
-async fn poll_receiver_or_ping<St, Si, E>(
-    receiver: &mut St,
-    sender: &mut Si,
-    keepalive: &mut Keepalive,
-) -> bool
+/// inside [`IDLE_TIMEOUT`].
+fn on_client_frame<E>(msg: Option<Result<Message, E>>, keepalive: &mut Keepalive) -> bool {
+    match msg {
+        Some(Ok(Message::Text(_) | Message::Binary(_) | Message::Ping(_) | Message::Pong(_))) => {
+            keepalive.last_activity = Instant::now();
+            false
+        }
+        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => true,
+    }
+}
+
+/// Arm body for the Ping timer: drops a client that has been silent for
+/// [`IDLE_TIMEOUT`], otherwise sends a Ping. Returns `true` when the socket
+/// should be closed. A vanished client is dropped instead of lingering as a
+/// zombie that still costs a hub subscription and periodic DB/Redis work.
+async fn on_ping_tick<Si>(sender: &mut Si, keepalive: &Keepalive) -> bool
 where
-    St: Stream<Item = Result<Message, E>> + Unpin,
     Si: Sink<Message> + Unpin,
 {
-    tokio::select! {
-        msg = receiver.next() => match msg {
-            Some(Ok(Message::Text(_) | Message::Binary(_) | Message::Ping(_) | Message::Pong(_))) => {
-                keepalive.last_activity = Instant::now();
-                false
-            }
-            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => true,
-        },
-        _ = keepalive.ping_interval.tick() => {
-            let idle = keepalive.last_activity.elapsed();
-            if idle >= IDLE_TIMEOUT {
-                tracing::debug!(idle_secs = idle.as_secs(), "WebSocket client idle; disconnecting");
-                return true;
-            }
-            !matches!(
-                tokio::time::timeout(PING_SEND_TIMEOUT, sender.send(Message::Ping(Default::default()))).await,
-                Ok(Ok(()))
-            )
-        }
+    let idle = keepalive.last_activity.elapsed();
+    if idle >= IDLE_TIMEOUT {
+        tracing::debug!(
+            idle_secs = idle.as_secs(),
+            "WebSocket client idle; disconnecting"
+        );
+        return true;
     }
+    !send_with_timeout(sender, Message::Ping(Default::default())).await
 }
 
 enum PermSignal {
@@ -835,6 +874,7 @@ fn warn_snapshot_error(context: &str, error: &RedisError) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::Stream;
 
     #[test]
     fn shutdown_close_frame_is_1001_going_away() {
@@ -968,6 +1008,69 @@ mod tests {
     type ServerWrite = futures_channel::mpsc::UnboundedSender<Message>;
     type ServerSent = futures_channel::mpsc::UnboundedReceiver<Message>;
 
+    /// One iteration of the keepalive arms exactly as the socket loops
+    /// wire them: read and Ping timer as separate select! arms, each body run
+    /// to completion. Returns `true` when the loop would break.
+    async fn keepalive_step<St, Si>(read: &mut St, write: &mut Si, ka: &mut Keepalive) -> bool
+    where
+        St: Stream<Item = Result<Message, TestErr>> + Unpin,
+        Si: Sink<Message> + Unpin,
+    {
+        tokio::select! {
+            msg = read.next() => on_client_frame(msg, ka),
+            _ = ka.ping_interval.tick() => on_ping_tick(write, ka).await,
+        }
+    }
+
+    /// A sink whose buffer never drains.
+    struct Wedged;
+    impl Sink<Message> for Wedged {
+        type Error = TestErr;
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), TestErr>> {
+            std::task::Poll::Pending
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), TestErr> {
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), TestErr>> {
+            std::task::Poll::Pending
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), TestErr>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_data_write_that_never_completes_times_out() {
+        let started = Instant::now();
+        let msg = WsServerMessage::Update {
+            data: HeartRateReceived {
+                user_id: "u".into(),
+                bpm: 70,
+                recorded_at: 1,
+                received_at: 1,
+            },
+        };
+        assert!(!send_ws_message(&mut Wedged, &msg).await);
+        assert_eq!(started.elapsed(), SEND_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_close_frame_write_that_never_completes_gives_up() {
+        let started = Instant::now();
+        send_close(&mut Wedged, permission_revoked_close_frame()).await;
+        assert_eq!(started.elapsed(), SEND_TIMEOUT);
+    }
+
     fn fake_socket() -> (ClientTx, ServerRead, ServerWrite, ServerSent) {
         let (client_tx, server_read) = futures_channel::mpsc::unbounded();
         let (server_write, server_rx) = futures_channel::mpsc::unbounded();
@@ -983,7 +1086,7 @@ mod tests {
         // Pings at 30s and 60s keep going; the 90s tick finds 90s of silence.
         let mut pings = 0;
         loop {
-            if poll_receiver_or_ping(&mut read, &mut write, &mut ka).await {
+            if keepalive_step(&mut read, &mut write, &mut ka).await {
                 break;
             }
             pings += 1;
@@ -1001,7 +1104,7 @@ mod tests {
         // Answer every Ping with a Pong for five minutes.
         let deadline = Instant::now() + Duration::from_secs(300);
         while Instant::now() < deadline {
-            assert!(!poll_receiver_or_ping(&mut read, &mut write, &mut ka).await);
+            assert!(!keepalive_step(&mut read, &mut write, &mut ka).await);
             if let Ok(Message::Ping(p)) = sent.try_recv() {
                 client_tx.unbounded_send(Ok(Message::Pong(p))).unwrap();
             }
@@ -1022,7 +1125,7 @@ mod tests {
             // ready branch.
             ka.last_activity = Instant::now() - Duration::from_secs(80);
             client_tx.unbounded_send(Ok(frame.clone())).unwrap();
-            assert!(!poll_receiver_or_ping(&mut read, &mut write, &mut ka).await);
+            assert!(!keepalive_step(&mut read, &mut write, &mut ka).await);
             assert!(
                 ka.last_activity.elapsed() < Duration::from_secs(1),
                 "{frame:?} must refresh last_activity"
@@ -1035,10 +1138,10 @@ mod tests {
         let (client_tx, mut read, mut write, _sent) = fake_socket();
         let mut ka = Keepalive::new();
         client_tx.unbounded_send(Ok(Message::Close(None))).unwrap();
-        assert!(poll_receiver_or_ping(&mut read, &mut write, &mut ka).await);
+        assert!(keepalive_step(&mut read, &mut write, &mut ka).await);
 
         drop(client_tx);
-        assert!(poll_receiver_or_ping(&mut read, &mut write, &mut ka).await);
+        assert!(keepalive_step(&mut read, &mut write, &mut ka).await);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1046,43 +1149,16 @@ mod tests {
         let (_client_tx, mut read, mut write, sent) = fake_socket();
         drop(sent); // the peer's side of our writes is gone
         let mut ka = Keepalive::new();
-        assert!(poll_receiver_or_ping(&mut read, &mut write, &mut ka).await);
+        assert!(keepalive_step(&mut read, &mut write, &mut ka).await);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_ping_write_that_never_completes_times_out() {
-        /// A sink whose buffer never drains.
-        struct Wedged;
-        impl Sink<Message> for Wedged {
-            type Error = TestErr;
-            fn poll_ready(
-                self: std::pin::Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Result<(), TestErr>> {
-                std::task::Poll::Pending
-            }
-            fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), TestErr> {
-                Ok(())
-            }
-            fn poll_flush(
-                self: std::pin::Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Result<(), TestErr>> {
-                std::task::Poll::Pending
-            }
-            fn poll_close(
-                self: std::pin::Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Result<(), TestErr>> {
-                std::task::Poll::Pending
-            }
-        }
-
         let (_client_tx, mut read, _write, _sent) = fake_socket();
         let mut ka = Keepalive::new();
         let started = Instant::now();
-        assert!(poll_receiver_or_ping(&mut read, &mut Wedged, &mut ka).await);
-        assert_eq!(started.elapsed(), PING_INTERVAL + PING_SEND_TIMEOUT);
+        assert!(keepalive_step(&mut read, &mut Wedged, &mut ka).await);
+        assert_eq!(started.elapsed(), PING_INTERVAL + SEND_TIMEOUT);
     }
 
     #[test]
