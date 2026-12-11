@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { renderHook } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import {
   CLOSE_PERMISSION_REVOKED,
   CLOSE_TOKEN_EXPIRED,
   closeAction,
+  jitterDelay,
   useUserHeartRateWs,
 } from "./ws";
 import { __resetRefreshStateForTests } from "./http";
@@ -110,7 +111,7 @@ describe("close handling", () => {
     expect(closeAction(1006)).toBe("reconnect");
   });
 
-  async function openSocket() {
+  async function openSocket(onRevoked?: () => void) {
     const expires = Math.floor(Date.now() / 1000) + 900;
     vi.stubGlobal(
       "fetch",
@@ -121,18 +122,20 @@ describe("close handling", () => {
       }),
     );
     vi.stubGlobal("WebSocket", FakeWebSocket);
-    const hook = renderHook(() => useUserHeartRateWs("user-1"));
+    const hook = renderHook(() => useUserHeartRateWs("user-1", { onRevoked }));
     await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
     return hook;
   }
 
-  it("does not reconnect after 4403", async () => {
-    const { unmount } = await openSocket();
+  it("does not reconnect after 4403, and reports it once", async () => {
+    const onRevoked = vi.fn();
+    const { unmount } = await openSocket(onRevoked);
     vi.useFakeTimers();
     try {
       FakeWebSocket.instances[0].onclose?.({ code: CLOSE_PERMISSION_REVOKED });
       await vi.advanceTimersByTimeAsync(60_000);
       expect(FakeWebSocket.instances).toHaveLength(1);
+      expect(onRevoked).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
       unmount();
@@ -150,5 +153,58 @@ describe("close handling", () => {
     }
     await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
     unmount();
+  });
+});
+
+describe("connection status", () => {
+  it("goes connecting → connected → reconnecting → connected", async () => {
+    const expires = Math.floor(Date.now() / 1000) + 900;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ authenticated: true, expires_at: expires }),
+      }),
+    );
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+
+    const { result, unmount } = renderHook(() => useUserHeartRateWs("user-1"));
+    expect(result.current.status).toBe("connecting");
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    act(() => FakeWebSocket.instances[0].onopen?.());
+    expect(result.current.status).toBe("connected");
+
+    act(() => FakeWebSocket.instances[0].onclose?.({ code: 1006 }));
+    expect(result.current.status).toBe("reconnecting");
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2), { timeout: 2000 });
+    act(() => FakeWebSocket.instances[1].onopen?.());
+    expect(result.current.status).toBe("connected");
+    expect(result.current.reconnectCount).toBe(1);
+    unmount();
+  });
+
+  it("reads connecting while there is nothing to connect to", () => {
+    const { result } = renderHook(() => useUserHeartRateWs(null));
+    expect(result.current.status).toBe("connecting");
+  });
+});
+
+describe("jitterDelay", () => {
+  it("spreads the delay over 50%-100% of the backoff", () => {
+    expect(jitterDelay(1000, () => 0)).toBe(500);
+    expect(jitterDelay(1000, () => 0.5)).toBe(750);
+    expect(jitterDelay(1000, () => 0.999999)).toBe(1000);
+    expect(jitterDelay(30000, () => 0)).toBe(15000);
+  });
+
+  it("never exceeds the backoff it was given", () => {
+    for (let i = 0; i < 1000; i++) {
+      const d = jitterDelay(30000);
+      expect(d).toBeGreaterThanOrEqual(15000);
+      expect(d).toBeLessThanOrEqual(30000);
+    }
   });
 });

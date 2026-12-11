@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { ensureFreshToken, redirectToLogin } from "./http";
 
 /**
@@ -87,7 +87,49 @@ async function checkSession(): Promise<SessionStatus> {
 // Shared WebSocket connection hook
 // ---------------------------------------------------------------------------
 
-interface UseWsConnectionOptions {
+/**
+ * Connection state shown to the user.
+ *
+ * - `connecting`: no socket has opened yet for the current path.
+ * - `connected`: the socket is open; updates arrive live.
+ * - `reconnecting`: the socket dropped and a retry is pending or in flight.
+ *
+ * After a 4403 the hook stops for good on that path; the status is left as
+ * it was, since `onRevoked` is expected to take the user off the page.
+ */
+export type WsStatus = "connecting" | "connected" | "reconnecting";
+
+export interface WsHookOptions {
+  /**
+   * Called once when the gateway closes with 4403 (permission revoked).
+   * No reconnect follows. Use it to refetch whatever decides the page's
+   * access so it can switch to its forbidden / not-found view.
+   */
+  onRevoked?: () => void;
+}
+
+export interface WsConnectionState {
+  reconnectCount: number;
+  status: WsStatus;
+}
+
+/** Initial reconnect delay; doubled per failure up to {@link MAX_BACKOFF_MS}. */
+const INITIAL_BACKOFF_MS = 1000;
+const MAX_BACKOFF_MS = 30000;
+
+/**
+ * Spread a reconnect delay over [50%, 100%] of `delay`.
+ *
+ * When ws-gateway restarts every client is dropped in the same instant; with
+ * a fixed backoff they would all come back in the same instant too, each
+ * doing a session check and an upgrade. Randomising the wait spreads that
+ * load out. Never longer than `delay`, so the backoff ceiling still holds.
+ */
+export function jitterDelay(delay: number, random: () => number = Math.random): number {
+  return Math.round(delay * (0.5 + random() * 0.5));
+}
+
+interface UseWsConnectionOptions extends WsHookOptions {
   /** WS path (e.g. "/api/ws/me"). null = don't connect. */
   path: string | null;
   /** Called for each incoming server message. */
@@ -97,15 +139,29 @@ interface UseWsConnectionOptions {
 function useWsConnection({
   path,
   onMessage,
-}: UseWsConnectionOptions): { reconnectCount: number } {
+  onRevoked,
+}: UseWsConnectionOptions): WsConnectionState {
   const [reconnectCount, setReconnectCount] = useState(0);
+  // Tagged with the path it belongs to, so a new path reads as `connecting`
+  // without having to reset state synchronously inside the effect.
+  const [statusState, setStatusState] = useState<{
+    path: string | null;
+    status: WsStatus;
+  }>({ path: null, status: "connecting" });
   const wsRef = useRef<WebSocket | null>(null);
   const hasConnectedRef = useRef(false);
   const wasDisconnectedRef = useRef(false);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const backoffRef = useRef(1000);
+  const backoffRef = useRef(INITIAL_BACKOFF_MS);
+  // Latest callbacks, read by the socket handlers without re-running the
+  // connection effect when a caller passes a new closure. Updated in a layout
+  // effect (not during render) and before any socket event can fire.
   const onMessageRef = useRef(onMessage);
-  onMessageRef.current = onMessage;
+  const onRevokedRef = useRef(onRevoked);
+  useLayoutEffect(() => {
+    onMessageRef.current = onMessage;
+    onRevokedRef.current = onRevoked;
+  });
 
   useEffect(() => {
     if (path === null) return;
@@ -113,13 +169,19 @@ function useWsConnection({
 
     let cancelled = false;
 
+    function setStatus(status: WsStatus) {
+      if (cancelled) return;
+      setStatusState({ path: currentPath, status });
+    }
+
     function scheduleReconnect() {
       if (cancelled) return;
       wasDisconnectedRef.current = true;
-      const delay = backoffRef.current;
+      setStatus("reconnecting");
+      const delay = jitterDelay(backoffRef.current);
       reconnectTimerRef.current = setTimeout(() => {
         reconnectTimerRef.current = null;
-        backoffRef.current = Math.min(backoffRef.current * 2, 30000);
+        backoffRef.current = Math.min(backoffRef.current * 2, MAX_BACKOFF_MS);
         connect();
       }, delay);
     }
@@ -156,7 +218,8 @@ function useWsConnection({
         }
         hasConnectedRef.current = true;
         wasDisconnectedRef.current = false;
-        backoffRef.current = 1000;
+        backoffRef.current = INITIAL_BACKOFF_MS;
+        setStatus("connected");
       };
 
       ws.onmessage = (event) => {
@@ -176,12 +239,13 @@ function useWsConnection({
           case "stop":
             // Access is gone for this path. A new path (e.g. navigating to
             // another user) re-runs this effect and connects afresh.
+            if (!cancelled) onRevokedRef.current?.();
             return;
           case "reconnect-now":
             // Expected every 30 minutes. `connect()` refreshes before
             // reconnecting, and the backoff is reset so the gap is
             // imperceptible.
-            backoffRef.current = 1000;
+            backoffRef.current = INITIAL_BACKOFF_MS;
             break;
           case "reconnect":
             break;
@@ -208,17 +272,17 @@ function useWsConnection({
     };
   }, [path]);
 
-  return { reconnectCount };
+  const status = statusState.path === path ? statusState.status : "connecting";
+  return { reconnectCount, status };
 }
 
 // ---------------------------------------------------------------------------
 // /api/ws/me — own heart rate
 // ---------------------------------------------------------------------------
 
-export function useMyHeartRateWs(): {
-  data: LatestHeartRate | null;
-  reconnectCount: number;
-} {
+export function useMyHeartRateWs(
+  options: WsHookOptions = {},
+): WsConnectionState & { data: LatestHeartRate | null } {
   const [data, setData] = useState<LatestHeartRate | null>(null);
 
   const onMessage = useCallback((msg: ServerMessage) => {
@@ -230,12 +294,13 @@ export function useMyHeartRateWs(): {
     }
   }, []);
 
-  const { reconnectCount } = useWsConnection({
+  const { reconnectCount, status } = useWsConnection({
     path: "/api/ws/me",
     onMessage,
+    onRevoked: options.onRevoked,
   });
 
-  return { data, reconnectCount };
+  return { data, reconnectCount, status };
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +309,8 @@ export function useMyHeartRateWs(): {
 
 export function useUserHeartRateWs(
   userId: string | null,
-): { data: LatestHeartRate | null; reconnectCount: number } {
+  options: WsHookOptions = {},
+): WsConnectionState & { data: LatestHeartRate | null } {
   const [data, setData] = useState<LatestHeartRate | null>(null);
 
   // Reset data when userId changes
@@ -264,9 +330,13 @@ export function useUserHeartRateWs(
   }, []);
 
   const path = userId ? `/api/ws/users/${userId}` : null;
-  const { reconnectCount } = useWsConnection({ path, onMessage });
+  const { reconnectCount, status } = useWsConnection({
+    path,
+    onMessage,
+    onRevoked: options.onRevoked,
+  });
 
-  return { data, reconnectCount };
+  return { data, reconnectCount, status };
 }
 
 // ---------------------------------------------------------------------------
@@ -275,7 +345,8 @@ export function useUserHeartRateWs(
 
 export function useGroupHeartRateWs(
   groupId: string | null,
-): { data: Map<string, LatestHeartRate>; reconnectCount: number } {
+  options: WsHookOptions = {},
+): WsConnectionState & { data: Map<string, LatestHeartRate> } {
   const [data, setData] = useState<Map<string, LatestHeartRate>>(new Map());
 
   // Batch pending updates and flush once per animation frame
@@ -335,7 +406,11 @@ export function useGroupHeartRateWs(
   }, [groupId]);
 
   const path = groupId ? `/api/ws/groups/${groupId}` : null;
-  const { reconnectCount } = useWsConnection({ path, onMessage });
+  const { reconnectCount, status } = useWsConnection({
+    path,
+    onMessage,
+    onRevoked: options.onRevoked,
+  });
 
-  return { data, reconnectCount };
+  return { data, reconnectCount, status };
 }

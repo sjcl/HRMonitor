@@ -1,8 +1,11 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, getHeartRateProfile } from "@/lib/api";
 import { HeartRateChart } from "@/components/heart-rate-chart";
 import { DailyStats } from "@/components/daily-stats";
-import { useUserHeartRateWs } from "@/lib/ws";
+import { useUserHeartRateWs, type LatestHeartRate } from "@/lib/ws";
+import { WsStatusBadge } from "@/components/ws-status-badge";
+import { formatStaleAge, isStale } from "@/lib/freshness";
+import { useNow } from "@/hooks/use-now";
 import { UserAvatar } from "@/components/user-avatar";
 import { useInView } from "@/hooks/use-in-view";
 
@@ -18,7 +21,16 @@ export function UserDetailView({ userId }: { userId: string }) {
   // Only subscribe to WS once the user fetch has succeeded — otherwise a
   // forbidden user detail page would still trigger WS subscription.
   const authorized = status === "success";
-  const { data: latestHr, reconnectCount } = useUserHeartRateWs(authorized ? userId : null);
+  const queryClient = useQueryClient();
+  const {
+    data: latestHr,
+    reconnectCount,
+    status: wsStatus,
+  } = useUserHeartRateWs(authorized ? userId : null, {
+    // The gateway closed with 4403: refetch the profile so the 403 lands
+    // and the page switches to its "非公開" view right away.
+    onRevoked: () => queryClient.invalidateQueries({ queryKey: ["heart-rate-profile", userId] }),
+  });
 
   if (status === "error") {
     const forbidden = error instanceof ApiError && error.status === 403;
@@ -43,20 +55,11 @@ export function UserDetailView({ userId }: { userId: string }) {
       <div className="flex items-center gap-4 mb-6">
         <UserAvatar src={user?.avatar_url} name={user?.display_name ?? ""} size="lg" />
         <h1 className="text-2xl font-bold">{user?.display_name ?? "Loading..."}</h1>
-        {latestHr && (
-          <>
-            <span className="text-3xl font-mono font-bold text-red-400">
-              {latestHr.bpm} BPM
-            </span>
-            <span className="text-sm text-gray-400">
-              {new Date(latestHr.recorded_at * 1000).toLocaleTimeString("ja-JP", {
-                timeZone: user?.timezone,
-                hour: "2-digit",
-                minute: "2-digit",
-                second: "2-digit",
-              })}
-            </span>
-          </>
+        {latestHr && <LatestReading hr={latestHr} timeZone={user?.timezone} />}
+        {authorized && (
+          <span className="ml-auto">
+            <WsStatusBadge status={wsStatus} />
+          </span>
         )}
       </div>
 
@@ -76,5 +79,34 @@ export function UserDetailView({ userId }: { userId: string }) {
         </section>
       )}
     </div>
+  );
+}
+
+/**
+ * The header's current-BPM readout. Once the reading is
+ * 30 s (`STALE_AFTER_SECS`) old it is toned down and labelled with its age, so
+ * a value the sensor stopped sending a while ago is not read as live.
+ */
+function LatestReading({ hr, timeZone }: { hr: LatestHeartRate; timeZone?: string }) {
+  const now = useNow();
+  const stale = isStale(hr.recorded_at, now);
+  return (
+    <>
+      <span
+        className={`text-3xl font-mono font-bold ${stale ? "text-gray-400" : "text-red-400"}`}
+      >
+        {hr.bpm} BPM
+      </span>
+      <span className="text-sm text-gray-400">
+        {stale
+          ? formatStaleAge(hr.recorded_at, now, timeZone)
+          : new Date(hr.recorded_at * 1000).toLocaleTimeString("ja-JP", {
+              timeZone,
+              hour: "2-digit",
+              minute: "2-digit",
+              second: "2-digit",
+            })}
+      </span>
+    </>
   );
 }

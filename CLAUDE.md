@@ -74,7 +74,9 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - `src/lib/http.ts` が唯一の API クライアント。401 → single-flight リフレッシュ → 1 回だけ再試行。
   リフレッシュが 401 のときだけ `/login` へ、5xx / ネットワーク失敗は一時障害として再試行する
 - `useHeartRateWs` 系フックで latest heart rate をリアルタイム受信。接続前に `/api/auth/session` で鮮度を確認し、
-  close code 4401 を受けたらリフレッシュしてから再接続
+  close code 4401 を受けたらリフレッシュしてから再接続。4403 なら再接続せず `onRevoked` (React Query の invalidate) で 403/404 画面へ。
+  再接続はジッター付き指数バックオフ (遅延の 50-100%)。`status` (`connecting` / `connected` / `reconnecting`) を返し `WsStatusBadge` で表示
+- 最新心拍は `recorded_at` から 30 秒以上経つとグレー表示 + 「N分前」/「最終: HH:MM」(`lib/freshness.ts`, `hooks/use-now.ts` は 10 秒刻み)
 - localStorage / sessionStorage は使わない (トークンは HttpOnly Cookie)
 - nginx がすべてのプロキシ (HTTP API, WebSocket, Auth) と SPA 配信を担当
 
