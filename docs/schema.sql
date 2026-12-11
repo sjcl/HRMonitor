@@ -103,6 +103,14 @@ SELECT
 FROM heart_rate_records
 GROUP BY user_id, bucket;
 
+-- Compression (columnstore): chunks older than 7 days, one segment per user.
+ALTER MATERIALIZED VIEW heart_rate_1m SET (
+    timescaledb.enable_columnstore = true,
+    timescaledb.segmentby = 'user_id',
+    timescaledb.orderby = 'bucket DESC'
+);
+CALL add_columnstore_policy('heart_rate_1m', after => INTERVAL '7 days');
+
 -- ---------------------------------------------------------------------------
 -- Sharing groups
 -- ---------------------------------------------------------------------------

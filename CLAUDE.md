@@ -26,7 +26,8 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - DB: TimescaleDB (PostgreSQL)、マイグレーションは専用 migration crate が実行
 - Redis: latest heart rate キャッシュ (`latest_bpm:{user_id}`) + リフレッシュセッション (`auth:session:v1:{sid}`)
 - heart_rate_records は TimescaleDB hypertable (recorded_at でパーティション、1 日 chunk)。7 日経過した chunk は
-  columnstore 圧縮 (segmentby `user_id`, orderby `recorded_at DESC`)。直近 1 週間は非圧縮のまま
+  columnstore 圧縮 (segmentby `user_id`, orderby `recorded_at DESC`)。直近 1 週間は非圧縮のまま。
+  連続集約 `heart_rate_1m` も同様に 7 日経過で圧縮 (segmentby `user_id`, orderby `bucket DESC`)
 - Redis 接続は `common::redis_conn` の `ConnectionManager` (自動再接続)。**Redis 再起動でサービスの再起動は不要**。
   失敗したコマンドは再実行せず呼び出し元に返すので、ローテーションの Lua が盲目的に再適用されることはない
 - NATS publish 専用: `pulsoid.connection.changed` (OAuth callback / manual token PUT/DELETE 時)

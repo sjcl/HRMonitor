@@ -1,5 +1,6 @@
 -- =============================================================================
--- TimescaleDB policies: compress heart_rate_records chunks older than 7 days
+-- TimescaleDB policies: compress chunks older than 7 days
+--   heart_rate_records (raw samples) and heart_rate_1m (minute aggregate)
 -- =============================================================================
 --
 -- Columnstore is TimescaleDB's current name for native compression
@@ -28,6 +29,32 @@ ALTER TABLE heart_rate_records SET (
 
 CALL add_columnstore_policy(
     'heart_rate_records',
+    after => INTERVAL '7 days',
+    if_not_exists => true
+);
+
+-- -----------------------------------------------------------------------------
+-- heart_rate_1m (continuous aggregate)
+-- -----------------------------------------------------------------------------
+--
+-- One row per user per minute, kept forever, read by the minute-stats
+-- endpoints with user_id + bucket range filters: same layout as the raw table.
+--
+-- 7 days is far outside the refresh policy's window (start_offset 5 minutes),
+-- so a refresh never has to rewrite a compressed chunk. The view's chunks are
+-- 10 days wide (TimescaleDB's default: 10x the raw chunk interval), so a chunk
+-- is compressed once its whole range is older than 7 days. Real-time
+-- aggregation (materialized_only = false) only reads past the watermark, which
+-- is always in the newest, uncompressed chunk.
+
+ALTER MATERIALIZED VIEW heart_rate_1m SET (
+    timescaledb.enable_columnstore = true,
+    timescaledb.segmentby = 'user_id',
+    timescaledb.orderby = 'bucket DESC'
+);
+
+CALL add_columnstore_policy(
+    'heart_rate_1m',
     after => INTERVAL '7 days',
     if_not_exists => true
 );
