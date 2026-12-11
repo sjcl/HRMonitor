@@ -8,6 +8,34 @@ import { ensureFreshToken, redirectToLogin } from "./http";
  */
 export const CLOSE_TOKEN_EXPIRED = 4401;
 
+/**
+ * Close code the gateway sends when the viewer lost permission to see this
+ * user or group (visibility set to private, sharing turned off, left or
+ * deleted group). Refreshing the token cannot bring access back, and the
+ * upgrade would only be refused again, so the client stops reconnecting.
+ */
+export const CLOSE_PERMISSION_REVOKED = 4403;
+
+export type CloseAction =
+  /** Reconnect promptly: a fresh token is all that is needed. */
+  | "reconnect-now"
+  /** Reconnect with the usual exponential backoff. */
+  | "reconnect"
+  /** Do not reconnect for this path. */
+  | "stop";
+
+/** What to do after the socket closed with `code`. */
+export function closeAction(code: number): CloseAction {
+  switch (code) {
+    case CLOSE_TOKEN_EXPIRED:
+      return "reconnect-now";
+    case CLOSE_PERMISSION_REVOKED:
+      return "stop";
+    default:
+      return "reconnect";
+  }
+}
+
 export interface LatestHeartRate {
   user_id: string;
   bpm: number;
@@ -144,10 +172,19 @@ function useWsConnection({
       ws.onclose = (event) => {
         if (ws !== wsRef.current) return;
         wsRef.current = null;
-        if (event.code === CLOSE_TOKEN_EXPIRED) {
-          // Expected every 30 minutes. `connect()` refreshes before
-          // reconnecting, and the backoff is reset so the gap is imperceptible.
-          backoffRef.current = 1000;
+        switch (closeAction(event.code)) {
+          case "stop":
+            // Access is gone for this path. A new path (e.g. navigating to
+            // another user) re-runs this effect and connects afresh.
+            return;
+          case "reconnect-now":
+            // Expected every 30 minutes. `connect()` refreshes before
+            // reconnecting, and the backoff is reset so the gap is
+            // imperceptible.
+            backoffRef.current = 1000;
+            break;
+          case "reconnect":
+            break;
         }
         scheduleReconnect();
       };

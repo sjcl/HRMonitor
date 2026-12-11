@@ -1,12 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CLOSE_TOKEN_EXPIRED } from "./ws";
+import { renderHook } from "@testing-library/react";
+import {
+  CLOSE_PERMISSION_REVOKED,
+  CLOSE_TOKEN_EXPIRED,
+  closeAction,
+  useUserHeartRateWs,
+} from "./ws";
 import { __resetRefreshStateForTests } from "./http";
 
 /**
- * The reconnect behaviour these tests describe lives inside `useWsConnection`,
- * which is only reachable through React. Rather than mount a component just to
- * assert on socket plumbing, they pin the contract that the hook and the
- * gateway share: the close code, and the pre-connect freshness check.
+ * Mostly pins the contract the hook and the gateway share: the close codes and
+ * the pre-connect freshness check. The "close handling" block also mounts the
+ * hook, because "stop reconnecting on 4403" is only observable through it.
  */
 
 class FakeWebSocket {
@@ -89,5 +94,61 @@ describe("pre-connect freshness check", () => {
     await ensureFreshToken();
 
     expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/auth/session"]);
+  });
+});
+
+describe("close handling", () => {
+  it("uses the same 4403 close code the gateway sends", () => {
+    expect(CLOSE_PERMISSION_REVOKED).toBe(4403);
+    expect(CLOSE_PERMISSION_REVOKED).not.toBe(CLOSE_TOKEN_EXPIRED);
+  });
+
+  it("stops on 4403, reconnects at once on 4401, backs off otherwise", () => {
+    expect(closeAction(4403)).toBe("stop");
+    expect(closeAction(4401)).toBe("reconnect-now");
+    expect(closeAction(1001)).toBe("reconnect");
+    expect(closeAction(1006)).toBe("reconnect");
+  });
+
+  async function openSocket() {
+    const expires = Math.floor(Date.now() / 1000) + 900;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ authenticated: true, expires_at: expires }),
+      }),
+    );
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const hook = renderHook(() => useUserHeartRateWs("user-1"));
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    return hook;
+  }
+
+  it("does not reconnect after 4403", async () => {
+    const { unmount } = await openSocket();
+    vi.useFakeTimers();
+    try {
+      FakeWebSocket.instances[0].onclose?.({ code: CLOSE_PERMISSION_REVOKED });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      unmount();
+    }
+  });
+
+  it("still reconnects after an ordinary close", async () => {
+    const { unmount } = await openSocket();
+    vi.useFakeTimers();
+    try {
+      FakeWebSocket.instances[0].onclose?.({ code: 1006 });
+      await vi.advanceTimersByTimeAsync(1_000);
+    } finally {
+      vi.useRealTimers();
+    }
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    unmount();
   });
 });
