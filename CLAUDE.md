@@ -8,7 +8,8 @@ Pulsoid WebSocket から心拍数データを収集し、TimescaleDB に保存�
 backend/
   common/             共有 crate (NATS メッセージ型, TokenEncryption, PulsoidOAuthConfig / DiscordOAuthConfig,
                       jwt feature で Claims/JwtVerifier/JwtSigner, web feature で auth/access/error/origin,
-                      redis-conn feature で redis_conn (ConnectionManager 構築 — 再接続/タイムアウト設定の一元管理))
+                      redis-conn feature で redis_conn (ConnectionManager 構築 — 再接続/タイムアウト設定の一元管理),
+                      ingest feature で ingest (心拍書き込みパイプライン: DB → latest_bpm CAS → hr.received))
   api-backend/        Rust (axum + sqlx + Redis + NATS) HTTP API + 認証 — ポート 3001
   ws-gateway/         Rust (axum ws) WebSocket 配信専用 — ポート 3002
   pulsoid-ingest/     Pulsoid WS ingest サービス (NATS)
@@ -30,7 +31,11 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   連続集約 `heart_rate_1m` も同様に 7 日経過で圧縮 (segmentby `user_id`, orderby `bucket DESC`)
 - Redis 接続は `common::redis_conn` の `ConnectionManager` (自動再接続)。**Redis 再起動でサービスの再起動は不要**。
   失敗したコマンドは再実行せず呼び出し元に返すので、ローテーションの Lua が盲目的に再適用されることはない
-- NATS publish 専用: `pulsoid.connection.changed` (OAuth callback / manual token PUT/DELETE 時)
+- NATS publish 専用: `pulsoid.connection.changed` (OAuth callback / manual token PUT/DELETE 時)、
+  `hr.received` (`POST /api/ingest/heart-rates` 経由、`common::ingest` が publish)
+- **自前クライアント ingest**: `POST /api/ingest/heart-rates` は `Authorization: Bearer hrm_...` のみで認証 (Cookie を読まない)。
+  そのため Origin 検証の外に置く。`compose_app` が browser_routes (Origin 検証) と ingest_routes (Bearer + 16 KiB 上限 + no-store)
+  に別々にガードを付けてから merge する。トークンは `ingest_tokens` テーブルに SHA-256 のみ保存、1 ユーザー有効 10 本まで
 - OAuth 初回認可 (code 交換) と manual token PUT は api-backend が担当。token refresh は pulsoid-refresher が所有
 - WebSocket 配信には関与しない (ws-gateway に分離)
 - **認証の所有者**: Discord OAuth (PKCE + nonce 束縛)、Ed25519 JWT 発行、Redis リフレッシュセッションの回転・失効
@@ -47,7 +52,8 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 
 ### Pulsoid Ingest (pulsoid-ingest)
 - Pulsoid WS ワーカー: ユーザーごとに1つ spawned、指数バックオフでリトライ
-- 心拍データ: DB 書き込み → NATS `hr.received` publish
+- 心拍データ: `common::ingest::record_samples` (DB 書き込み → latest_bpm CAS → NATS `hr.received` publish)。
+  api-backend の ingest API と同じ関数なので、staleness / 巻き戻り防止のルールは 1 か所
 - OAuth token 期限は passive に検知: 期限に近い行への WS 接続を見送り、pulsoid-refresher が `revision` を bump したら自然に世代交代
 - 接続中は 30 秒ごとに WS Ping を送信。Text/Binary/Ping/Pong を 90 秒間まったく受信しなければ半開き接続とみなし、
   既存の再接続経路 (pending + backoff) へ合流する (terminal error にはしない)
@@ -116,6 +122,8 @@ docker compose up --build
 - `GET/PUT/DELETE /api/users/me/pulsoid-token`
 - `GET /api/users/{id}/heart-rates?period=`, `GET /api/users/{id}/heart-rates/by-date?date=` (`{id}` に `me` 可)
 - `GET /api/users/{id}/heart-rates/daily-stats?date=`, `GET /api/users/{id}/heart-rates/minute-stats?period=`
+- `GET/POST /api/users/me/ingest-tokens`, `DELETE /api/users/me/ingest-tokens/{id}`
+- `POST /api/ingest/heart-rates` (Bearer `hrm_...` のみ。Origin 検証なし)
 - `WS /api/ws/me`, `WS /api/ws/users/{id}`, `WS /api/ws/groups/{id}`
 
 ## アーキテクチャ要点
@@ -139,7 +147,7 @@ docker compose up --build
   - `add_header` は継承されないため、セキュリティヘッダは `nginx/security-headers.conf` を各 location で include する
 - cloudflared トンネルで nginx を公開
 - サービス間通信: NATS (Core NATS, JetStream 不使用)
-  - `hr.received`: pulsoid-ingest → ws-gateway (心拍データ、WS broadcast 用)
+  - `hr.received`: pulsoid-ingest / api-backend (ingest API) → ws-gateway (心拍データ、WS broadcast 用)
   - `pulsoid.connection.changed`: api-backend / pulsoid-refresher → pulsoid-ingest (トークン変更通知)
 - OAuth token refresh は pulsoid-refresher が DB スキャンで proactive に実行 (NATS 要求経路は廃止)
 - Latest heart rate は WebSocket でリアルタイム配信 (NATS → Redis → broadcast → WS push、ws-gateway 担当)
@@ -147,7 +155,7 @@ docker compose up --build
   - `PUBLIC_ORIGIN` と完全一致しなければ 403。Origin 欠落も 403 (fail-closed)。CORS レイヤーは無い
   - GET の OAuth コールバックは safe メソッドなので自然に対象外 (CSRF 対策は state + nonce + PKCE が担う)
   - axum 0.8 では**最後に付けた `.layer()` が最外**。Origin 検証を後から付けて認証より先に走らせている
-- 心拍更新フロー: Pulsoid WS → DB保存 → pulsoid-ingest Redis 更新 → NATS publish → ws-gateway broadcast → 購読クライアントにpush
+- 心拍更新フロー: Pulsoid WS / ingest API → `common::ingest` (DB保存 → Redis latest_bpm を「キャッシュより古くなければ」更新 → 更新時のみ NATS publish) → ws-gateway broadcast → 購読クライアントにpush
 - DB マイグレーション: 専用 migration crate (docker-compose で service_completed_successfully 依存)
 - 共通 web コード (error / auth / access / origin) は `common` crate の `web` feature 配下。`AppError` / `AuthConfig` / `require_auth` / `AuthContext` / `UserIdParam` / `ensure_can_view_user` / `ensure_active_member` / `OriginContext` を api-backend と ws-gateway が共有利用
 - `common` の feature 分割: `jwt` (検証のみ) と `jwt-issue` (署名)。ws-gateway は前者だけを有効にするため、
@@ -171,5 +179,7 @@ docker compose up --build
 - [x] Auth: ログインページ、ナビバー、ルート保護 (SPA 側は UI 制御のみ)
 - [x] Auth: nginx /api/auth/ を backend へルーティング + セキュリティヘッダ
 - [x] Frontend: Next.js → Vite SPA 移行 (本番から Node.js を排除)
+- [x] Ingest: 書き込みパイプラインを `common::ingest` に共通化 + 自前クライアント API (`ingest_tokens`, `/settings` で発行・失効)
+- [ ] Cloudflare Access: `/api/ingest/*` 用ルール (Bypass + WAF、または Service Token) — ダッシュボードで設定 (docs/architecture.md)
 - [ ] README.md 更新
 - [ ] E2E テスト (実際の Pulsoid トークンで動作確認)

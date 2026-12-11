@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { getSelfUser, updateUser, type HeartRateVisibility } from "../lib/api";
 import { CURRENT_USER_KEY, useCurrentUser } from "../lib/auth";
 import { PulsoidToken } from "../components/pulsoid-token";
+import { IngestTokens } from "../components/ingest-tokens";
 import { TimezoneSelect } from "../components/timezone-select";
 import { useSearchParams } from "react-router";
 import { useState, useEffect } from "react";
@@ -122,6 +123,11 @@ export function SettingsPage() {
       <section className="mb-8">
         <h2 className="text-lg font-semibold mb-3">Pulsoid</h2>
         <PulsoidToken oauthResult={oauthResult} />
+      </section>
+
+      <section className="mb-8">
+        <h2 className="text-lg font-semibold mb-3">Ingest tokens</h2>
+        <IngestTokens />
       </section>
     </div>
   );

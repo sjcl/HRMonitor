@@ -1,6 +1,7 @@
 # API 仕様
 
 すべてのエンドポイントは同一オリジン (`PUBLIC_ORIGIN`) から nginx 経由で提供される。認証は Cookie に載ったアクセス JWT で行い、`Authorization` ヘッダは使わない。
+唯一の例外は [自前クライアントからの心拍送信](#自前クライアントからの心拍送信-ingest) (`/api/ingest/*`) で、こちらは Bearer トークンのみで認証し、Cookie も `Origin` も見ない。
 
 - `{id}` には `me` を指定できる (認証ユーザー自身に解決される)。
 - 状態を変更するメソッド (GET/HEAD/OPTIONS 以外) は `Origin` ヘッダが `PUBLIC_ORIGIN` と完全一致しなければ **403**。ヘッダ欠落も 403。
@@ -118,6 +119,43 @@ WebSocket 接続前の事前確認に使う (失敗したアップグレード�
 `GET /api/users/me/pulsoid-token` は未接続なら **404**。
 
 外部サイトへ遷移するため、SPA は接続開始前にアクセストークンの残り時間を確認し、必要ならリフレッシュしてから遷移する。
+
+## 自前クライアントからの心拍送信 (ingest)
+
+Pulsoid を経由しない自前のクライアント (スマホアプリ、BLE ストラップの横で動くスクリプトなど) から心拍を送るための API。
+書き込みは Pulsoid と同じ共通パイプライン (`common::ingest`) を通るので、履歴・最新値・リアルタイム配信の挙動は同一。
+
+### トークン管理 (ブラウザ / Cookie 認証)
+
+| メソッド | パス | 説明 |
+|---|---|---|
+| `GET` | `/api/users/me/ingest-tokens` | 失効していないトークン一覧 (期限切れを含む) |
+| `POST` | `/api/users/me/ingest-tokens` | 発行。body: `{"name": "...", "expires_in_days": 30}` (`expires_in_days` は省略 / `null` で無期限、1〜365) |
+| `DELETE` | `/api/users/me/ingest-tokens/{id}` | 失効。**204**。既に失効済み・他人のものは **404** |
+
+- 一覧の要素: `id`, `name`, `token_prefix` (`hrm_` + 8 文字、表示用), `created_at`, `last_used_at`, `expires_at` (いずれも Unix 秒、未設定は `null`)。
+- 発行のレスポンスは一覧の要素に `token` (生のトークン) を加えたもの。**生の値はこのレスポンスでしか返らない**。サーバーは SHA-256 のみ保存する。
+- 有効 (未失効かつ期限内) なトークンは 1 ユーザー **10 本**まで。超えると **409**。
+- トークン形式: `hrm_` + base64url(32 バイトの CSPRNG) = 47 文字。
+
+### `POST /api/ingest/heart-rates`
+
+```http
+POST /api/ingest/heart-rates
+Authorization: Bearer hrm_...
+Content-Type: application/json
+
+{"samples": [{"bpm": 72, "recorded_at": 1800000000}, {"bpm": 74}]}
+```
+
+- 認証は `Authorization: Bearer hrm_...` **のみ**。Cookie は読まない。`Origin` の検証は行わない (ブラウザ以外のクライアント向けで、相乗りできる ambient な資格情報が無いため)。
+- `samples` は 1〜60 件。`bpm` は 20〜250。`recorded_at` は Unix 秒で、省略時はサーバーの受信時刻。
+  現在時刻より 30 秒を超えて未来、または 24 時間を超えて過去なら **400**。1 件でも不正ならバッチ全体を拒否する (部分的な保存はしない)。
+- 成功時は **200** `{"accepted": N}`。全サンプルは履歴に保存される。最新値 (`latest_bpm`) とリアルタイム配信はバッチ中で最も新しいサンプルだけが対象で、
+  既にそれより新しい値がキャッシュにあれば更新しない (過去データのバックフィルで現在値が巻き戻らない)。
+- トークンが無い / 不正 / 失効 / 期限切れは **401** (`WWW-Authenticate: Bearer`)。本文が 16 KiB を超えると **413**。nginx のレート制限超過は **429**。
+- 同じサンプルを再送すると履歴は重複する (冪等ではない)。**5xx やネットワークエラー以外では再送しないこと**。
+- `last_used_at` は 5 分に 1 回まで更新される。
 
 ## WebSocket
 

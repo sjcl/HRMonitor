@@ -10,17 +10,14 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::{Bytes, Message, Utf8Bytes};
 
-use common::messages::{HeartRateReceived, subjects};
+use common::ingest::{HeartRateSample, record_samples};
 use common::pulsoid_state::ConnectionState;
-use common::redis_keys::{latest_bpm_key, latest_bpm_ttl_secs, serialize_latest_bpm};
 use common::time::unix_now_secs;
 use common::token_encryption::TokenEncryption;
-use redis::AsyncCommands;
 
 use crate::models::{PulsoidConnectionRow, PulsoidMessage, SOURCE_OAUTH};
 
 const PULSOID_WS_URL: &str = "wss://dev.pulsoid.net/api/v1/data/real_time";
-const HR_RECEIVED_PUBLISH_TIMEOUT: Duration = Duration::from_millis(100);
 /// Worker-side expiry floor: if `token_expires_at` is within this many
 /// seconds of `now()` the worker will NOT attempt a WS connect and will
 /// instead back off until pulsoid-refresher bumps `revision`. This
@@ -535,6 +532,20 @@ async fn handle_message(
     user_id: &str,
     text: &str,
 ) -> Result<(), String> {
+    let now = unix_now_secs();
+    let sample = parse_message(text, now)?;
+    // History, latest_bpm and hr.received are all owned by the shared write
+    // path, so a Pulsoid frame and a self-hosted client's POST obey exactly
+    // the same staleness and ordering rules.
+    record_samples(db, nats, redis, user_id, &[sample], now)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Parse and validate one Pulsoid frame. `measured_at` is in milliseconds;
+/// absent or non-positive falls back to `now`.
+fn parse_message(text: &str, now: i64) -> Result<HeartRateSample, String> {
     let msg: PulsoidMessage =
         serde_json::from_str(text).map_err(|e| format!("Parse error: {e}"))?;
 
@@ -543,104 +554,13 @@ async fn handle_message(
         return Err(format!("BPM {bpm} out of range (20-250)"));
     }
 
-    let now = unix_now_secs();
     let recorded_at = msg
         .measured_at
         .filter(|&t| t > 0)
         .map(|t| t / 1000)
         .unwrap_or(now);
 
-    sqlx::query(
-        "INSERT INTO heart_rate_records (user_id, recorded_at, bpm, received_at) VALUES ($1, to_timestamp($2), $3, to_timestamp($4))"
-    )
-    .bind(user_id)
-    .bind(recorded_at)
-    .bind(bpm)
-    .bind(now)
-    .execute(db)
-    .await
-    .map_err(|e| format!("DB insert error: {e}"))?;
-
-    // Anchor staleness on `recorded_at`, not `now`. A frame whose measurement is
-    // already older than `LATEST_BPM_TTL_SECS` must not become "latest" — the DB
-    // insert above preserves it for history, but we deliberately skip both the
-    // Redis SET and the live broadcast so the snapshot/self-heal path doesn't
-    // resurrect a stale reading. `latest_bpm_ttl_secs` returns `Some(full_ttl)`
-    // for future timestamps (clock skew), so this `None` branch is guaranteed
-    // `now >= recorded_at`.
-    let ttl = match latest_bpm_ttl_secs(now, recorded_at) {
-        Some(t) => t,
-        None => {
-            let age_secs = now - recorded_at;
-            tracing::info!(
-                user_id = %user_id,
-                recorded_at,
-                now,
-                age_secs,
-                "skipping latest_bpm SET and hr.received publish for stale measurement"
-            );
-            return Ok(());
-        }
-    };
-
-    let update = HeartRateReceived {
-        user_id: user_id.to_string(),
-        bpm,
-        recorded_at,
-        received_at: now,
-    };
-
-    // Write to Redis latest_bpm cache with TTL. This is the authoritative
-    // write — api-backend's read_snapshot and WS self-heal read only from
-    // here. If this fails we must skip the NATS publish below: otherwise
-    // connected clients receive the live Update and then get rolled back
-    // to the stale Redis value (or null) on the next self-heal, and new
-    // subscribers never see this reading at all. The DB insert above has
-    // already committed the historical record, so this is a partial
-    // success — the next Pulsoid frame re-establishes live state once
-    // Redis recovers.
-    let key = latest_bpm_key(user_id);
-    let value = serialize_latest_bpm(&update);
-    if let Err(e) = redis.set_ex::<_, _, ()>(&key, &value, ttl).await {
-        return Err(format!(
-            "latest_bpm Redis write failed after DB insert: {e}"
-        ));
-    }
-
-    let payload = match serde_json::to_vec(&update) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(user_id = %user_id, "Failed to serialize hr.received: {e}");
-            return Ok(());
-        }
-    };
-
-    // Best-effort publish. `hr.received` is a live-notification hint only:
-    // history is already in the DB and the latest value is already in Redis.
-    // Dropping this frame is fine; the next Pulsoid frame refreshes live state.
-    match tokio::time::timeout(
-        HR_RECEIVED_PUBLISH_TIMEOUT,
-        nats.publish(subjects::HR_RECEIVED, payload.into()),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            tracing::warn!(
-                user_id = %user_id,
-                "Dropped hr.received publish (best-effort, next frame will refresh live state): {e}"
-            );
-        }
-        Err(_) => {
-            tracing::warn!(
-                user_id = %user_id,
-                timeout_ms = HR_RECEIVED_PUBLISH_TIMEOUT.as_millis(),
-                "Dropped hr.received publish after timeout (best-effort, next frame will refresh live state)"
-            );
-        }
-    }
-
-    Ok(())
+    Ok(HeartRateSample { bpm, recorded_at })
 }
 
 /// Redact any Pulsoid access tokens that may have leaked into an error
@@ -673,6 +593,50 @@ fn redact_all(s: &mut String, prefix: &str) {
         if search_from >= s.len() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn measured_at_milliseconds_become_seconds() {
+        let s = parse_message(
+            r#"{"measured_at":1799999999123,"data":{"heart_rate":72}}"#,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(
+            s,
+            HeartRateSample {
+                bpm: 72,
+                recorded_at: 1_799_999_999
+            }
+        );
+    }
+
+    #[test]
+    fn missing_or_zero_measured_at_falls_back_to_now() {
+        let a = parse_message(r#"{"data":{"heart_rate":72}}"#, NOW).unwrap();
+        let b = parse_message(r#"{"measured_at":0,"data":{"heart_rate":72}}"#, NOW).unwrap();
+        assert_eq!(a.recorded_at, NOW);
+        assert_eq!(b.recorded_at, NOW);
+    }
+
+    #[test]
+    fn out_of_range_bpm_is_rejected() {
+        assert!(parse_message(r#"{"data":{"heart_rate":19}}"#, NOW).is_err());
+        assert!(parse_message(r#"{"data":{"heart_rate":251}}"#, NOW).is_err());
+        assert!(parse_message(r#"{"data":{"heart_rate":20}}"#, NOW).is_ok());
+        assert!(parse_message(r#"{"data":{"heart_rate":250}}"#, NOW).is_ok());
+    }
+
+    #[test]
+    fn malformed_json_is_rejected() {
+        assert!(parse_message("not json", NOW).is_err());
     }
 }
 

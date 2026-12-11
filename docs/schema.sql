@@ -208,3 +208,22 @@ CREATE TABLE connect_requests (
     used_at    TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Bearer tokens for self-hosted heart-rate clients (POST /api/ingest/heart-rates).
+-- Only the SHA-256 hex of the raw token (`hrm_...`) is stored; the raw value is
+-- shown once at creation. Revocation is a soft delete.
+CREATE TABLE ingest_tokens (
+    id           TEXT PRIMARY KEY DEFAULT gen_random_uuid()::TEXT,
+    user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name         TEXT NOT NULL CHECK (char_length(name) BETWEEN 1 AND 50),
+    token_prefix TEXT NOT NULL,
+    token_hash   TEXT NOT NULL UNIQUE,
+    last_used_at TIMESTAMPTZ,
+    expires_at   TIMESTAMPTZ,
+    revoked_at   TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_ingest_tokens_user_active
+    ON ingest_tokens (user_id, created_at)
+    WHERE revoked_at IS NULL;
