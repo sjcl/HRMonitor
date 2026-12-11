@@ -49,15 +49,24 @@ export interface InviteListItem {
   created_at: number;
 }
 
-export interface InviteInfo {
+export interface InviteGroupDetails {
+  group_id: string;
   group_name: string | null;
   group_display_name: string | null;
-  group_id: string;
   inviter_name: string;
   expires_at: number;
+}
+
+/**
+ * `group` is null for invites the caller cannot use (revoked / expired /
+ * usage limit reached / addressed to someone else) unless they are already
+ * an active member: the server discloses nothing about the group then.
+ */
+export interface InviteInfo {
   valid: boolean;
   reason: string | null;
   already_member: boolean;
+  group: InviteGroupDetails | null;
 }
 
 export interface CreateInviteResponse {

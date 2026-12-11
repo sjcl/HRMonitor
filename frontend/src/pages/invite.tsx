@@ -83,16 +83,17 @@ export function InvitePage() {
 
   if (!invite) return null;
 
-  const displayName = invite.group_display_name ?? invite.group_name ?? "グループ";
+  const { group } = invite;
 
-  // Already a member
-  if (invite.already_member) {
+  // Already a member (the server always includes the group for members)
+  if (invite.already_member && group) {
+    const displayName = group.group_display_name ?? group.group_name ?? "グループ";
     return (
       <div className="flex flex-col items-center justify-center min-h-[60vh] gap-4">
         <h1 className="text-2xl font-bold">{displayName}</h1>
         <p className="text-gray-400">既にこのグループに参加しています。</p>
         <Link
-          to={`/groups/${invite.group_id}`}
+          to={`/groups/${group.group_id}`}
           className="bg-blue-600 hover:bg-blue-700 px-6 py-3 rounded-lg font-medium transition-colors"
         >
           グループを開く
@@ -101,8 +102,8 @@ export function InvitePage() {
     );
   }
 
-  // Invalid invite
-  if (!invite.valid) {
+  // Invalid invite: the server returns status only, no group details
+  if (!invite.valid || !group) {
     const reasonText =
       invite.reason === "expired"
         ? "この招待リンクは期限切れです。"
@@ -122,6 +123,8 @@ export function InvitePage() {
     );
   }
 
+  const displayName = group.group_display_name ?? group.group_name ?? "グループ";
+
   // Accept error
   const acceptError = acceptMutation.error as ApiError | null;
   const acceptErrorText = acceptError
@@ -139,10 +142,10 @@ export function InvitePage() {
     <div className="flex flex-col items-center justify-center min-h-[60vh] gap-6">
       <h1 className="text-2xl font-bold">{displayName}</h1>
       <p className="text-gray-400">
-        {invite.inviter_name}さんからの招待です。
+        {group.inviter_name}さんからの招待です。
       </p>
       <p className="text-sm text-gray-500">
-        有効期限: {new Date(invite.expires_at * 1000).toLocaleString()}
+        有効期限: {new Date(group.expires_at * 1000).toLocaleString()}
       </p>
 
       <div className="flex items-center gap-3">

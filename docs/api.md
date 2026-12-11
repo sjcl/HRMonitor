@@ -93,6 +93,10 @@ WebSocket 接続前の事前確認に使う (失敗したアップグレード�
 
 招待トークンは SHA-256 でハッシュ化して保存される。
 
+`GET /api/invites/{token}` は `{valid, reason, already_member, group}` を返す。招待が使えない場合
+(`reason` が `revoked` / `expired` / `usage_limit_reached` / `not_for_you`) は、呼び出し元がそのグループの
+アクティブメンバーでない限り `group` は `null` で、グループ ID・名前・メンバー表示名・招待者名は一切返さない。
+
 ## Pulsoid 連携
 
 | メソッド | パス | 説明 |

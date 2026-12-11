@@ -14,7 +14,7 @@ use crate::AppState;
 use crate::models::{
     AcceptInviteRequest, AcceptInviteResponse, CreateGroupRequest, CreateInviteRequest,
     CreateInviteResponse, GroupDetail, GroupListItem, GroupMemberInfo, GroupMemberPreview,
-    InviteInfo, InviteListItem, UpdateGroupRequest, UpdateMembershipRequest,
+    InviteGroupDetails, InviteInfo, InviteListItem, UpdateGroupRequest, UpdateMembershipRequest,
 };
 
 const VALID_INVITE_POLICIES: &[&str] = &["group", "group+"];
@@ -671,6 +671,18 @@ pub async fn get_invite_info(
     .fetch_one(&state.db)
     .await?;
 
+    // An unusable invite (revoked / expired / exhausted / addressed to someone
+    // else) must not disclose the group: return the status only. Active members
+    // can already see the group, so they still get the details.
+    if !valid && !already_member {
+        return Ok(Json(InviteInfo {
+            valid,
+            reason,
+            already_member,
+            group: None,
+        }));
+    }
+
     // Compute display name
     let members = fetch_active_members(&state.db, &row.group_id).await?;
     let group_display_name = compute_display_name(
@@ -682,14 +694,16 @@ pub async fn get_invite_info(
     );
 
     Ok(Json(InviteInfo {
-        group_name: row.group_name,
-        group_display_name,
-        group_id: row.group_id,
-        inviter_name: row.inviter_name,
-        expires_at: row.expires_at,
         valid,
         reason,
         already_member,
+        group: Some(InviteGroupDetails {
+            group_id: row.group_id,
+            group_name: row.group_name,
+            group_display_name,
+            inviter_name: row.inviter_name,
+            expires_at: row.expires_at,
+        }),
     }))
 }
 
