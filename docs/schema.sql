@@ -186,7 +186,7 @@ CREATE TABLE pulsoid_connections (
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Supports pulsoid-refresher's 60s scan for tokens nearing expiry.
+-- Supports pulsoid-ingest's token refresher (60s scan) for tokens nearing expiry.
 CREATE INDEX idx_pulsoid_refresh_scanner
     ON pulsoid_connections (token_expires_at)
     INCLUDE (user_id, revision)

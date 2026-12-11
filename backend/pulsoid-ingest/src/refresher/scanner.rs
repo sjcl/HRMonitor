@@ -1,5 +1,5 @@
 //! Scan `pulsoid_connections` for rows whose tokens are expiring soon and
-//! refresh them via [`crate::refresh::refresh_if_expiring`] with bounded
+//! refresh them via [`super::refresh::refresh_if_expiring`] with bounded
 //! concurrency.
 //!
 //! Concurrency is bounded by a caller-supplied `concurrency` parameter
@@ -16,7 +16,7 @@
 //! because `refresh_if_expiring` commits `connection_state = 'pending'` in
 //! Tx B before the HTTP call; dropping a mid-flight future would leave the
 //! row stuck in `pending` with no Tx C to finalize it and no NATS
-//! notification to pulsoid-ingest.
+//! notification to the worker manager.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -24,12 +24,12 @@ use std::time::Instant;
 
 use common::pulsoid_oauth::PulsoidOAuthConfig;
 use common::token_encryption::TokenEncryption;
-use futures::StreamExt;
-use futures::stream::FuturesUnordered;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use sqlx::PgPool;
-use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
-use crate::refresh::{self, RefreshOutcome};
+use super::refresh::{self, RefreshOutcome};
 
 type RefreshFuture<'a> = Pin<Box<dyn Future<Output = RefreshOutcome> + Send + 'a>>;
 
@@ -39,7 +39,7 @@ pub async fn scan_and_refresh_once(
     nats: &async_nats::Client,
     encryption: &TokenEncryption,
     oauth: &PulsoidOAuthConfig,
-    shutdown: &watch::Receiver<bool>,
+    shutdown: &CancellationToken,
     concurrency: usize,
 ) -> bool {
     let started = Instant::now();
@@ -109,7 +109,7 @@ pub async fn scan_and_refresh_once(
         }
 
         // Check shutdown: stop feeding new work, but let in-flight complete.
-        if !shutting_down && *shutdown.borrow() {
+        if !shutting_down && shutdown.is_cancelled() {
             shutting_down = true;
             let remaining_in_flight = in_flight.len();
             tracing::info!(

@@ -13,8 +13,7 @@ backend/
                       telemetry feature で telemetry (ログ初期化 LOG_FORMAT=json|pretty, Prometheus recorder, :9090 管理リスナー))
   api-backend/        Rust (axum + sqlx + Redis + NATS) HTTP API + 認証 — ポート 3001
   ws-gateway/         Rust (axum ws) WebSocket 配信専用 — ポート 3002
-  pulsoid-ingest/     Pulsoid WS ingest サービス (NATS)
-  pulsoid-refresher/  OAuth token 定期リフレッシュサービス (DB スキャン + NATS)
+  pulsoid-ingest/     Pulsoid WS ingest サービス (NATS) + OAuth token 定期リフレッシュ (src/refresher/)
   migration/          DB マイグレーション runner
 frontend/           Vite + React SPA (React Router + TanStack Query + Recharts) — ビルド成果物のみ
 nginx/              nginx (SPA ビルド + 配信 + リバースプロキシ) — ポート 80
@@ -38,7 +37,7 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - **自前クライアント ingest**: `POST /api/ingest/heart-rates` は `Authorization: Bearer hrm_...` のみで認証 (Cookie を読まない)。
   そのため Origin 検証の外に置く。`compose_app` が browser_routes (Origin 検証) と ingest_routes (Bearer + 16 KiB 上限 + no-store)
   に別々にガードを付けてから merge する。トークンは `ingest_tokens` テーブルに SHA-256 のみ保存、1 ユーザー有効 10 本まで
-- OAuth 初回認可 (code 交換) と manual token PUT は api-backend が担当。token refresh は pulsoid-refresher が所有
+- OAuth 初回認可 (code 交換) と manual token PUT は api-backend が担当。token refresh は pulsoid-ingest (refresher モジュール) が所有
 - WebSocket 配信には関与しない (ws-gateway に分離)
 - **認証の所有者**: Discord OAuth (PKCE + nonce 束縛)、Ed25519 JWT 発行、Redis リフレッシュセッションの回転・失効
 - `gen-keys` / `gen-jwt-key --kid` サブコマンドで鍵を生成できる
@@ -61,16 +60,19 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   履歴行は全ワーカー共有の `BatchWriter` (`src/batch_writer.rs`、bounded mpsc 4096、`try_send`) へ。満杯ならドロップ + `pulsoid_batch_dropped_total`。
   500 件 or 5 秒で `insert_samples_multi` (複数ユーザー 1 クエリ)、DB エラーは 2 回リトライ後に破棄。終了時は `shutdown_all` → `flush_and_join`。
   最新値の判定は api-backend の ingest API と同じ `record_live` なので、staleness / 巻き戻り防止のルールは 1 か所
-- OAuth token 期限は passive に検知: 期限に近い行への WS 接続を見送り、pulsoid-refresher が `revision` を bump したら自然に世代交代
+- OAuth token 期限は passive に検知: 期限に近い行への WS 接続を見送り、同居する refresher が `revision` を bump したら自然に世代交代
 - 接続中は 30 秒ごとに WS Ping を送信。Text/Binary/Ping/Pong を 90 秒間まったく受信しなければ半開き接続とみなし、
   既存の再接続経路 (pending + backoff) へ合流する (terminal error にはしない)
 - 定期 DB reconciliation (60秒) で connection.changed ロストを補完
 - ユーザー:Pulsoidトークンは 1:1 (pulsoid_connections テーブル)
 
-### Pulsoid Refresher (pulsoid-refresher)
+### Token Refresher (pulsoid-ingest `src/refresher/`)
+- 旧 `pulsoid-refresher` サービスを pulsoid-ingest に統合。同じ `PgPool` / NATS / `TokenEncryption` / `CancellationToken` 上で動く
 - 60 秒ごとに `pulsoid_connections` をスキャンし、`token_expires_at` が 300 秒以内に迫った OAuth 行を事前リフレッシュ
+- 終了時は実行中のリフレッシュを drain (ワーカー停止・BatchWriter flush と並行)。Compose の `stop_grace_period: 45s`
+- DB プールはワーカー用 5 本 + `2 × REFRESH_CONCURRENCY + 4` 本の合計
 - 単一インスタンス運用を推奨。Postgres advisory lock (`pg_try_advisory_xact_lock`) で cross-process dedup を担保するので redeploy 時の一瞬の二重起動は安全
-- リフレッシュ成功時は `revision` を bump し `pulsoid.connection.changed` を publish。pulsoid-ingest が拾って worker を差し替える
+- リフレッシュ成功時は `revision` を bump し `pulsoid.connection.changed` を NATS で publish (同一プロセスでも NATS 経由。将来のシャード化で他ノードへ届くように)。自プロセスの subscriber が拾って worker を差し替える
 - リフレッシュ失敗時は既存の sticky-error invariant に従い `connection_state = 'error'` に遷移 (401 / `invalid_grant` のみ terminal)
 
 ### Frontend
@@ -104,13 +106,10 @@ cd backend && cargo run -p ws-gateway
 # 任意: WS_MAX_CONNECTIONS_PER_USER (既定 10、正の整数以外は起動時 panic)
 # PUBLIC_ORIGIN は Origin ヘッダ検証と Cookie 属性の決定に使用。未設定なら起動時 panic (fail-closed)
 
-# Pulsoid Ingest
+# Pulsoid Ingest (token refresher を含む)
 cd backend && cargo run -p pulsoid-ingest
-# DATABASE_URL, NATS_URL, TOKEN_ENCRYPTION_KEY 環境変数
-
-# Pulsoid Refresher
-cd backend && cargo run -p pulsoid-refresher
-# DATABASE_URL, NATS_URL, TOKEN_ENCRYPTION_KEY, PULSOID_CLIENT_ID, PULSOID_CLIENT_SECRET 環境変数
+# DATABASE_URL, REDIS_URL, NATS_URL, TOKEN_ENCRYPTION_KEY, PULSOID_CLIENT_ID, PULSOID_CLIENT_SECRET 環境変数
+# 任意: REFRESH_CONCURRENCY (既定 10)
 
 # Migration
 cd backend && cargo run -p migration
@@ -138,7 +137,7 @@ docker compose up --build
 
 ## アーキテクチャ要点
 
-- 可観測性: 4 サービスとも `common::telemetry` でログ初期化 (`LOG_FORMAT=json` で JSON)。`/metrics` と `/healthz` は
+- 可観測性: 3 サービスとも `common::telemetry` でログ初期化 (`LOG_FORMAT=json` で JSON)。`/metrics` と `/healthz` は
   **内部専用の `:9090`** (Compose は `expose` のみ、nginx はルーティングしない)。api-backend は `X-Request-Id`
   (nginx が `$request_id` を付与、無ければ UUID) を span に載せ全ログに付与し、レスポンスにも返す。
   メトリクスのラベル値は固定文字列のみ (ユーザー ID・生パス禁止。route は `MatchedPath`)。一覧は docs/architecture.md「可観測性」
@@ -163,9 +162,9 @@ docker compose up --build
 - cloudflared トンネルで nginx を公開
 - サービス間通信: NATS (Core NATS, JetStream 不使用)
   - `hr.received`: pulsoid-ingest / api-backend (ingest API) → ws-gateway (心拍データ、WS broadcast 用)
-  - `pulsoid.connection.changed`: api-backend / pulsoid-refresher → pulsoid-ingest (トークン変更通知)
+  - `pulsoid.connection.changed`: api-backend / pulsoid-ingest (refresher) → pulsoid-ingest (トークン変更通知)
   - `perm.changed`: api-backend → ws-gateway (閲覧権限に関わる変更。ヒントのみで ws-gateway は DB を引き直す)
-- OAuth token refresh は pulsoid-refresher が DB スキャンで proactive に実行 (NATS 要求経路は廃止)
+- OAuth token refresh は pulsoid-ingest 内の refresher が DB スキャンで proactive に実行 (NATS 要求経路は廃止)
 - Latest heart rate は WebSocket でリアルタイム配信 (NATS → Redis → broadcast → WS push、ws-gateway 担当)
 - Origin 検証は `common::origin`。api-backend は unsafe メソッドのみ (`require_origin_unsafe`)、ws-gateway は全リクエスト (`require_origin_always`)
   - `PUBLIC_ORIGIN` と完全一致しなければ 403。Origin 欠落も 403 (fail-closed)。CORS レイヤーは無い
@@ -186,11 +185,11 @@ docker compose up --build
 - [x] WS Gateway: Redis キャッシュ warm-up + WebSocket 配信 (NATS 経由) を api-backend から分離
 - [x] Pulsoid Ingest: Pulsoid WebSocket ワーカー + WorkerManager + reconciliation
 - [x] Pulsoid Ingest: OAuth token 期限の passive 検知 (WS 接続見送り + revision 世代交代)
-- [x] Pulsoid Refresher: 60 秒定期スキャン + advisory lock + proactive OAuth refresh
+- [x] Pulsoid Refresher: 60 秒定期スキャン + advisory lock + proactive OAuth refresh (pulsoid-ingest に統合済み)
 - [x] Frontend: 自分のページ (/me) — WS でリアルタイム BPM
 - [x] Frontend: ユーザー詳細ページ (/users/[id]) — グラフ、トークン管理、WS
 - [x] nginx: リバースプロキシ (HTTP API, WebSocket) + 静的ファイル配信
-- [x] Docker: Dockerfile (api-backend/ws-gateway/pulsoid-ingest/pulsoid-refresher/migration/nginx), docker-compose.yml, cloudflared, redis (AOF), nats
+- [x] Docker: Dockerfile (api-backend/ws-gateway/pulsoid-ingest/migration/nginx), docker-compose.yml, cloudflared, redis (AOF), nats
 - [x] Auth: Discord OAuth (PKCE + nonce 束縛) を Rust に集約
 - [x] Auth: Ed25519 JWT 発行・ローカル検証 (JWK Set 配布、起動時に鍵の整合性を検証)
 - [x] Auth: Redis リフレッシュセッション (回転 / grace / 再利用検知 / レスポンス消失からの復旧)
@@ -198,7 +197,7 @@ docker compose up --build
 - [x] Auth: nginx /api/auth/ を backend へルーティング + セキュリティヘッダ
 - [x] Frontend: Next.js → Vite SPA 移行 (本番から Node.js を排除)
 - [x] Ingest: 書き込みパイプラインを `common::ingest` に共通化 + 自前クライアント API (`ingest_tokens`, `/settings` で発行・失効)
-- [x] 可観測性: 構造化ログ (`LOG_FORMAT`)、リクエスト ID、`:9090/metrics`、pulsoid-ingest / refresher の Healthcheck
+- [x] 可観測性: 構造化ログ (`LOG_FORMAT`)、リクエスト ID、`:9090/metrics`、pulsoid-ingest の Healthcheck
 - [ ] Cloudflare Access: `/api/ingest/*` 用ルール (Bypass + WAF、または Service Token) — ダッシュボードで設定 (docs/architecture.md)
 - [ ] README.md 更新
 - [ ] E2E テスト (実際の Pulsoid トークンで動作確認)

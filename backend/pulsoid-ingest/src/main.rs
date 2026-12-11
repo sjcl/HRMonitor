@@ -1,5 +1,6 @@
 mod batch_writer;
 mod models;
+mod refresher;
 mod worker;
 mod worker_manager;
 
@@ -11,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use batch_writer::{BatchConfig, BatchWriter, PgSink};
 use common::messages::{ConnectionChangeCommand, subjects};
 use common::nats_backoff::{INITIAL_BACKOFF, advance_backoff};
+use common::pulsoid_oauth::PulsoidOAuthConfig;
 use common::signal::{shutdown_signal, spawn_critical_task};
 use common::token_encryption::TokenEncryption;
 use worker_manager::WorkerManager;
@@ -35,19 +37,49 @@ async fn main() {
 
     let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
 
-    // Load encryption key BEFORE opening external connections so a missing
-    // or invalid key fails fast without touching the DB or NATS server.
+    // Load secrets and config BEFORE opening external connections so a
+    // missing or invalid value fails fast without touching the DB or NATS.
     let encryption = Arc::new(TokenEncryption::from_env());
+    // Refresh-only config: does NOT read `PULSOID_REDIRECT_URI`. The refresh
+    // endpoint does not accept a redirect_uri and this service never calls
+    // `authorization_url` or `exchange_code`.
+    let oauth = PulsoidOAuthConfig::from_env_for_refresh();
+    let refresh_concurrency: usize = match std::env::var("REFRESH_CONCURRENCY") {
+        Ok(v) => v
+            .parse()
+            .expect("REFRESH_CONCURRENCY must be a positive integer"),
+        Err(_) => 10,
+    };
+    assert!(
+        refresh_concurrency >= 1,
+        "REFRESH_CONCURRENCY must be >= 1, got {refresh_concurrency}"
+    );
 
-    // Connect to database
+    // One pool for the workers, the batch writer and the token refresher.
+    //
+    // Workers + batch writer: `INGEST_POOL_CONNECTIONS`, as before the
+    // refresher moved in.
+    //
+    // Refresher: each in-flight refresh holds Tx A (advisory lock) on one
+    // connection + Tx B or Tx C on a separate connection = 2 connections per
+    // refresh at peak. The +4 covers the scanner's `fetch_all` SELECT,
+    // `write_error_state` (which acquires a fresh connection while Tx A is
+    // still held), and headroom. Sizing the pool for the sum keeps a burst
+    // of refreshes from starving the history writer and vice versa.
+    //
+    // This is a per-process limit. When running more than one instance,
+    // operators must keep the sum of all pool sizes within the DB's
+    // `max_connections`.
+    const INGEST_POOL_CONNECTIONS: u32 = 5;
+    let pool_size = INGEST_POOL_CONNECTIONS + (2 * refresh_concurrency + 4) as u32;
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(5)
+        .max_connections(pool_size)
         .acquire_timeout(Duration::from_secs(5))
         .connect(&database_url)
         .await
         .expect("Failed to connect to database");
 
-    tracing::info!("Connected to database");
+    tracing::info!(pool_size, "Connected to database");
 
     // Connect to NATS
     let nats = async_nats::connect(&nats_url)
@@ -67,9 +99,31 @@ async fn main() {
         BatchWriter::spawn(PgSink(pool.clone()), BatchConfig::default());
 
     // Create worker manager and start all active workers
-    let worker_manager =
-        WorkerManager::new(pool, nats.clone(), redis_conn, batch_sender, encryption);
+    let worker_manager = WorkerManager::new(
+        pool.clone(),
+        nats.clone(),
+        redis_conn,
+        batch_sender,
+        encryption.clone(),
+    );
     worker_manager.start_all_active().await;
+
+    // Proactive OAuth token refresh. Publishes `CONNECTION_CHANGED` over NATS
+    // on success (see `refresher::refresh`), which the subscriber below picks
+    // up like a change made by api-backend.
+    let shutdown = CancellationToken::new();
+    let refresher_task = spawn_critical_task(
+        "Token refresher",
+        Some(shutdown.clone()),
+        refresher::run(
+            pool,
+            nats.clone(),
+            encryption,
+            oauth,
+            shutdown.clone(),
+            refresh_concurrency,
+        ),
+    );
 
     let wm_events = worker_manager.clone();
     let wm_reconcile = worker_manager.clone();
@@ -152,13 +206,22 @@ async fn main() {
     shutdown_signal().await;
     tracing::info!("Received shutdown signal");
 
-    // Stop all workers (abort + join each), so nothing new is queued...
-    worker_manager.shutdown_all().await;
+    // The refresher stops feeding new candidates but drains in-flight
+    // refreshes (each may wait up to ~30s on Pulsoid; see
+    // `stop_grace_period` in docker-compose.yml). Run that drain alongside
+    // the worker shutdown so the two waits overlap instead of adding up.
+    shutdown.cancel();
+    let (refresher_res, ()) = tokio::join!(refresher_task, async {
+        // Stop all workers (abort + join each), so nothing new is queued...
+        worker_manager.shutdown_all().await;
+        // ...then write out what is still buffered (up to `max_delay` of history).
+        batch_writer.flush_and_join().await;
+    });
+    if let Err(e) = refresher_res {
+        tracing::error!("Token refresher task failed during shutdown: {e}");
+    }
 
-    // ...then write out what is still buffered (up to `max_delay` of history).
-    batch_writer.flush_and_join().await;
-
-    // Flush outbound NATS messages
+    // Flush outbound NATS messages (including any final refresh hints)
     nats.flush().await.ok();
 
     admin_shutdown.cancel();

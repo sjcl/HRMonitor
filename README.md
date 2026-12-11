@@ -9,8 +9,7 @@ backend/
   common/             共有 crate (JWT, Origin 検証, OAuth, NATS メッセージ型, トークン暗号化)
   api-backend/        HTTP API + 認証 (Discord OAuth / JWT 発行 / リフレッシュ) — ポート 3001
   ws-gateway/         WebSocket 配信専用 — ポート 3002
-  pulsoid-ingest/     Pulsoid WS ingest サービス
-  pulsoid-refresher/  Pulsoid OAuth トークン定期リフレッシュ
+  pulsoid-ingest/     Pulsoid WS ingest + OAuth トークン定期リフレッシュ
   migration/          DB マイグレーション runner
 frontend/           Vite + React SPA (ビルド成果物のみを配信。本番に Node.js は常駐しない)
 nginx/              Nginx (SPA 配信 + リバースプロキシ) — ポート 80
@@ -215,8 +214,7 @@ cargo run -p api-backend -- gen-jwt-key --kid k2
 | `migration` | ビルド: `./backend` | DB マイグレーション (起動時に一度だけ実行) |
 | `backend` | ビルド: `./backend` | HTTP API + 認証 |
 | `ws-gateway` | ビルド: `./backend` | WebSocket 配信 |
-| `pulsoid-ingest` | ビルド: `./backend` | Pulsoid WS 取り込み |
-| `pulsoid-refresher` | ビルド: `./backend` | Pulsoid トークン更新 |
+| `pulsoid-ingest` | ビルド: `./backend` | Pulsoid WS 取り込み + トークン更新 |
 | `nginx` | ビルド: `.` (`nginx/Dockerfile`) | SPA をビルドして配信 + リバースプロキシ |
 | `cloudflared` | `cloudflare/cloudflared:latest` | Cloudflare Tunnel (prod プロファイル) |
 

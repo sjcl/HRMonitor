@@ -3,7 +3,7 @@ use serde::Deserialize;
 
 use crate::oauth_error::build_client;
 // Re-exported so existing `common::pulsoid_oauth::OAuthError` imports in
-// api-backend and pulsoid-refresher keep working after the extraction.
+// api-backend and pulsoid-ingest keep working after the extraction.
 pub use crate::oauth_error::{OAuthError, TokenEndpointError};
 
 pub struct PulsoidOAuthConfig {
@@ -42,7 +42,7 @@ impl PulsoidOAuthConfig {
         }
     }
 
-    /// Refresh-only config (pulsoid-refresher). Does not read or require
+    /// Refresh-only config (pulsoid-ingest's token refresher). Does not read or require
     /// `PULSOID_REDIRECT_URI` since the refresh endpoint does not accept it.
     /// Callers of this variant must not call `authorization_url` or
     /// `exchange_code`; `redirect_uri` is left empty.

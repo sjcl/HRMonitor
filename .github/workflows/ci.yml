@@ -106,3 +106,11 @@ jobs:
             echo "A 'frontend' service still exists; production must not run Node.js." >&2
             exit 1
           fi
+      - name: assert the token refresher is not a separate service
+        run: |
+          # pulsoid-refresher was merged into pulsoid-ingest. A leftover
+          # service would run a second scan loop (and a stale image).
+          if docker compose -f docker-compose.yml config --services | grep -qx pulsoid-refresher; then
+            echo "A 'pulsoid-refresher' service still exists; it lives in pulsoid-ingest now." >&2
+            exit 1
+          fi
