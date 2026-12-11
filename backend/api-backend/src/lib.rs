@@ -137,7 +137,11 @@ pub async fn run() {
         _ => {}
     }
 
-    common::telemetry::init_tracing("api_backend=info,tower_http=info");
+    // No `tower_http` here: access logs are nginx's job, and TraceLayer's own
+    // per-request events are DEBUG anyway. The request span that carries
+    // `request_id` is created in `api_backend::telemetry`, so `api_backend=info`
+    // (also what Compose sets in RUST_LOG) is enough for correlation.
+    common::telemetry::init_tracing("api_backend=info");
     let metrics_handle = common::telemetry::install_metrics_recorder();
 
     // One token for both listeners: the public API and the internal admin
