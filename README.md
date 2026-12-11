@@ -6,11 +6,13 @@ Pulsoid WebSocket から心拍数データをリアルタイム収集し、Times
 
 ```
 backend/
+  hrmonitor/          単一バイナリ。`hrmonitor all|api|ws|ingest|migrate|gen-keys|gen-jwt-key` でロールを選ぶ
   common/             共有 crate (JWT, Origin 検証, OAuth, NATS メッセージ型, トークン暗号化)
-  api-backend/        HTTP API + 認証 (Discord OAuth / JWT 発行 / リフレッシュ) — ポート 3001
-  ws-gateway/         WebSocket 配信専用 — ポート 3002
-  pulsoid-ingest/     Pulsoid WS ingest + OAuth トークン定期リフレッシュ
-  migration/          DB マイグレーション runner
+  api-backend/        api ロール: HTTP API + 認証 (Discord OAuth / JWT 発行 / リフレッシュ) — ポート 3001
+  ws-gateway/         ws ロール: WebSocket 配信専用 — ポート 3002
+  pulsoid-ingest/     ingest ロール: Pulsoid WS ingest + OAuth トークン定期リフレッシュ
+  migration/          migrate: DB マイグレーション
+  Dockerfile          全ロール共通のイメージ (cargo build -p hrmonitor 1 回)
 frontend/           Vite + React SPA (ビルド成果物のみを配信。本番に Node.js は常駐しない)
 nginx/              Nginx (SPA 配信 + リバースプロキシ) — ポート 80
 docs/               仕様書 (API, アーキテクチャ, スキーマ)
@@ -114,7 +116,7 @@ nonce Cookie による束縛は RFC 9700 §2.1 が求めるもので、これが
 
 ```bash
 cd backend
-cargo run -p api-backend -- gen-keys
+cargo run -p hrmonitor -- gen-keys
 ```
 
 出力された `JWT_ACTIVE_KID` / `JWT_PRIVATE_KEY` / `JWT_PUBLIC_KEYS` / `REFRESH_TOKEN_HMAC_KEY` / `REFRESH_SEAL_KEY` を `.env` に貼り付けます。
@@ -132,8 +134,8 @@ cp .env.example .env
 | `PUBLIC_ORIGIN` | 公開オリジン。Origin 検証・Cookie 属性・`return_to` 検証に使用 | 例: `http://localhost:3000` |
 | `AUTH_INSECURE_DEV_COOKIES` | 開発時のみ `1`。ループバックオリジン以外では起動拒否 | 本番では設定しない |
 | `JWT_ISSUER` / `JWT_AUDIENCE` | JWT の `iss` / `aud` | 任意の固定値 |
-| `JWT_ACTIVE_KID` / `JWT_PRIVATE_KEY` | 署名鍵 (api-backend のみ) | `gen-keys` |
-| `JWT_PUBLIC_KEYS` | JWK Set。api-backend と ws-gateway の両方に配布 | `gen-keys` |
+| `JWT_ACTIVE_KID` / `JWT_PRIVATE_KEY` | 署名鍵 (api ロールのみが読む。`hrmonitor ws` には不要) | `gen-keys` |
+| `JWT_PUBLIC_KEYS` | JWK Set。api ロールと ws ロールの両方が読む | `gen-keys` |
 | `REFRESH_TOKEN_HMAC_KEY` | リフレッシュトークンのハッシュ鍵 (**変更禁止**) | `gen-keys` |
 | `REFRESH_SEAL_KEY` | ローテーション復旧用の暗号鍵 | `gen-keys` |
 | `DISCORD_CLIENT_ID` / `DISCORD_CLIENT_SECRET` | Discord OAuth 資格情報 | [Discord Developer Portal](https://discord.com/developers/applications) |
@@ -166,14 +168,16 @@ docker compose -f docker-compose.yml --profile prod up --build
 ### 5. ローカル開発
 
 ```bash
-# api-backend
+# バックエンド全ロール (api :3001 + ws :3002 + ingest、:9090 に /metrics)
+# .env の値 (JWT_* / REFRESH_* / DISCORD_* / PULSOID_* / TOKEN_ENCRYPTION_KEY) も環境変数で渡す
 cd backend
 DATABASE_URL=postgres://hrmonitor:hrmonitor@localhost:5432/hrmonitor \
 REDIS_URL=redis://localhost:6379 \
 NATS_URL=nats://localhost:4222 \
 PUBLIC_ORIGIN=http://localhost:3000 \
 AUTH_INSECURE_DEV_COOKIES=1 \
-cargo run -p api-backend
+cargo run -p hrmonitor -- all
+# 1 ロールだけなら `-- api` / `-- ws` / `-- ingest`。マイグレーションは `-- migrate`
 
 # frontend (Vite dev server; /api は上記サービスへプロキシされます)
 cd frontend
@@ -197,11 +201,11 @@ npm run lint && npm run test && npm run build
 
 ```bash
 cd backend
-cargo run -p api-backend -- gen-jwt-key --kid k2
+cargo run -p hrmonitor -- gen-jwt-key --kid k2
 ```
 
-1. 新しい JWK を既存の `JWT_PUBLIC_KEYS` の `keys` 配列に**追加**し (旧鍵は残す)、**api-backend と ws-gateway の両方**をデプロイ。
-2. `JWT_PRIVATE_KEY` と `JWT_ACTIVE_KID` を**同時に**新しい値へ切り替えて api-backend をデプロイ。`JWT_ACTIVE_KID` だけを変更すると、起動時の「秘密鍵から導出した公開鍵 == 公開している JWK」検証に失敗して起動しません。
+1. 新しい JWK を既存の `JWT_PUBLIC_KEYS` の `keys` 配列に**追加**し (旧鍵は残す)、**api ロールと ws ロールの両方**をデプロイ (`hrmonitor all` なら 1 コンテナの再起動で済む)。
+2. `JWT_PRIVATE_KEY` と `JWT_ACTIVE_KID` を**同時に**新しい値へ切り替えて api ロールをデプロイ。`JWT_ACTIVE_KID` だけを変更すると、起動時の「秘密鍵から導出した公開鍵 == 公開している JWK」検証に失敗して起動しません。
 3. 旧公開鍵の削除は、旧鍵で最後に JWT を発行してから **31 分以上** (アクセストークン 30 分 + clock skew 30 秒) 経過した後。実運用では 1 時間後を推奨します。
 
 ## Docker サービス一覧
@@ -211,14 +215,16 @@ cargo run -p api-backend -- gen-jwt-key --kid k2
 | `timescaledb` | `timescale/timescaledb:2.29.2-pg18` | TimescaleDB (PostgreSQL 18) |
 | `redis` | `redis:8.8.0-alpine` | 最新心拍キャッシュ + リフレッシュセッション (AOF 有効) |
 | `nats` | `nats:2.14.4-alpine` | サービス間メッセージング |
-| `migration` | ビルド: `./backend` | DB マイグレーション (起動時に一度だけ実行) |
-| `backend` | ビルド: `./backend` | HTTP API + 認証 |
-| `ws-gateway` | ビルド: `./backend` | WebSocket 配信 |
-| `pulsoid-ingest` | ビルド: `./backend` | Pulsoid WS 取り込み + トークン更新 |
-| `nginx` | ビルド: `.` (`nginx/Dockerfile`) | SPA をビルドして配信 + リバースプロキシ |
+| `migration` | `hrmonitor` と同じイメージ | `hrmonitor migrate` (起動時に一度だけ実行) |
+| `hrmonitor` | ビルド: `./backend` (`backend/Dockerfile`) | `hrmonitor all`: HTTP API + 認証 (:3001)、WebSocket 配信 (:3002)、Pulsoid WS 取り込み + トークン更新。`/metrics` は :9090 |
+| `nginx` | ビルド: `.` (`nginx/Dockerfile`) | SPA をビルドして配信 + リバースプロキシ。上流は `API_UPSTREAM` / `WS_UPSTREAM` (既定 `hrmonitor:3001` / `hrmonitor:3002`) |
 | `cloudflared` | `cloudflare/cloudflared:latest` | Cloudflare Tunnel (prod プロファイル) |
 
 SPA は nginx イメージのビルド段階で生成されるため、**本番環境に Node.js プロセスは存在しません**。
+
+ロールを別コンテナに分ける場合は、同じイメージを `command: ["hrmonitor", "api"]` / `["hrmonitor", "ws"]` / `["hrmonitor", "ingest"]` で起動し、
+nginx の `API_UPSTREAM` / `WS_UPSTREAM` をそれぞれのサービスに向けます (nginx の設定ファイルは変更不要)。
+`ws` のコンテナには `JWT_PRIVATE_KEY` / `JWT_ACTIVE_KID` を渡さないでください (起動に不要です)。
 
 ## API エンドポイント
 

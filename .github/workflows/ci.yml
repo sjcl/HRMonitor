@@ -45,6 +45,17 @@ jobs:
         run: cargo build --locked --all-targets
       - name: cargo test
         run: cargo test --locked
+      # `hrmonitor` builds every role by default. A WebSocket-only build must
+      # still keep JWT signing code out of the binary entirely, as ws-gateway
+      # did when it was its own executable.
+      - name: ws-only build has no JWT signing code
+        run: |
+          cargo check --locked -p hrmonitor --no-default-features --features ws
+          if cargo tree --locked -p hrmonitor --no-default-features --features ws -e features -i common \
+              | grep -q 'common feature "jwt-issue"'; then
+            echo "hrmonitor --features ws pulls in common/jwt-issue" >&2
+            exit 1
+          fi
 
   frontend:
     name: Frontend (Vite SPA) lint, test & build
@@ -106,6 +117,15 @@ jobs:
             echo "A 'frontend' service still exists; production must not run Node.js." >&2
             exit 1
           fi
+      - name: assert the backend runs as the single hrmonitor service
+        run: |
+          services=$(docker compose -f docker-compose.yml config --services)
+          for legacy in backend ws-gateway pulsoid-ingest; do
+            if echo "$services" | grep -qx "$legacy"; then
+              echo "Service '$legacy' still exists; it is a role of 'hrmonitor' now." >&2
+              exit 1
+            fi
+          done
       - name: assert the token refresher is not a separate service
         run: |
           # pulsoid-refresher was merged into pulsoid-ingest. A leftover

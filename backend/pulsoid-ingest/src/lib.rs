@@ -1,3 +1,11 @@
+//! Pulsoid ingest (`hrmonitor ingest`, or part of `hrmonitor all`): one
+//! WebSocket worker per connected user, the shared history `BatchWriter`, and
+//! the proactive OAuth token refresher.
+//!
+//! A library only: the `hrmonitor` binary owns process-wide setup (logging,
+//! the metrics recorder, the `:9090` admin listener, signal handling) and
+//! calls [`run`].
+
 mod batch_writer;
 mod models;
 mod refresher;
@@ -13,23 +21,17 @@ use batch_writer::{BatchConfig, BatchWriter, PgSink};
 use common::messages::{ConnectionChangeCommand, subjects};
 use common::nats_backoff::{INITIAL_BACKOFF, advance_backoff};
 use common::pulsoid_oauth::PulsoidOAuthConfig;
-use common::signal::{shutdown_signal, spawn_critical_task};
+use common::signal::spawn_critical_task;
 use common::token_encryption::TokenEncryption;
 use worker_manager::WorkerManager;
 
-#[tokio::main]
-async fn main() {
-    common::telemetry::init_tracing("pulsoid_ingest=info");
-    let metrics_handle = common::telemetry::install_metrics_recorder();
+/// Default size of the worker + batch-writer share of the pool. Override
+/// with `INGEST_DB_MAX_CONNECTIONS`; the refresher's share is added on top.
+pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 5;
 
-    // Internal-only `/metrics` + `/healthz` on :9090. Bound before anything
-    // else so the Compose healthcheck sees the process as soon as it can.
-    let admin_shutdown = CancellationToken::new();
-    let admin =
-        common::telemetry::serve_admin(metrics_handle, admin_shutdown.clone().cancelled_owned())
-            .await;
-    let admin_task = tokio::spawn(admin);
-
+/// Run workers, the batch writer and the token refresher until `shutdown` is
+/// cancelled, then drain them (in-flight refreshes, buffered history, NATS).
+pub async fn run(shutdown: CancellationToken) {
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://hrmonitor:hrmonitor@localhost:5432/hrmonitor".into());
 
@@ -57,8 +59,8 @@ async fn main() {
 
     // One pool for the workers, the batch writer and the token refresher.
     //
-    // Workers + batch writer: `INGEST_POOL_CONNECTIONS`, as before the
-    // refresher moved in.
+    // Workers + batch writer: `INGEST_DB_MAX_CONNECTIONS` (default
+    // `DEFAULT_DB_MAX_CONNECTIONS`), as before the refresher moved in.
     //
     // Refresher: each in-flight refresh holds Tx A (advisory lock) on one
     // connection + Tx B or Tx C on a separate connection = 2 connections per
@@ -70,8 +72,9 @@ async fn main() {
     // This is a per-process limit. When running more than one instance,
     // operators must keep the sum of all pool sizes within the DB's
     // `max_connections`.
-    const INGEST_POOL_CONNECTIONS: u32 = 5;
-    let pool_size = INGEST_POOL_CONNECTIONS + (2 * refresh_concurrency + 4) as u32;
+    let ingest_connections =
+        common::env::positive_u32_or("INGEST_DB_MAX_CONNECTIONS", DEFAULT_DB_MAX_CONNECTIONS);
+    let pool_size = ingest_connections + (2 * refresh_concurrency + 4) as u32;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(pool_size)
         .acquire_timeout(Duration::from_secs(5))
@@ -111,7 +114,6 @@ async fn main() {
     // Proactive OAuth token refresh. Publishes `CONNECTION_CHANGED` over NATS
     // on success (see `refresher::refresh`), which the subscriber below picks
     // up like a change made by api-backend.
-    let shutdown = CancellationToken::new();
     let refresher_task = spawn_critical_task(
         "Token refresher",
         Some(shutdown.clone()),
@@ -138,7 +140,7 @@ async fn main() {
     // a "subscribe succeeds → stream ends immediately" flap from hot-looping
     // (each iteration also runs a full reconcile()).
     let nats_events = nats.clone();
-    let _events_task = spawn_critical_task("Connection events subscriber", None, async move {
+    let events_task = spawn_critical_task("Connection events subscriber", None, async move {
         let mut backoff = INITIAL_BACKOFF;
         loop {
             let mut connection_sub = match nats_events.subscribe(subjects::CONNECTION_CHANGED).await
@@ -196,21 +198,31 @@ async fn main() {
     });
 
     // Spawn periodic DB reconciliation (every 60 seconds)
-    let _reconcile_task = spawn_critical_task("Reconciliation task", None, async move {
+    let reconcile_task = spawn_critical_task("Reconciliation task", None, async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             wm_reconcile.reconcile().await;
         }
     });
 
-    shutdown_signal().await;
-    tracing::info!("Received shutdown signal");
+    shutdown.cancelled().await;
+
+    // Stop everything that can spawn workers before stopping the workers.
+    // When this runs inside `hrmonitor all` the process lives on while the
+    // other roles drain, so a reconcile tick or a connection-change hint
+    // (including one the draining refresher publishes) must not bring a
+    // worker back after `shutdown_all`. Awaiting each aborted handle makes
+    // sure it has actually stopped; an aborted task does not trip the
+    // critical-task exit.
+    for task in [events_task, reconcile_task] {
+        task.abort();
+        let _ = task.await;
+    }
 
     // The refresher stops feeding new candidates but drains in-flight
     // refreshes (each may wait up to ~30s on Pulsoid; see
     // `stop_grace_period` in docker-compose.yml). Run that drain alongside
     // the worker shutdown so the two waits overlap instead of adding up.
-    shutdown.cancel();
     let (refresher_res, ()) = tokio::join!(refresher_task, async {
         // Stop all workers (abort + join each), so nothing new is queued...
         worker_manager.shutdown_all().await;
@@ -223,9 +235,6 @@ async fn main() {
 
     // Flush outbound NATS messages (including any final refresh hints)
     nats.flush().await.ok();
-
-    admin_shutdown.cancel();
-    let _ = admin_task.await;
 
     tracing::info!("pulsoid-ingest shut down gracefully");
 }

@@ -1,5 +1,13 @@
-#[tokio::main]
-async fn main() {
+//! Database migrations, run by `hrmonitor migrate`.
+//!
+//! `sqlx::migrate!` resolves `./migrations` relative to this crate's
+//! `Cargo.toml`, so the SQL files stay where they are.
+
+/// Connect (with retries, so a DB that is still starting is fine) and apply
+/// every pending migration. Panics on failure: the caller is a one-shot
+/// process whose non-zero exit is what Compose's
+/// `service_completed_successfully` gate looks at.
+pub async fn run() {
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
 
     let pool = {

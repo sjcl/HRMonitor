@@ -1,0 +1,15 @@
+# Rendered by the nginx image's entrypoint (envsubst) into
+# /etc/nginx/conf.d/upstreams.conf. envsubst replaces every *defined*
+# environment variable written in brace form, so keep nginx's own variables
+# out of this file; nginx.conf is copied as-is and never rendered.
+#
+# API_UPSTREAM: host:port serving the HTTP API (`hrmonitor api` or `all`).
+# WS_UPSTREAM:  host:port serving WebSockets (`hrmonitor ws` or `all`).
+
+upstream backend {
+    server ${API_UPSTREAM};
+}
+
+upstream ws_gateway {
+    server ${WS_UPSTREAM};
+}

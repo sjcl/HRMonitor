@@ -1,5 +1,6 @@
 #[cfg(feature = "oauth")]
 pub mod discord_oauth;
+pub mod env;
 #[cfg(feature = "ingest")]
 pub mod ingest;
 #[cfg(feature = "jwt")]
