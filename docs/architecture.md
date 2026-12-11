@@ -157,6 +157,28 @@ OAuth コールバックはトップレベルの GET ナビゲーションで `O
 
 axum 0.8 では**最後に付けた `.layer()` が最も外側**になる。Origin 検証は認証より後に `.layer()` するため、認証や DB アクセスの前に走る。
 
+ルーターは `compose_app` で 2 つに分けてから merge する。各ガードは merge **前**に各半分へ付けるので、互いに漏れない。
+
+| ルーター | 対象 | ガード |
+|---|---|---|
+| browser_routes | SPA が Cookie 付きで呼ぶもの全部 (`/api/auth/*`, `/api/users/*`, `/api/groups/*` ...) | `require_origin_unsafe` (+ 保護ルートは `require_auth`) |
+| ingest_routes | `POST /api/ingest/heart-rates` | `require_ingest_token` (Bearer のみ) + 16 KiB 本文上限 + `no-store` |
+
+ingest を Origin 検証から外してよいのは、`require_ingest_token` が Cookie を一切読まないから。CSRF はブラウザが自動で付ける資格情報 (Cookie) に相乗りする攻撃なので、
+明示的な `Authorization` ヘッダだけで認証する経路には成立しない。逆に Origin 検証を残すと、`Origin` を送らないブラウザ外のクライアントが全員 403 になる。
+
+### Cloudflare Access と `/api/ingest/*`
+
+ホスト全体を Cloudflare Access で保護している場合、ブラウザ外のクライアントは Access のログイン画面を通れないので、
+`/api/ingest/*` 用のアプリケーション (パス指定) を別に作る必要がある。これはリポジトリ外 (Cloudflare Zero Trust ダッシュボード) の設定。どちらかを選ぶ:
+
+1. **Bypass**: `<host>/api/ingest/*` に Bypass ポリシー。認証は hrm_ トークンが担う。WAF のレート制限ルール (例: 同一 IP から 60 req/分) を併用し、nginx の `limit_req` より手前で弾く。
+   個人が作るクライアントにも配布しやすい。
+2. **Service Auth**: `<host>/api/ingest/*` に Service Token を要求するポリシー。クライアントは hrm_ トークンに加えて
+   `CF-Access-Client-Id` / `CF-Access-Client-Secret` を送る。エッジで遮断できる代わりに、共有の Service Token をクライアントへ配る必要がある。
+
+いずれの場合も、より具体的なパスのアプリケーションが優先されることを確認すること。
+
 ## リアルタイムデータフロー
 
 ```
@@ -168,6 +190,16 @@ Pulsoid WS → pulsoid-ingest → TimescaleDB 保存
 ```
 
 pulsoid-ingest の Pulsoid WS ワーカーは接続中、30 秒ごとに WebSocket Ping を送る。Text / Binary / Ping / Pong を 90 秒間ひとつも受信しなければ transport がサイレントに停止したとみなし、接続を捨てて既存の再接続経路 (状態を `pending` に戻してバックオフ後に再接続) へ合流する。これは terminal な `error` ではないので再認可は不要。Pong が返らないこと単独では切断しない — 心拍 Text が流れていれば接続は維持され、逆にセンサーが offline でも Pong が届く限り維持される。
+
+自前クライアントの `POST /api/ingest/heart-rates` (api-backend) も同じ書き込み関数 `common::ingest::record_samples` を通る:
+
+1. 全サンプルを `UNNEST` で 1 クエリにまとめて `heart_rate_records` へ INSERT (失敗したら何も保存されずエラー)。
+2. バッチ中で `recorded_at` が最大のサンプルだけを最新値の候補にする。`latest_bpm_ttl_secs` で 6 時間以上前なら最新値を更新しない。
+3. Redis の Lua (`UPDATE_LATEST_SCRIPT`) で「キャッシュの `recorded_at` の方が**厳密に**新しければ何もしない、そうでなければ `SET EX`」を原子的に行う。
+   同じ秒の値は上書きする (Pulsoid の `measured_at` は秒に切り捨てるため、同じ秒に 2 つの実測値が来うる)。
+4. 3 で書き込んだときだけ `hr.received` を publish (100ms のタイムアウト付き best-effort)。
+
+これによりバックフィルや到着順の入れ替わりで現在値が巻き戻ることはない。
 
 ws-gateway は起動時に直近 6 時間の心拍から Redis を `SET NX EX` で warm-up する (`NX` なので pulsoid-ingest の書き込みを上書きしない)。
 
@@ -191,7 +223,7 @@ ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒�
 
 | サブジェクト | 送信元 → 受信先 | 内容 |
 |---|---|---|
-| `hr.received` | pulsoid-ingest → ws-gateway | 心拍データ (WS ブロードキャスト用) |
+| `hr.received` | pulsoid-ingest / api-backend (ingest) → ws-gateway | 心拍データ (WS ブロードキャスト用) |
 | `pulsoid.connection.changed` | api-backend / pulsoid-refresher → pulsoid-ingest | トークン変更通知 |
 | `perm.changed` | api-backend → ws-gateway | 閲覧権限に関わる変更の通知 (`PermissionChangeEvent`) |
 
@@ -211,7 +243,7 @@ ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒�
 - `/api/auth/*`, `/api/*` (WS 以外) — `no-store`。心拍履歴などユーザー固有データをブラウザ・中間プロキシに残さない。api-backend も認証必須ルート全体に `no-store` を付ける (二重の防御)。
 - CSP の `connect-src` は `'self'` のみ (同一ホストの `ws:`/`wss:` を含む)。任意ホストへの WebSocket は許可しない。
 - レート制限 (クライアント IP 単位、超過は **429**): `/api/auth/` 30 req/分 (burst 20)、`/api/` 10 req/秒 (burst 40)、
-  `/api/ws/` 同時接続 10。クライアント IP は cloudflared 経由の `CF-Connecting-IP` を、プライベートアドレスからの
+  `/api/ingest/` 5 req/秒 (burst 10, `client_max_body_size 16k`)、`/api/ws/` 同時接続 10。クライアント IP は cloudflared 経由の `CF-Connecting-IP` を、プライベートアドレスからの
   接続に限って信頼する (`set_real_ip_from`)。これが無いと全ユーザーが cloudflared の 1 アドレスに集約される。
 - `Strict-Transport-Security` は HTTPS 経由 (`X-Forwarded-Proto: https`) の応答にのみ付与 (1 年, `includeSubDomains`, preload なし)。`server_tokens off`。
 - セキュリティヘッダ (CSP, HSTS, `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`) は `nginx/security-headers.conf` に置き、**`add_header` を持つすべての location で `include` する**。nginx は同一階層に `add_header` が 1 つでもあると上位階層のものを継承しないため、`server` レベルに書くだけでは HTML と JS から消えてしまう。

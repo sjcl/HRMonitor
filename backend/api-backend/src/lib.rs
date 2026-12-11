@@ -15,6 +15,7 @@ pub mod validation;
 use common::signal::{shutdown_signal, spawn_critical_task};
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use axum::routing::get;
 use std::sync::Arc;
@@ -62,6 +63,55 @@ impl OriginContext for AppState {
     fn allowed_origin(&self) -> &str {
         &self.allowed_origin
     }
+}
+
+/// Request body cap for `/api/ingest/*`. 60 samples of
+/// `{"bpm":123,"recorded_at":1800000000}` are ~2.4 KiB; 16 KiB leaves room for
+/// whitespace and future optional fields while keeping a flood cheap.
+pub const INGEST_BODY_LIMIT: usize = 16 * 1024;
+
+/// Assemble the application from its two halves, each with its own guard.
+///
+/// * `browser_routes` are what the SPA calls with cookies. They get the
+///   same-origin check, which is the CSRF defence for cookie-authenticated
+///   unsafe methods.
+/// * `ingest_routes` are called by programs that send no `Origin` at all. They
+///   are authenticated by `Authorization: Bearer hrm_...` alone and never read
+///   a cookie, so there is no ambient credential for a cross-site request to
+///   ride on, and the Origin check would only lock legitimate clients out.
+///
+/// Layers are attached per router *before* merging, so neither guard can leak
+/// onto the other half. Generic over the state so the composition itself can
+/// be tested without a full `AppState`.
+pub fn compose_app<S>(
+    state: Arc<S>,
+    browser_routes: Router<Arc<S>>,
+    ingest_routes: Router<Arc<S>>,
+) -> Router
+where
+    S: OriginContext + handlers::ingest::IngestTokenContext,
+{
+    let browser_routes = browser_routes
+        // Outermost on this half, so it runs first: a cross-origin POST is
+        // refused before any authentication or database work happens.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            common::origin::require_origin_unsafe::<S>,
+        ));
+
+    let ingest_routes = ingest_routes
+        .layer(DefaultBodyLimit::max(INGEST_BODY_LIMIT))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            handlers::ingest::require_ingest_token::<S>,
+        ))
+        // Outermost, so 401s from the token check are covered too.
+        .layer(middleware::map_response(cache_control::no_store));
+
+    Router::new()
+        .merge(browser_routes)
+        .merge(ingest_routes)
+        .with_state(state)
 }
 
 pub async fn run() {
@@ -298,6 +348,14 @@ pub async fn run() {
             "/api/oauth/pulsoid/callback",
             get(handlers::oauth::callback),
         )
+        .route(
+            "/api/users/me/ingest-tokens",
+            get(handlers::ingest::list_ingest_tokens).post(handlers::ingest::create_ingest_token),
+        )
+        .route(
+            "/api/users/me/ingest-tokens/{id}",
+            axum::routing::delete(handlers::ingest::revoke_ingest_token),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             common::auth::require_auth::<AppState>,
@@ -307,18 +365,19 @@ pub async fn run() {
         // tokens): nothing may be kept by a browser or proxy cache.
         .layer(middleware::map_response(cache_control::no_store));
 
-    let app = Router::new()
+    let browser_routes = Router::new()
         .merge(public_routes)
         .merge(auth_action_routes)
-        .merge(protected_routes)
-        // Added last, so it is the outermost layer and runs first: a
-        // cross-origin POST is refused before any authentication or database
-        // work happens.
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            common::origin::require_origin_unsafe::<AppState>,
-        ))
-        .with_state(state);
+        .merge(protected_routes);
+
+    // Token-authenticated machine ingest. Layers (body limit, Bearer auth,
+    // no-store) are applied in `compose_app`.
+    let ingest_routes = Router::new().route(
+        "/api/ingest/heart-rates",
+        axum::routing::post(handlers::ingest::ingest_heart_rates),
+    );
+
+    let app = compose_app(state, browser_routes, ingest_routes);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3001")
         .await
