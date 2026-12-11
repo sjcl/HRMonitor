@@ -9,7 +9,9 @@ use common::error::AppError;
 
 use common::access::ensure_active_member;
 use common::auth::AuthenticatedUser;
+use common::messages::PermissionChangeEvent;
 
+use super::utils::publish_perm_changed;
 use crate::AppState;
 use crate::models::{
     AcceptInviteRequest, AcceptInviteResponse, CreateGroupRequest, CreateInviteRequest,
@@ -380,6 +382,12 @@ pub async fn delete_group(
         return Err(AppError::NotFound("Group not found".into()));
     }
 
+    publish_perm_changed(
+        &state.nats,
+        PermissionChangeEvent::GroupDeleted { group_id: id },
+    )
+    .await;
+
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -405,6 +413,15 @@ pub async fn update_my_membership(
     .execute(&state.db)
     .await?;
 
+    publish_perm_changed(
+        &state.nats,
+        PermissionChangeEvent::GroupMembershipChanged {
+            group_id: id,
+            user_id: auth_user.id,
+        },
+    )
+    .await;
+
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -415,7 +432,7 @@ pub async fn leave_group(
 ) -> Result<axum::http::StatusCode, AppError> {
     let (role, _) = ensure_active_member(&state.db, &id, &auth_user.id).await?;
 
-    if role == "owner" {
+    let event = if role == "owner" {
         // Check if there are other active members
         let other_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM group_members
@@ -437,6 +454,8 @@ pub async fn leave_group(
             .bind(&id)
             .execute(&state.db)
             .await?;
+
+        PermissionChangeEvent::GroupDeleted { group_id: id }
     } else {
         // Member: logical leave
         sqlx::query(
@@ -448,7 +467,14 @@ pub async fn leave_group(
         .bind(&auth_user.id)
         .execute(&state.db)
         .await?;
-    }
+
+        PermissionChangeEvent::GroupMembershipChanged {
+            group_id: id,
+            user_id: auth_user.id,
+        }
+    };
+
+    publish_perm_changed(&state.nats, event).await;
 
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -795,6 +821,18 @@ pub async fn accept_invite(
         .await?;
 
     tx.commit().await?;
+
+    // Joining only ever grants access, so ws-gateway would pick this up on
+    // its next periodic re-check anyway; the event makes new members appear
+    // in open group views straight away.
+    publish_perm_changed(
+        &state.nats,
+        PermissionChangeEvent::GroupMembershipChanged {
+            group_id: invite.group_id.clone(),
+            user_id: auth_user.id,
+        },
+    )
+    .await;
 
     Ok(Json(AcceptInviteResponse {
         group_id: invite.group_id,

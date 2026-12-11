@@ -1,3 +1,4 @@
+mod hub;
 mod ws;
 
 use axum::Router;
@@ -12,17 +13,32 @@ use tokio_util::sync::CancellationToken;
 
 use common::auth::{AuthConfig, AuthContext};
 use common::jwt::JwtVerifier;
-use common::messages::{HeartRateReceived, subjects};
+use common::messages::{HeartRateReceived, PermissionChangeEvent, subjects};
 use common::nats_backoff::{INITIAL_BACKOFF, advance_backoff};
 use common::origin::OriginContext;
 use common::redis_keys::{latest_bpm_key, latest_bpm_ttl_secs, serialize_latest_bpm};
 use common::signal::{shutdown_signal, spawn_critical_task};
 use common::time::unix_now_secs;
 
+use crate::hub::{ConnectionLimiter, HrHub};
+
+/// Default for `WS_MAX_CONNECTIONS_PER_USER`. A handful of tabs each showing
+/// a couple of views fits comfortably; a runaway client does not.
+const DEFAULT_MAX_CONNECTIONS_PER_USER: usize = 10;
+
+/// `perm.changed` is a few events per user action, so one shared channel is
+/// plenty; a socket that still lags just re-checks everything.
+const PERM_BROADCAST_CAPACITY: usize = 1024;
+
 pub struct WsState {
     pub db: sqlx::PgPool,
     pub redis: redis::aio::ConnectionManager,
-    pub hr_broadcast: tokio_broadcast::Sender<HeartRateReceived>,
+    /// Per-user fan-out of `hr.received`.
+    pub hr_hub: Arc<HrHub>,
+    /// Fan-out of `perm.changed` to every socket that watches someone else.
+    pub perm_broadcast: tokio_broadcast::Sender<PermissionChangeEvent>,
+    /// Per-user cap on concurrently open sockets.
+    pub conn_limiter: Arc<ConnectionLimiter>,
     pub auth_config: AuthConfig,
     /// Verify-only. ws-gateway enables `common`'s `jwt` feature but not
     /// `jwt-issue`, so no signing key or code that reads one exists in this
@@ -226,6 +242,87 @@ async fn warm_latest_bpm_cache(
     );
 }
 
+/// Reads `WS_MAX_CONNECTIONS_PER_USER`. A value that is set but unusable is a
+/// deployment mistake, so it stops startup rather than silently becoming the
+/// default.
+fn load_max_connections_per_user() -> usize {
+    match std::env::var("WS_MAX_CONNECTIONS_PER_USER") {
+        Ok(raw) => match raw.trim().parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => panic!("WS_MAX_CONNECTIONS_PER_USER must be a positive integer, got {raw:?}"),
+        },
+        Err(_) => DEFAULT_MAX_CONNECTIONS_PER_USER,
+    }
+}
+
+/// Subscribes to `subject` and hands every message that parses as `T` to
+/// `on_msg`, resubscribing with exponential backoff whenever the subscription
+/// fails or ends. Returns only on shutdown.
+async fn run_nats_subscriber<T, F>(
+    nats: async_nats::Client,
+    subject: &'static str,
+    shutdown: CancellationToken,
+    mut on_msg: F,
+) where
+    T: serde::de::DeserializeOwned,
+    F: FnMut(T),
+{
+    let mut backoff = INITIAL_BACKOFF;
+    loop {
+        let sub_result = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            r = nats.subscribe(subject) => r,
+        };
+        let mut sub = match sub_result {
+            Ok(s) => {
+                tracing::info!("Subscribed to {subject}");
+                s
+            }
+            Err(e) => {
+                tracing::warn!("Failed to subscribe to {subject}: {e}; retrying in {backoff:?}");
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = advance_backoff(backoff);
+                continue;
+            }
+        };
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                next = sub.next() => match next {
+                    Some(msg) => {
+                        // Receiving any message proves the subscription is
+                        // healthy; reset the resubscribe backoff.
+                        backoff = INITIAL_BACKOFF;
+                        match serde_json::from_slice::<T>(&msg.payload) {
+                            Ok(value) => on_msg(value),
+                            Err(e) => tracing::warn!("Failed to parse {subject} event: {e}"),
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        // A "subscribe succeeds → stream ends immediately" flap must not
+        // hot-loop: back off exponentially here, reset only on a received
+        // message above.
+        backoff = advance_backoff(backoff);
+        tracing::warn!("{subject} subscription ended; resubscribing in {backoff:?}");
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -301,7 +398,9 @@ async fn main() {
 
     tracing::info!("Connected to NATS at {nats_url}");
 
-    let (hr_tx, _) = tokio_broadcast::channel::<HeartRateReceived>(4096);
+    let hr_hub = Arc::new(HrHub::default());
+    let (perm_tx, _) = tokio_broadcast::channel::<PermissionChangeEvent>(PERM_BROADCAST_CAPACITY);
+    let max_connections_per_user = load_max_connections_per_user();
 
     let allowed_ws_origin = common::origin::load_allowed_origin();
     let public_origin = url::Url::parse(&allowed_ws_origin).expect("canonical origin must parse");
@@ -310,6 +409,7 @@ async fn main() {
     tracing::info!(
         allowed_ws_origin = %allowed_ws_origin,
         access_cookie = %auth_config.access_cookie_name,
+        max_connections_per_user,
         "Auth config and WS origin allowlist loaded"
     );
 
@@ -327,94 +427,44 @@ async fn main() {
     let state = Arc::new(WsState {
         db: pool.clone(),
         redis: redis_conn.clone(),
-        hr_broadcast: hr_tx.clone(),
+        hr_hub: hr_hub.clone(),
+        perm_broadcast: perm_tx.clone(),
+        conn_limiter: Arc::new(ConnectionLimiter::new(max_connections_per_user)),
         auth_config,
         jwt_verifier,
         allowed_ws_origin,
         shutdown: shutdown.clone(),
     });
 
-    // Spawn hr.received NATS subscriber. Every .await inside the task is
-    // wrapped in a biased select! against `shutdown.cancelled()` so the task
-    // returns cooperatively during HTTP graceful shutdown.
-    let _hr_sub_task = {
-        let hr_tx = hr_tx.clone();
-        let nats = nats.clone();
-        let shutdown = shutdown.clone();
-        let task_shutdown = shutdown.clone();
-        spawn_critical_task(
-            "NATS hr.received subscriber",
-            Some(task_shutdown),
-            async move {
-                let mut backoff = INITIAL_BACKOFF;
-                loop {
-                    let sub_result = tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => return,
-                        r = nats.subscribe(subjects::HR_RECEIVED) => r,
-                    };
-                    let mut hr_sub = match sub_result {
-                        Ok(s) => {
-                            tracing::info!("Subscribed to {}", subjects::HR_RECEIVED);
-                            s
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to subscribe to {}: {e}; retrying in {:?}",
-                                subjects::HR_RECEIVED,
-                                backoff
-                            );
-                            tokio::select! {
-                                biased;
-                                _ = shutdown.cancelled() => return,
-                                _ = tokio::time::sleep(backoff) => {}
-                            }
-                            backoff = advance_backoff(backoff);
-                            continue;
-                        }
-                    };
+    // NATS subscribers. Every .await inside them is raced against
+    // `shutdown.cancelled()` so they return cooperatively during HTTP
+    // graceful shutdown.
+    let _hr_sub_task = spawn_critical_task(
+        "NATS hr.received subscriber",
+        Some(shutdown.clone()),
+        run_nats_subscriber(
+            nats.clone(),
+            subjects::HR_RECEIVED,
+            shutdown.clone(),
+            move |update: HeartRateReceived| hr_hub.publish(update),
+        ),
+    );
 
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = shutdown.cancelled() => return,
-                            next = hr_sub.next() => match next {
-                                Some(msg) => {
-                                    // Receiving any message proves the subscription
-                                    // is healthy; reset the resubscribe backoff.
-                                    backoff = INITIAL_BACKOFF;
-                                    match serde_json::from_slice::<HeartRateReceived>(&msg.payload) {
-                                        Ok(update) => {
-                                            let _ = hr_tx.send(update);
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!("Failed to parse hr.received event: {e}");
-                                        }
-                                    }
-                                }
-                                None => break,
-                            }
-                        }
-                    }
-
-                    // A "subscribe succeeds → stream ends immediately" flap must
-                    // not hot-loop: back off exponentially here, reset only on a
-                    // received message above.
-                    backoff = advance_backoff(backoff);
-                    tracing::warn!(
-                        "{} subscription ended; resubscribing in {:?}",
-                        subjects::HR_RECEIVED,
-                        backoff
-                    );
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => return,
-                        _ = tokio::time::sleep(backoff) => {}
-                    }
-                }
+    // A dead permission feed would silently fall back to the 30 s re-check,
+    // reopening the window this feed exists to close — so it is critical too.
+    let _perm_sub_task = spawn_critical_task(
+        "NATS perm.changed subscriber",
+        Some(shutdown.clone()),
+        run_nats_subscriber(
+            nats.clone(),
+            subjects::PERM_CHANGED,
+            shutdown.clone(),
+            move |event: PermissionChangeEvent| {
+                // Err only means no socket is listening right now.
+                let _ = perm_tx.send(event);
             },
-        )
-    };
+        ),
+    );
 
     let ws_routes = Router::new()
         .route("/api/ws/me", get(ws::my_heart_rate_ws))
@@ -456,7 +506,7 @@ async fn main() {
         std::process::exit(1);
     }
 
-    // Best-effort: ws-gateway does not publish on `hr.received`, so a
+    // Best-effort: ws-gateway publishes nothing on NATS, so a
     // timed-out flush drops only UNSUB/PING-class frames. We log and exit
     // 0 to keep total shutdown inside the Compose 10s grace. Revisit if
     // this service ever gains a publish responsibility.

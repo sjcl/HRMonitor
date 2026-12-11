@@ -186,7 +186,7 @@ Pulsoid WS → pulsoid-ingest → TimescaleDB 保存
                             → Redis 更新 (latest_bpm:v2:{user_id}, TTL 6h)
                             → NATS publish (hr.received)
                                    ↓
-                              ws-gateway → tokio broadcast → 各 WS クライアント
+                              ws-gateway → ユーザー別 broadcast (HrHub) → その user を見ている WS クライアントのみ
 ```
 
 pulsoid-ingest の Pulsoid WS ワーカーは接続中、30 秒ごとに WebSocket Ping を送る。Text / Binary / Ping / Pong を 90 秒間ひとつも受信しなければ transport がサイレントに停止したとみなし、接続を捨てて既存の再接続経路 (状態を `pending` に戻してバックオフ後に再接続) へ合流する。これは terminal な `error` ではないので再認可は不要。Pong が返らないこと単独では切断しない — 心拍 Text が流れていれば接続は維持され、逆にセンサーが offline でも Pong が届く限り維持される。
@@ -203,7 +203,19 @@ pulsoid-ingest の Pulsoid WS ワーカーは接続中、30 秒ごとに WebSock
 
 ws-gateway は起動時に直近 6 時間の心拍から Redis を `SET NX EX` で warm-up する (`NX` なので pulsoid-ingest の書き込みを上書きしない)。
 
-WebSocket はアップグレード時に一度だけ認証されるため、トークンの `exp` に達したら close code **4401** で切断する。SPA はリフレッシュしてから再接続する。一方、他人のデータやグループを見る接続は 30 秒ごとに DB へ再認可を問い合わせる。
+ws-gateway の配信は `HrHub` (ユーザー ID → `broadcast` チャネル) で行う。各ソケットは自分が見ているユーザーのチャネルだけを購読するため、心拍 1 件の配信コストはそのユーザーの視聴者数に比例し、全接続数には依存しない。チャネルは最初の購読で作られ、最後の購読 (RAII ガード) が drop された時点でマップから消える。グループ接続はメンバーごとの購読を `StreamMap` で持ち、メンバー増減に合わせて insert / remove する。
+
+WebSocket はアップグレード時に一度だけ認証されるため、トークンの `exp` に達したら close code **4401** で切断する。SPA はリフレッシュしてから再接続する。
+
+他人のデータやグループを見る接続の再認可は、api-backend が DB コミット後に publish する `perm.changed` を契機に即時に行う。イベントは「何が変わったか」だけを伝えるヒントで、ws-gateway は必ず DB を引き直して判断する (イベント自体が権限を与えたり奪ったりすることはない)。権限を失っていれば close code **4403** で切断する。NATS は at-most-once なので、30 秒ごとの再認可もセーフティネットとして残している。
+
+| イベント (`kind`) | 発生元 | 単一ユーザー接続 | グループ接続 |
+|---|---|---|---|
+| `user_visibility_changed` | `PATCH /api/users/me` で `heart_rate_visibility` 指定時 | 対象ユーザー本人なら再確認 | 表示中のメンバーなら差分更新 |
+| `group_membership_changed` | 共有設定変更 / 退出 / 招待受諾 | 閲覧者か対象ユーザーなら再確認 | 同じグループなら差分更新 |
+| `group_deleted` | グループ削除 / オーナー単独退出 | 常に再確認 (所属が消えていて絞り込めないため) | 同じグループなら再確認 → `4403` |
+
+ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒間何も届かなければ (Pong 含む) 切断する。1 ユーザーの同時接続数は `WS_MAX_CONNECTIONS_PER_USER` (既定 10) で制限し、超過時はアップグレード前に 429 を返す。
 
 ブラウザは失敗した WebSocket アップグレードのステータスや本文を読めないため、SPA は接続前に `GET /api/auth/session` でトークンの鮮度を確認する。
 
@@ -213,6 +225,7 @@ WebSocket はアップグレード時に一度だけ認証されるため、ト�
 |---|---|---|
 | `hr.received` | pulsoid-ingest / api-backend (ingest) → ws-gateway | 心拍データ (WS ブロードキャスト用) |
 | `pulsoid.connection.changed` | api-backend / pulsoid-refresher → pulsoid-ingest | トークン変更通知 |
+| `perm.changed` | api-backend → ws-gateway | 閲覧権限に関わる変更の通知 (`PermissionChangeEvent`) |
 
 ## Redis キー
 

@@ -12,6 +12,7 @@ use common::auth::AuthenticatedUser;
 use crate::AppState;
 use crate::models::{HeartRateProfile, SelfUser, UpdateUserRequest, UserRow};
 use common::access::ViewableUserId;
+use common::messages::PermissionChangeEvent;
 
 const SELECT_USER_BY_ID: &str = "SELECT u.id, u.display_name, u.timezone,
             a.provider_image as avatar_url,
@@ -90,6 +91,19 @@ pub async fn update_user(
 
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound("User not found".into()));
+    }
+
+    // Published even when the value did not actually change: telling the two
+    // apart would cost a read, and a redundant event only costs ws-gateway a
+    // re-check.
+    if body.heart_rate_visibility.is_some() {
+        super::utils::publish_perm_changed(
+            &state.nats,
+            PermissionChangeEvent::UserVisibilityChanged {
+                user_id: id.clone(),
+            },
+        )
+        .await;
     }
 
     let row: UserRow = sqlx::query_as(SELECT_USER_BY_ID)

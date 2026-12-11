@@ -32,6 +32,7 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - Redis 接続は `common::redis_conn` の `ConnectionManager` (自動再接続)。**Redis 再起動でサービスの再起動は不要**。
   失敗したコマンドは再実行せず呼び出し元に返すので、ローテーションの Lua が盲目的に再適用されることはない
 - NATS publish 専用: `pulsoid.connection.changed` (OAuth callback / manual token PUT/DELETE 時)、
+  `perm.changed` (公開範囲・グループ所属/共有・グループ削除の DB コミット後、100ms タイムアウトの fire-and-forget)、
   `hr.received` (`POST /api/ingest/heart-rates` 経由、`common::ingest` が publish)
 - **自前クライアント ingest**: `POST /api/ingest/heart-rates` は `Authorization: Bearer hrm_...` のみで認証 (Cookie を読まない)。
   そのため Origin 検証の外に置く。`compose_app` が browser_routes (Origin 検証) と ingest_routes (Bearer + 16 KiB 上限 + no-store)
@@ -43,7 +44,10 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 
 ### WS Gateway (ws-gateway)
 - axum 0.8 (ws feature) WebSocket 配信専用プロセス。HTTP API の再起動で WS が切れないよう分離
-- NATS `hr.received` を subscribe → `tokio::sync::broadcast` → WS クライアントに push
+- NATS `hr.received` を subscribe → `HrHub` (ユーザー別 `broadcast`、`src/hub.rs`) → そのユーザーを見ている WS クライアントのみに push。
+  チャネルは最後の購読ガード drop でマップから削除。グループ接続は `StreamMap` でメンバー別購読を動的に insert / remove
+- NATS `perm.changed` を subscribe → 他人/グループを見る接続が即時に DB で再認可し、失っていれば close code `4403`。30 秒周期の再認可はセーフティネットとして残置
+- 30 秒ごとに Ping、クライアントから 90 秒何も届かなければ切断。1 ユーザーの同時接続は `WS_MAX_CONNECTIONS_PER_USER` (既定 10) まで、超過は 429
 - 起動時に DB から `latest_bpm:*` を `SET NX EX` で warm-up (pulsoid-ingest 書き込みを上書きしない)
 - `/api/ws/me`, `/api/ws/users/{id}`, `/api/ws/groups/{id}` を配信
 - `PUBLIC_ORIGIN` 由来の Origin allowlist (`common::origin`) と `require_auth` (Cookie → JWT ローカル検証) を api-backend と共有
@@ -76,7 +80,9 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - `src/lib/http.ts` が唯一の API クライアント。401 → single-flight リフレッシュ → 1 回だけ再試行。
   リフレッシュが 401 のときだけ `/login` へ、5xx / ネットワーク失敗は一時障害として再試行する
 - `useHeartRateWs` 系フックで latest heart rate をリアルタイム受信。接続前に `/api/auth/session` で鮮度を確認し、
-  close code 4401 を受けたらリフレッシュしてから再接続
+  close code 4401 を受けたらリフレッシュしてから再接続。4403 なら再接続せず `onRevoked` (React Query の invalidate) で 403/404 画面へ。
+  再接続はジッター付き指数バックオフ (遅延の 50-100%)。`status` (`connecting` / `connected` / `reconnecting`) を返し `WsStatusBadge` で表示
+- 最新心拍は `recorded_at` から 30 秒以上経つとグレー表示 + 「N分前」/「最終: HH:MM」(`lib/freshness.ts`, `hooks/use-now.ts` は 10 秒刻み)
 - localStorage / sessionStorage は使わない (トークンは HttpOnly Cookie)
 - nginx がすべてのプロキシ (HTTP API, WebSocket, Auth) と SPA 配信を担当
 
@@ -92,6 +98,7 @@ cd backend && cargo run -p api-backend
 # WS Gateway
 cd backend && cargo run -p ws-gateway
 # DATABASE_URL, REDIS_URL, NATS_URL, PUBLIC_ORIGIN, JWT_ISSUER, JWT_AUDIENCE, JWT_PUBLIC_KEYS 環境変数
+# 任意: WS_MAX_CONNECTIONS_PER_USER (既定 10、正の整数以外は起動時 panic)
 # PUBLIC_ORIGIN は Origin ヘッダ検証と Cookie 属性の決定に使用。未設定なら起動時 panic (fail-closed)
 
 # Pulsoid Ingest
@@ -149,6 +156,7 @@ docker compose up --build
 - サービス間通信: NATS (Core NATS, JetStream 不使用)
   - `hr.received`: pulsoid-ingest / api-backend (ingest API) → ws-gateway (心拍データ、WS broadcast 用)
   - `pulsoid.connection.changed`: api-backend / pulsoid-refresher → pulsoid-ingest (トークン変更通知)
+  - `perm.changed`: api-backend → ws-gateway (閲覧権限に関わる変更。ヒントのみで ws-gateway は DB を引き直す)
 - OAuth token refresh は pulsoid-refresher が DB スキャンで proactive に実行 (NATS 要求経路は廃止)
 - Latest heart rate は WebSocket でリアルタイム配信 (NATS → Redis → broadcast → WS push、ws-gateway 担当)
 - Origin 検証は `common::origin`。api-backend は unsafe メソッドのみ (`require_origin_unsafe`)、ws-gateway は全リクエスト (`require_origin_always`)

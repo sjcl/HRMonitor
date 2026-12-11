@@ -13,7 +13,11 @@ import {
 } from "../lib/groups-api";
 import { UserAvatar } from "../components/user-avatar";
 import { GroupHeartRateChart } from "../components/group-heart-rate-chart";
-import { useGroupHeartRateWs } from "../lib/ws";
+import { useGroupHeartRateWs, type LatestHeartRate } from "../lib/ws";
+import { WsStatusBadge } from "../components/ws-status-badge";
+import { ApiError } from "../lib/api";
+import { formatStaleAge, isStale } from "../lib/freshness";
+import { useNow } from "../hooks/use-now";
 import { useState } from "react";
 import { useCurrentUser } from "../lib/auth";
 
@@ -23,12 +27,20 @@ export function GroupDetailPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
-  const { data: group, isLoading } = useQuery({
+  const { data: group, isLoading, error } = useQuery({
     queryKey: ["group", id],
     queryFn: () => getGroup(id),
   });
 
-  const { data: liveHrData, reconnectCount } = useGroupHeartRateWs(group ? id : null);
+  const {
+    data: liveHrData,
+    reconnectCount,
+    status: wsStatus,
+  } = useGroupHeartRateWs(group && !error ? id : null, {
+    // The gateway closed with 4403 (left, removed, or the group was deleted):
+    // refetch so the 404 lands and the page switches to its error view.
+    onRevoked: () => queryClient.invalidateQueries({ queryKey: ["group", id] }),
+  });
 
   const [invitesOpen, setInvitesOpen] = useState(false);
 
@@ -101,6 +113,16 @@ export function GroupDetailPage() {
   });
 
   if (isLoading) return <p className="text-gray-400">読み込み中...</p>;
+  // Checked before `group`: a failed refetch keeps the previous data, and a
+  // revoked viewer must not keep seeing it.
+  if (error) {
+    const gone = error instanceof ApiError && (error.status === 404 || error.status === 403);
+    return (
+      <p className="text-gray-400">
+        {gone ? "グループが見つかりません" : "グループを読み込めませんでした"}
+      </p>
+    );
+  }
   if (!group) return <p className="text-gray-400">グループが見つかりません</p>;
 
   const inviteUrl = newInviteToken
@@ -115,9 +137,12 @@ export function GroupDetailPage() {
       {/* Header */}
       <div className="flex items-center justify-between mb-6">
         <div>
-          <h1 className="text-2xl font-bold">
-            {formatGroupDisplayName(group.display_name, group.name, group.members.length)}
-          </h1>
+          <div className="flex items-center gap-3">
+            <h1 className="text-2xl font-bold">
+              {formatGroupDisplayName(group.display_name, group.name, group.members.length)}
+            </h1>
+            <WsStatusBadge status={wsStatus} />
+          </div>
           {group.name && (
             <p className="text-sm text-gray-400 mt-1">
               グループ名: {group.name}
@@ -231,18 +256,7 @@ export function GroupDetailPage() {
                   )}
                 </div>
                 <div className="flex items-center gap-3">
-                  <span className="w-24 text-right text-lg font-mono font-bold text-red-400">
-                    {hr ? `${hr.bpm} BPM` : ""}
-                  </span>
-                  <span className="w-16 text-xs text-gray-400">
-                    {hr
-                      ? new Date(hr.recorded_at * 1000).toLocaleTimeString("ja-JP", {
-                          hour: "2-digit",
-                          minute: "2-digit",
-                          second: "2-digit",
-                        })
-                      : ""}
-                  </span>
+                  <MemberReading hr={hr} />
                   <span
                     className={`w-12 text-right text-sm ${
                       member.sharing ? "text-green-400" : "text-gray-500"
@@ -430,5 +444,38 @@ export function GroupDetailPage() {
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * One member's current-BPM readout. Owns its `useNow` tick so the 10 s
+ * refresh re-renders only these cells, not the whole page and its chart.
+ * Past 30 s (`STALE_AFTER_SECS`) the value is toned down and labelled with
+ * its age so it is not read as live.
+ */
+function MemberReading({ hr }: { hr: LatestHeartRate | undefined }) {
+  const now = useNow();
+  const stale = hr ? isStale(hr.recorded_at, now) : false;
+  return (
+    <>
+      <span
+        className={`w-24 text-right text-lg font-mono font-bold ${
+          stale ? "text-gray-400" : "text-red-400"
+        }`}
+      >
+        {hr ? `${hr.bpm} BPM` : ""}
+      </span>
+      <span className="w-20 text-xs text-gray-400">
+        {hr
+          ? stale
+            ? formatStaleAge(hr.recorded_at, now)
+            : new Date(hr.recorded_at * 1000).toLocaleTimeString("ja-JP", {
+                hour: "2-digit",
+                minute: "2-digit",
+                second: "2-digit",
+              })
+          : ""}
+      </span>
+    </>
   );
 }
