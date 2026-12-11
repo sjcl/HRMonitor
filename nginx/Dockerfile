@@ -7,7 +7,7 @@
 #
 # The build context is the repository root (see docker-compose.yml) because
 # this image now needs frontend/ as well as nginx/.
-FROM node:24-alpine AS builder
+FROM node:26-alpine AS builder
 WORKDIR /app
 
 # Dependencies first, so a source-only change reuses this layer.
