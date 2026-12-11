@@ -114,8 +114,14 @@ pub async fn redirect_to_pulsoid(
     .await?;
 
     let (oauth_state,) = row.ok_or_else(|| {
+        // request_id is attacker-controlled path input: slice on a char
+        // boundary so multi-byte input (e.g. "あいうえお") cannot panic.
+        let prefix_end = request_id
+            .char_indices()
+            .nth(8)
+            .map_or(request_id.len(), |(i, _)| i);
         tracing::warn!(
-            request_id_prefix = &request_id[..request_id.len().min(8)],
+            request_id_prefix = &request_id[..prefix_end],
             "Invalid or expired connect request"
         );
         AppError::BadRequest("Invalid or expired request".into())
