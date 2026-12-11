@@ -80,6 +80,7 @@ dependencies = [
  "common",
  "hex",
  "hmac 0.13.0",
+ "http-body-util",
  "rand 0.10.5",
  "redis",
  "reqwest",
@@ -89,6 +90,7 @@ dependencies = [
  "sqlx",
  "subtle",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -446,6 +448,7 @@ name = "common"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "async-nats",
  "axum",
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
