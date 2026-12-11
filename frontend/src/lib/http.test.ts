@@ -5,6 +5,7 @@ import {
   __resetRefreshStateForTests,
   ensureFreshToken,
   fetchJson,
+  fetchJsonWithHeaders,
   redirectToLogin,
   refreshSession,
 } from "./http";
@@ -306,5 +307,30 @@ describe("ensureFreshToken", () => {
   it("reports unavailable when the session endpoint cannot be reached", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("offline")));
     await expect(ensureFreshToken()).resolves.toEqual({ status: "unavailable" });
+  });
+});
+
+describe("fetchJsonWithHeaders", () => {
+  it("returns the parsed body and the response headers", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => [1, 2],
+        headers: new Headers({ "X-Result-Truncated": "true" }),
+      } as unknown as Response),
+    );
+    const { data, headers } = await fetchJsonWithHeaders<number[]>("/api/x");
+    expect(data).toEqual([1, 2]);
+    expect(headers.get("x-result-truncated")).toBe("true");
+  });
+
+  it("throws ApiError on failure like fetchJson", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(400, { error: "bad" })));
+    await expect(fetchJsonWithHeaders("/api/x")).rejects.toMatchObject({
+      status: 400,
+      message: "bad",
+    });
   });
 });

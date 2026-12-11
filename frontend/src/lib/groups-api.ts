@@ -1,4 +1,9 @@
-import { fetchJson, jsonBody } from "./http";
+import {
+  RESULT_TRUNCATED_HEADER,
+  fetchJson,
+  fetchJsonWithHeaders,
+  jsonBody,
+} from "./http";
 
 // --- Types ---
 
@@ -164,10 +169,18 @@ export function acceptInvite(token: string, sharing: boolean = true) {
   return fetchJson<AcceptInviteResponse>(`/api/invites/${token}/accept`, jsonBody("POST", { sharing }));
 }
 
-export function getGroupHeartRates(groupId: string, period: string) {
-  return fetchJson<GroupHeartRateRecord[]>(
+/**
+ * Raw group samples. The server caps the result (newest rows kept) and sets
+ * `X-Result-Truncated` when it had to drop older ones.
+ */
+export async function getGroupHeartRates(
+  groupId: string,
+  period: string,
+): Promise<{ records: GroupHeartRateRecord[]; truncated: boolean }> {
+  const { data, headers } = await fetchJsonWithHeaders<GroupHeartRateRecord[]>(
     `/api/groups/${groupId}/heart-rates?period=${period}`,
   );
+  return { records: data, truncated: headers.get(RESULT_TRUNCATED_HEADER) === "true" };
 }
 
 export function getGroupMinuteStats(groupId: string, period: string) {

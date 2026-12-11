@@ -67,7 +67,7 @@ export function GroupHeartRateChart({
     [members, currentUserId],
   );
 
-  const { data: rawRecords, isPending: isPendingRaw } = useQuery({
+  const { data: rawResult, isPending: isPendingRaw } = useQuery({
     queryKey: ["group-heart-rates", groupId, range.label],
     queryFn: () => getGroupHeartRates(groupId, range.label),
     enabled: !useMinuteStats,
@@ -178,7 +178,7 @@ export function GroupHeartRateChart({
 
     // API data
     const apiTimestamps = new Set<string>();
-    for (const r of rawRecords ?? []) {
+    for (const r of rawResult?.records ?? []) {
       if (r.timestamp < cutoff) continue;
       const bucket = Math.round(r.timestamp / BUCKET_SIZE) * BUCKET_SIZE;
       apiTimestamps.add(`${r.user_id}:${r.timestamp}`);
@@ -207,7 +207,7 @@ export function GroupHeartRateChart({
         ...row,
         timestamp: (row._ts as number) * 1000,
       }));
-  }, [rawRecords, wsBuffer, minuteRecords, isRealtime, range.seconds, useMinuteStats]);
+  }, [rawResult, wsBuffer, minuteRecords, isRealtime, range.seconds, useMinuteStats]);
 
   const xTicks = useMemo(
     () => computeTicks(chartData as Array<{ timestamp: number }>),
@@ -243,6 +243,12 @@ export function GroupHeartRateChart({
           </button>
         ))}
       </div>
+
+      {!useMinuteStats && rawResult?.truncated && (
+        <p className="mb-2 text-xs text-amber-400" role="status">
+          データ量が上限に達したため、期間の古い側の一部を省略して表示しています。
+        </p>
+      )}
 
       {isPending ? (
         <div className="p-8 text-center text-gray-500">Loading...</div>

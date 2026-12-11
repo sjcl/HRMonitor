@@ -118,6 +118,32 @@ export async function fetchJson<T>(
   init?: RequestInit,
   opts?: { redirectOn401?: boolean },
 ): Promise<T> {
+  const res = await fetchOk(url, init, opts);
+  if (res.status === 204) return undefined as T;
+  return res.json() as Promise<T>;
+}
+
+/**
+ * `fetchJson`, plus the response headers. For endpoints that report metadata
+ * out of band, such as `X-Result-Truncated` on capped heart-rate queries.
+ */
+export async function fetchJsonWithHeaders<T>(
+  url: string,
+  init?: RequestInit,
+  opts?: { redirectOn401?: boolean },
+): Promise<{ data: T; headers: Headers }> {
+  const res = await fetchOk(url, init, opts);
+  return { data: (await res.json()) as T, headers: res.headers };
+}
+
+/** Set to "true" by the API when a capped query dropped rows. */
+export const RESULT_TRUNCATED_HEADER = "X-Result-Truncated";
+
+async function fetchOk(
+  url: string,
+  init?: RequestInit,
+  opts?: { redirectOn401?: boolean },
+): Promise<Response> {
   const redirect = opts?.redirectOn401 !== false;
   let res = await fetch(url, init);
 
@@ -140,8 +166,7 @@ export async function fetchJson<T>(
   }
 
   if (!res.ok) throw await parseError(res);
-  if (res.status === 204) return undefined as T;
-  return res.json() as Promise<T>;
+  return res;
 }
 
 /** JSON body helper, so no call site hand-writes the content type. */

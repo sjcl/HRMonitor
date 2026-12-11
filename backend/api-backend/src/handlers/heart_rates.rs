@@ -1,6 +1,8 @@
 use axum::Extension;
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::http::{HeaderName, HeaderValue};
+use axum::response::{IntoResponse, Response};
 use chrono::NaiveDate;
 use common::time::unix_now_secs;
 use std::sync::Arc;
@@ -33,6 +35,41 @@ const MAX_GROUP_RAW_PERIOD_SECS: i64 = 3600;
 /// When it bites, the newest rows are kept: the realtime chart appends live
 /// WebSocket data to the end, so the recent edge matters most.
 const MAX_GROUP_RAW_ROWS: i64 = 50_000;
+
+/// Set (to `true`) when a capped endpoint dropped rows to stay under its
+/// limit. Absent otherwise. A header rather than a body field so the response
+/// stays a plain JSON array for existing clients.
+pub const RESULT_TRUNCATED_HEADER: HeaderName = HeaderName::from_static("x-result-truncated");
+
+/// Each capped query asks for `limit + 1` rows: getting the extra row back is
+/// how the handler knows rows were cut. Which end it drops depends on which
+/// side that endpoint keeps.
+enum Keep {
+    /// Rows are ascending and the earliest ones are kept: drop from the end.
+    Oldest,
+    /// Rows are ascending and the newest ones are kept: drop from the start.
+    Newest,
+}
+
+fn capped_json<T: serde::Serialize>(mut rows: Vec<T>, limit: i64, keep: Keep) -> Response {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let truncated = rows.len() > limit;
+    if truncated {
+        let excess = rows.len() - limit;
+        match keep {
+            Keep::Oldest => rows.truncate(limit),
+            Keep::Newest => {
+                rows.drain(..excess);
+            }
+        }
+    }
+    let mut resp = Json(rows).into_response();
+    if truncated {
+        resp.headers_mut()
+            .insert(RESULT_TRUNCATED_HEADER, HeaderValue::from_static("true"));
+    }
+    resp
+}
 
 fn parse_date(s: &str) -> Result<NaiveDate, AppError> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d")
@@ -83,7 +120,7 @@ pub async fn heart_rates_by_date(
     State(state): State<Arc<AppState>>,
     ViewableUserId(user_id): ViewableUserId,
     Query(params): Query<HeartRateByDateQuery>,
-) -> Result<Json<Vec<HeartRateResponse>>, AppError> {
+) -> Result<Response, AppError> {
     parse_date(&params.date)?;
 
     let records: Vec<HeartRateResponse> = sqlx::query_as(
@@ -98,11 +135,11 @@ pub async fn heart_rates_by_date(
     )
     .bind(&user_id)
     .bind(&params.date)
-    .bind(MAX_BY_DATE_ROWS)
+    .bind(MAX_BY_DATE_ROWS + 1)
     .fetch_all(&state.db)
     .await?;
 
-    Ok(Json(records))
+    Ok(capped_json(records, MAX_BY_DATE_ROWS, Keep::Oldest))
 }
 
 fn parse_group_raw_period(s: &str) -> Result<i64, AppError> {
@@ -209,7 +246,7 @@ pub async fn group_heart_rates(
     Path(group_id): Path<String>,
     Extension(auth_user): Extension<AuthenticatedUser>,
     Query(params): Query<HeartRateQuery>,
-) -> Result<Json<Vec<GroupHeartRateResponse>>, AppError> {
+) -> Result<Response, AppError> {
     let seconds = parse_group_raw_period(&params.period)?;
     let now = unix_now_secs();
     let from = now - seconds;
@@ -239,11 +276,11 @@ pub async fn group_heart_rates(
     .bind(&auth_user.id)
     .bind(from)
     .bind(PRIVATE)
-    .bind(MAX_GROUP_RAW_ROWS)
+    .bind(MAX_GROUP_RAW_ROWS + 1)
     .fetch_all(&state.db)
     .await?;
 
-    Ok(Json(records))
+    Ok(capped_json(records, MAX_GROUP_RAW_ROWS, Keep::Newest))
 }
 
 pub async fn group_minute_stats(
@@ -288,6 +325,34 @@ pub async fn group_minute_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn body_of(resp: Response) -> Vec<i32> {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn capped_json_without_truncation_has_no_header() {
+        let resp = capped_json(vec![1, 2, 3], 3, Keep::Oldest);
+        assert!(resp.headers().get(RESULT_TRUNCATED_HEADER).is_none());
+        assert_eq!(body_of(resp).await, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn capped_json_keep_oldest_drops_the_end() {
+        let resp = capped_json(vec![1, 2, 3, 4], 3, Keep::Oldest);
+        assert_eq!(resp.headers()[RESULT_TRUNCATED_HEADER], "true");
+        assert_eq!(body_of(resp).await, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn capped_json_keep_newest_drops_the_start() {
+        let resp = capped_json(vec![1, 2, 3, 4], 3, Keep::Newest);
+        assert_eq!(resp.headers()[RESULT_TRUNCATED_HEADER], "true");
+        assert_eq!(body_of(resp).await, vec![2, 3, 4]);
+    }
 
     #[test]
     fn group_raw_period_accepts_up_to_one_hour() {

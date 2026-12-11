@@ -5,6 +5,8 @@ import {
   fetchJson,
   jsonBody,
   redirectToLogin,
+  RESULT_TRUNCATED_HEADER,
+  fetchJsonWithHeaders,
 } from "./http";
 
 // Re-exported: components catch ApiError to render 403/404 states.
@@ -168,9 +170,17 @@ export function getHeartRates(userId: string, period: string) {
   );
 }
 
-export function getHeartRatesByDate(userId: string, date: string) {
-  return fetchJson<HeartRateRecord[]>(
+/**
+ * Raw samples for one local day. The server caps the result (earliest rows
+ * kept) and sets `X-Result-Truncated` when it had to drop later ones.
+ */
+export async function getHeartRatesByDate(
+  userId: string,
+  date: string,
+): Promise<{ records: HeartRateRecord[]; truncated: boolean }> {
+  const { data, headers } = await fetchJsonWithHeaders<HeartRateRecord[]>(
     `/api/users/${userId}/heart-rates/by-date?date=${date}`
   );
+  return { records: data, truncated: headers.get(RESULT_TRUNCATED_HEADER) === "true" };
 }
 
