@@ -17,6 +17,12 @@
 //! 3. **Live** — `hr.received` is published only when step 2 actually wrote.
 //!    Best-effort: history and the cache are already correct, and the next
 //!    sample refreshes live state.
+//!
+//! pulsoid-ingest runs steps 2–3 per frame through [`record_live`] and defers
+//! step 1 to a shared batch writer that flushes rows of many users at once
+//! with [`insert_samples_multi`]. The HTTP ingest keeps the all-in-one
+//! [`record_samples`]: a client's batch is already a batch, and it must learn
+//! whether its history was stored.
 
 use std::time::Duration;
 
@@ -131,10 +137,27 @@ pub async fn record_samples(
         .await
         .map_err(IngestError::Db)?;
 
-    let latest = match update_latest(redis, user_id, newest, now)
+    let latest = record_live(nats, redis, user_id, newest, now)
         .await
-        .map_err(IngestError::Redis)?
-    {
+        .map_err(IngestError::Redis)?;
+
+    Ok(RecordOutcome { inserted, latest })
+}
+
+/// Steps 2 and 3 alone: offer `sample` as the live value and, if it became
+/// the live value, publish `hr.received`.
+///
+/// For callers that persist history on their own schedule (pulsoid-ingest's
+/// batch writer). Callers must not skip history on a Redis error: the sample
+/// is still a real measurement.
+pub async fn record_live(
+    nats: &async_nats::Client,
+    redis: &mut redis::aio::ConnectionManager,
+    user_id: &str,
+    sample: HeartRateSample,
+    now: i64,
+) -> Result<LatestOutcome, redis::RedisError> {
+    Ok(match update_latest(redis, user_id, sample, now).await? {
         LatestWrite::Written(update) => {
             publish_hr_received(nats, &update).await;
             LatestOutcome::Updated
@@ -142,9 +165,9 @@ pub async fn record_samples(
         LatestWrite::Stale => {
             tracing::info!(
                 user_id = %user_id,
-                recorded_at = newest.recorded_at,
+                recorded_at = sample.recorded_at,
                 now,
-                age_secs = now - newest.recorded_at,
+                age_secs = now - sample.recorded_at,
                 "skipping latest_bpm SET and hr.received publish for stale measurement"
             );
             LatestOutcome::Stale
@@ -152,14 +175,12 @@ pub async fn record_samples(
         LatestWrite::Superseded => {
             tracing::debug!(
                 user_id = %user_id,
-                recorded_at = newest.recorded_at,
+                recorded_at = sample.recorded_at,
                 "latest_bpm already holds a newer measurement; history only"
             );
             LatestOutcome::Superseded
         }
-    };
-
-    Ok(RecordOutcome { inserted, latest })
+    })
 }
 
 /// Bulk-insert into `heart_rate_records` with one statement.
@@ -180,6 +201,51 @@ pub async fn insert_samples(
     .bind(&recorded)
     .bind(&bpms)
     .bind(now)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// One history row of any user, for [`insert_samples_multi`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchRow {
+    pub user_id: String,
+    pub bpm: i32,
+    /// Unix seconds.
+    pub recorded_at: i64,
+    /// Unix seconds: when the sample reached us, not when it was flushed.
+    pub received_at: i64,
+}
+
+/// Bulk-insert rows of possibly many users with one statement.
+///
+/// Same shape as [`insert_samples`] but with per-row `user_id` and
+/// `received_at`, so a writer shared by every Pulsoid worker can flush them
+/// all in one round-trip. An empty slice is a no-op.
+pub async fn insert_samples_multi(db: &PgPool, rows: &[BatchRow]) -> Result<u64, sqlx::Error> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut user_ids: Vec<&str> = Vec::with_capacity(rows.len());
+    let mut recorded: Vec<i64> = Vec::with_capacity(rows.len());
+    let mut bpms: Vec<i32> = Vec::with_capacity(rows.len());
+    let mut received: Vec<i64> = Vec::with_capacity(rows.len());
+    for r in rows {
+        user_ids.push(&r.user_id);
+        recorded.push(r.recorded_at);
+        bpms.push(r.bpm);
+        received.push(r.received_at);
+    }
+    let result = sqlx::query(
+        "INSERT INTO heart_rate_records (user_id, recorded_at, bpm, received_at)
+         SELECT s.user_id, to_timestamp(s.recorded_at), s.bpm, to_timestamp(s.received_at)
+         FROM UNNEST($1::text[], $2::int8[], $3::int4[], $4::int8[])
+           AS s(user_id, recorded_at, bpm, received_at)",
+    )
+    .bind(&user_ids)
+    .bind(&recorded)
+    .bind(&bpms)
+    .bind(&received)
     .execute(db)
     .await?;
     Ok(result.rows_affected())

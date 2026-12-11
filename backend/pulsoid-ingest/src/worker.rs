@@ -10,11 +10,12 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::{Bytes, Message, Utf8Bytes};
 
-use common::ingest::{HeartRateSample, record_samples};
+use common::ingest::{BatchRow, HeartRateSample, record_live};
 use common::pulsoid_state::ConnectionState;
 use common::time::unix_now_secs;
 use common::token_encryption::TokenEncryption;
 
+use crate::batch_writer::BatchSender;
 use crate::models::{PulsoidConnectionRow, PulsoidMessage, SOURCE_OAUTH};
 
 const PULSOID_WS_URL: &str = "wss://dev.pulsoid.net/api/v1/data/real_time";
@@ -51,6 +52,7 @@ pub async fn run_worker(
     db: PgPool,
     nats: async_nats::Client,
     redis: redis::aio::ConnectionManager,
+    batch: BatchSender,
     encryption: Arc<TokenEncryption>,
     user_id: String,
     revision: i32,
@@ -239,9 +241,9 @@ pub async fn run_worker(
                 // session loop needs to own what it writes to, while the
                 // reconnect loop keeps using the originals.
                 let mut handler = IngestTextHandler {
-                    db: db.clone(),
                     nats: nats.clone(),
                     redis: redis.clone(),
+                    batch: batch.clone(),
                     user_id: user_id.clone(),
                 };
 
@@ -404,16 +406,22 @@ trait TextHandler {
 
 /// Production [`TextHandler`]: forwards to [`handle_message`].
 struct IngestTextHandler {
-    db: PgPool,
     nats: async_nats::Client,
     redis: redis::aio::ConnectionManager,
+    batch: BatchSender,
     user_id: String,
 }
 
 impl TextHandler for IngestTextHandler {
     async fn handle(&mut self, text: Utf8Bytes) {
-        if let Err(e) =
-            handle_message(&self.db, &self.nats, &mut self.redis, &self.user_id, &text).await
+        if let Err(e) = handle_message(
+            &self.nats,
+            &mut self.redis,
+            &self.batch,
+            &self.user_id,
+            &text,
+        )
+        .await
         {
             tracing::warn!(user_id = %self.user_id, "Failed to handle message: {e}");
         }
@@ -563,23 +571,37 @@ async fn persist_terminal_error_best_effort(
     let _ = persist_state_best_effort(db, user_id, revision, ConnectionState::Error, error).await;
 }
 
+/// One Pulsoid frame: live path now, history later.
+///
+/// 1. **Live** — `latest_bpm` compare-and-set and, if it wrote, `hr.received`,
+///    via the same [`record_live`] the HTTP ingest uses, so staleness and
+///    ordering rules stay in one place. Done inline: viewers see the reading
+///    as fast as before.
+/// 2. **History** — queued for the shared [`BatchSender`]; never waits on the
+///    database. Queued even when step 1 failed: Redis being down does not
+///    make the measurement any less real.
 async fn handle_message(
-    db: &PgPool,
     nats: &async_nats::Client,
     redis: &mut redis::aio::ConnectionManager,
+    batch: &BatchSender,
     user_id: &str,
     text: &str,
 ) -> Result<(), String> {
     let now = unix_now_secs();
     let sample = parse_message(text, now)?;
     metrics::counter!("pulsoid_samples_received_total").increment(1);
-    // History, latest_bpm and hr.received are all owned by the shared write
-    // path, so a Pulsoid frame and a self-hosted client's POST obey exactly
-    // the same staleness and ordering rules.
-    record_samples(db, nats, redis, user_id, &[sample], now)
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+
+    let live = record_live(nats, redis, user_id, sample, now).await;
+
+    batch.enqueue(BatchRow {
+        user_id: user_id.to_owned(),
+        bpm: sample.bpm,
+        recorded_at: sample.recorded_at,
+        received_at: now,
+    });
+
+    live.map(|_| ())
+        .map_err(|e| format!("latest_bpm Redis write failed (history still queued): {e}"))
 }
 
 /// Parse and validate one Pulsoid frame. `measured_at` is in milliseconds;
