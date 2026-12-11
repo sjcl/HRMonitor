@@ -1,26 +1,48 @@
 use axum::Extension;
+use axum::Json;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, close_code};
 use axum::extract::{Path, State, WebSocketUpgrade};
-use axum::response::IntoResponse;
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use redis::{AsyncCommands, RedisError};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::time::{Duration, Interval, interval};
+use tokio::sync::broadcast;
+use tokio::time::{Duration, Instant, Interval, MissedTickBehavior, interval, interval_at};
+use tokio_stream::StreamMap;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
 use crate::WsState;
+use crate::hub::{ConnectionPermit, UserSubscription};
 use common::access::ViewableUserId;
 
 use common::access::{ensure_active_member, ensure_can_view_user};
 use common::auth::AuthenticatedUser;
 use common::error::AppError;
 use common::jwt::Claims;
-use common::messages::HeartRateReceived;
+use common::messages::{HeartRateReceived, PermissionChangeEvent};
 use common::redis_keys::latest_bpm_key;
 use common::time::unix_now_secs;
 use common::visibility::values::PRIVATE;
+
+/// Keepalive Ping cadence. Same design as pulsoid-ingest's upstream worker.
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// A client that sends nothing at all — not even the Pong every browser
+/// answers our Ping with — for this long is gone (sleeping laptop, dropped
+/// NAT mapping). Three Ping intervals, so two lost Pongs are tolerated.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Upper bound on writing one Ping. A socket whose send buffer is wedged by a
+/// peer that stopped reading must not keep the task alive indefinitely.
+const PING_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Periodic re-authorization for sockets that watch someone else. Since
+/// `perm.changed` makes revocation immediate, this is only the safety net for
+/// a lost NATS event.
+const REAUTH_INTERVAL: Duration = Duration::from_secs(30);
+/// Redis re-read that repairs anything a lagged channel or a warm-up race made
+/// us miss.
+const SELF_HEAL_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Close frame sent by every WS handler when the shutdown token fires.
 /// Shared so production code and tests stay locked on the same 1001 + reason.
@@ -41,6 +63,20 @@ pub(crate) fn token_expired_close_frame() -> Message {
     Message::Close(Some(CloseFrame {
         code: CLOSE_TOKEN_EXPIRED,
         reason: Utf8Bytes::from_static("access token expired"),
+    }))
+}
+
+/// Application close code meaning "you may no longer view this".
+///
+/// Sent when re-authorization finds the viewer lost access (visibility set
+/// to private, sharing turned off, someone left, or the group was deleted).
+/// Distinct from 4401: refreshing the token will not bring access back.
+pub(crate) const CLOSE_PERMISSION_REVOKED: u16 = 4403;
+
+pub(crate) fn permission_revoked_close_frame() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CLOSE_PERMISSION_REVOKED,
+        reason: Utf8Bytes::from_static("permission revoked"),
     }))
 }
 
@@ -65,6 +101,32 @@ enum WsServerMessage {
     },
 }
 
+/// Takes one of the connecting user's socket slots.
+///
+/// Must run before `on_upgrade`: once the 101 is sent there is no status code
+/// left to refuse with. On `None` answer with [`too_many_connections`].
+fn acquire_connection_slot(
+    state: &WsState,
+    auth_user: &AuthenticatedUser,
+) -> Option<ConnectionPermit> {
+    let permit = state.conn_limiter.try_acquire(&auth_user.id);
+    if permit.is_none() {
+        tracing::info!(
+            user_id = %auth_user.id,
+            "WebSocket refused: per-user connection limit reached"
+        );
+    }
+    permit
+}
+
+fn too_many_connections() -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(serde_json::json!({ "error": "Too many open WebSocket connections" })),
+    )
+        .into_response()
+}
+
 // ---------------------------------------------------------------------------
 // /api/ws/me — own heart rate (no reauth needed)
 // ---------------------------------------------------------------------------
@@ -74,14 +136,19 @@ pub async fn my_heart_rate_ws(
     State(state): State<Arc<WsState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
     Extension(claims): Extension<Claims>,
-) -> impl IntoResponse {
+) -> Response {
+    let Some(permit) = acquire_connection_slot(&state, &auth_user) else {
+        return too_many_connections();
+    };
     let user_id = auth_user.id.clone();
     let token_exp = claims.exp;
-    ws.on_upgrade(move |socket| handle_single_user_ws(socket, state, user_id, None, token_exp))
+    ws.on_upgrade(move |socket| {
+        handle_single_user_ws(socket, state, user_id, None, token_exp, permit)
+    })
 }
 
 // ---------------------------------------------------------------------------
-// /api/ws/users/{id} — specific user's heart rate (reauth every 30s)
+// /api/ws/users/{id} — specific user's heart rate (reauth on perm.changed + every 30s)
 // ---------------------------------------------------------------------------
 
 pub async fn user_heart_rate_ws(
@@ -90,20 +157,23 @@ pub async fn user_heart_rate_ws(
     State(state): State<Arc<WsState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
     Extension(claims): Extension<Claims>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Response {
+    let Some(permit) = acquire_connection_slot(&state, &auth_user) else {
+        return too_many_connections();
+    };
     let reauth = if auth_user.id == target_id {
         None
     } else {
         Some(auth_user)
     };
     let token_exp = claims.exp;
-    Ok(ws.on_upgrade(move |socket| {
-        handle_single_user_ws(socket, state, target_id, reauth, token_exp)
-    }))
+    ws.on_upgrade(move |socket| {
+        handle_single_user_ws(socket, state, target_id, reauth, token_exp, permit)
+    })
 }
 
 // ---------------------------------------------------------------------------
-// /api/ws/groups/{id} — group heart rates (reauth every 30s)
+// /api/ws/groups/{id} — group heart rates (reauth on perm.changed + every 30s)
 // ---------------------------------------------------------------------------
 
 pub async fn group_heart_rate_ws(
@@ -112,10 +182,15 @@ pub async fn group_heart_rate_ws(
     State(state): State<Arc<WsState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
     Extension(claims): Extension<Claims>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<Response, AppError> {
     ensure_active_member(&state.db, &group_id, &auth_user.id).await?;
+    let Some(permit) = acquire_connection_slot(&state, &auth_user) else {
+        return Ok(too_many_connections());
+    };
     let token_exp = claims.exp;
-    Ok(ws.on_upgrade(move |socket| handle_group_ws(socket, state, auth_user, group_id, token_exp)))
+    Ok(ws.on_upgrade(move |socket| {
+        handle_group_ws(socket, state, auth_user, group_id, token_exp, permit)
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -128,9 +203,27 @@ async fn handle_single_user_ws(
     target_user_id: String,
     reauth: Option<AuthenticatedUser>, // None = self, skip reauth
     token_exp: i64,
+    // Held for the life of the socket; dropping it frees the slot.
+    _permit: ConnectionPermit,
 ) {
     let (mut sender, mut receiver) = socket.split();
-    let mut broadcast_rx = state.hr_broadcast.subscribe();
+    // Subscribe before reading the snapshot so no update falls in between.
+    let mut hr_sub = state.hr_hub.subscribe(&target_user_id);
+    let mut perm_rx = reauth.as_ref().map(|_| state.perm_broadcast.subscribe());
+
+    // The upgrade handler authorized this view, but a revocation published
+    // between that check and the subscription above would otherwise go
+    // unnoticed until the periodic re-check.
+    if let Some(ref auth_user) = reauth {
+        match check_single_view(&state, auth_user, &target_user_id).await {
+            Reauth::Allowed => {}
+            Reauth::Revoked => {
+                let _ = sender.send(permission_revoked_close_frame()).await;
+                return;
+            }
+            Reauth::Failed => return,
+        }
+    }
 
     let snap = match read_snapshot(&state, std::slice::from_ref(&target_user_id)).await {
         Ok(snap) => snap,
@@ -146,8 +239,8 @@ async fn handle_single_user_ws(
         return;
     }
 
-    let (mut reauth_interval, mut self_heal_interval, mut ping_interval) =
-        make_ws_intervals().await;
+    let (mut reauth_interval, mut self_heal_interval) = make_ws_intervals().await;
+    let mut keepalive = Keepalive::new();
 
     // The upgrade authenticated this socket once; close it when that token
     // would have expired so a long-lived connection cannot outlive its
@@ -156,6 +249,10 @@ async fn handle_single_user_ws(
     tokio::pin!(token_deadline);
 
     loop {
+        // Set by the two re-authorization branches; acted on below so the
+        // close handling lives in one place.
+        let mut recheck = false;
+
         tokio::select! {
             biased;
             _ = state.shutdown.cancelled() => {
@@ -167,30 +264,33 @@ async fn handle_single_user_ws(
                 break;
             }
             should_disconnect = poll_receiver_or_ping(
-                &mut receiver, &mut sender, &mut ping_interval,
+                &mut receiver, &mut sender, &mut keepalive,
             ) => {
                 if should_disconnect { break; }
             }
-            result = broadcast_rx.recv() => {
-                match result {
-                    Ok(update) => {
-                        if update.user_id == target_user_id {
-                            last_sent = Some(update.clone());
-                            let msg = WsServerMessage::Update { data: update };
-                            if !send_ws_message(&mut sender, &msg).await { break; }
+            signal = next_perm_signal(&mut perm_rx) => {
+                if let Some(ref auth_user) = reauth {
+                    recheck = match signal {
+                        PermSignal::Event(ev) => {
+                            affects_single_view(&ev, &auth_user.id, &target_user_id)
                         }
+                        // Some events were dropped; any of them could matter.
+                        PermSignal::Lagged => true,
+                    };
+                }
+            }
+            Some(item) = hr_sub.next() => {
+                match item {
+                    Ok(update) => {
+                        last_sent = Some(update.clone());
+                        let msg = WsServerMessage::Update { data: update };
+                        if !send_ws_message(&mut sender, &msg).await { break; }
                     }
-                    Err(e) => if broadcast_error_should_break(e) { break; }
+                    Err(BroadcastStreamRecvError::Lagged(n)) => warn_lagged(n),
                 }
             }
             _ = reauth_interval.tick() => {
-                if let Some(ref auth_user) = reauth
-                    && ensure_can_view_user(&state.db, auth_user, &target_user_id)
-                        .await
-                        .is_err()
-                {
-                    break;
-                }
+                recheck = reauth.is_some();
             }
             _ = self_heal_interval.tick() => {
                 let snap = match read_snapshot(&state, std::slice::from_ref(&target_user_id)).await {
@@ -221,6 +321,65 @@ async fn handle_single_user_ws(
                 }
             }
         }
+
+        if recheck && let Some(ref auth_user) = reauth {
+            match check_single_view(&state, auth_user, &target_user_id).await {
+                Reauth::Allowed => {}
+                Reauth::Revoked => {
+                    let _ = sender.send(permission_revoked_close_frame()).await;
+                    break;
+                }
+                // Fail closed, as before: without an answer we cannot keep
+                // streaming someone else's data. The client reconnects.
+                Reauth::Failed => break,
+            }
+        }
+    }
+}
+
+/// Outcome of re-running an authorization query for an open socket.
+#[derive(Debug, PartialEq, Eq)]
+enum Reauth {
+    Allowed,
+    /// The query answered "no" — close with 4403.
+    Revoked,
+    /// The query itself failed (DB down). Fail closed without claiming the
+    /// permission is gone; the client simply reconnects.
+    Failed,
+}
+
+impl Reauth {
+    fn from_denial(e: &AppError) -> Self {
+        match e {
+            AppError::Forbidden(_) | AppError::NotFound(_) => Reauth::Revoked,
+            _ => Reauth::Failed,
+        }
+    }
+}
+
+async fn check_single_view(
+    state: &WsState,
+    auth_user: &AuthenticatedUser,
+    target_user_id: &str,
+) -> Reauth {
+    match ensure_can_view_user(&state.db, auth_user, target_user_id).await {
+        Ok(()) => Reauth::Allowed,
+        Err(e) => Reauth::from_denial(&e),
+    }
+}
+
+/// Whether `event` can change `viewer`'s right to watch `target`.
+///
+/// Visibility is `target`'s own setting; group access depends on both users'
+/// memberships. A deleted group's memberships are already gone, so whether
+/// either user was in it can no longer be looked up — always re-check.
+fn affects_single_view(event: &PermissionChangeEvent, viewer: &str, target: &str) -> bool {
+    match event {
+        PermissionChangeEvent::UserVisibilityChanged { user_id } => user_id == target,
+        PermissionChangeEvent::GroupMembershipChanged { user_id, .. } => {
+            user_id == target || user_id == viewer
+        }
+        PermissionChangeEvent::GroupDeleted { .. } => true,
     }
 }
 
@@ -228,21 +387,40 @@ async fn handle_single_user_ws(
 // Internal: group WebSocket loop
 // ---------------------------------------------------------------------------
 
+/// Live per-member subscriptions of one group socket, keyed by user id.
+/// Removing an entry is what releases that member's hub channel.
+type MemberStreams = StreamMap<String, UserSubscription>;
+
 async fn handle_group_ws(
     socket: WebSocket,
     state: Arc<WsState>,
     auth_user: AuthenticatedUser,
     group_id: String,
     token_exp: i64,
+    // Held for the life of the socket; dropping it frees the slot.
+    _permit: ConnectionPermit,
 ) {
     let (mut sender, mut receiver) = socket.split();
-    let mut broadcast_rx = state.hr_broadcast.subscribe();
+    // Before the membership read, so no permission change can slip between
+    // the read and the subscription.
+    let mut perm_rx = Some(state.perm_broadcast.subscribe());
 
     let mut members: HashSet<String> =
         match fetch_sharing_members(&state.db, &group_id, &auth_user.id).await {
             Ok(m) => m,
-            Err(_) => return,
+            Err(e) => {
+                if Reauth::from_denial(&e) == Reauth::Revoked {
+                    let _ = sender.send(permission_revoked_close_frame()).await;
+                }
+                return;
+            }
         };
+
+    // Subscribe before reading the snapshot so no update falls in between.
+    let mut streams: MemberStreams = StreamMap::with_capacity(members.len());
+    for uid in &members {
+        streams.insert(uid.clone(), state.hr_hub.subscribe(uid));
+    }
 
     let mut last_sent: HashMap<String, HeartRateReceived> = HashMap::new();
 
@@ -264,8 +442,8 @@ async fn handle_group_ws(
         return;
     }
 
-    let (mut reauth_interval, mut self_heal_interval, mut ping_interval) =
-        make_ws_intervals().await;
+    let (mut reauth_interval, mut self_heal_interval) = make_ws_intervals().await;
+    let mut keepalive = Keepalive::new();
 
     // The upgrade authenticated this socket once; close it when that token
     // would have expired so a long-lived connection cannot outlive its
@@ -274,6 +452,8 @@ async fn handle_group_ws(
     tokio::pin!(token_deadline);
 
     loop {
+        let mut resync = false;
+
         tokio::select! {
             biased;
             _ = state.shutdown.cancelled() => {
@@ -285,61 +465,28 @@ async fn handle_group_ws(
                 break;
             }
             should_disconnect = poll_receiver_or_ping(
-                &mut receiver, &mut sender, &mut ping_interval,
+                &mut receiver, &mut sender, &mut keepalive,
             ) => {
                 if should_disconnect { break; }
             }
-            result = broadcast_rx.recv() => {
-                match result {
+            signal = next_perm_signal(&mut perm_rx) => {
+                resync = match signal {
+                    PermSignal::Event(ev) => affects_group_view(&ev, &group_id, &members),
+                    PermSignal::Lagged => true,
+                };
+            }
+            Some((_, item)) = streams.next(), if !streams.is_empty() => {
+                match item {
                     Ok(update) => {
-                        if members.contains(&update.user_id) {
-                            last_sent.insert(update.user_id.clone(), update.clone());
-                            let msg = WsServerMessage::Update { data: update };
-                            if !send_ws_message(&mut sender, &msg).await { break; }
-                        }
+                        last_sent.insert(update.user_id.clone(), update.clone());
+                        let msg = WsServerMessage::Update { data: update };
+                        if !send_ws_message(&mut sender, &msg).await { break; }
                     }
-                    Err(e) => if broadcast_error_should_break(e) { break; }
+                    Err(BroadcastStreamRecvError::Lagged(n)) => warn_lagged(n),
                 }
             }
             _ = reauth_interval.tick() => {
-                let new_members: HashSet<String> = match fetch_sharing_members(&state.db, &group_id, &auth_user.id).await {
-                    Ok(m) => m,
-                    Err(_) => break,
-                };
-
-                if !new_members.contains(&auth_user.id) {
-                    break;
-                }
-
-                let removed: Vec<String> = members.difference(&new_members).cloned().collect();
-                if !removed.is_empty() {
-                    let mut removal_data: HashMap<String, Option<HeartRateReceived>> =
-                        HashMap::with_capacity(removed.len());
-                    for uid in &removed {
-                        last_sent.remove(uid);
-                        removal_data.insert(uid.clone(), None::<HeartRateReceived>);
-                    }
-                    let msg = WsServerMessage::Snapshot { data: removal_data };
-                    if !send_ws_message(&mut sender, &msg).await { break; }
-                }
-
-                let added: Vec<String> = new_members.difference(&members).cloned().collect();
-                if !added.is_empty() {
-                    match read_snapshot(&state, &added).await {
-                        Ok(snap) => {
-                            for (uid, entry) in &snap {
-                                if let Some(hr) = entry {
-                                    last_sent.insert(uid.clone(), hr.clone());
-                                }
-                            }
-                            let msg = WsServerMessage::Snapshot { data: snap };
-                            if !send_ws_message(&mut sender, &msg).await { break; }
-                        }
-                        Err(e) => warn_snapshot_error("group added_members", &e),
-                    }
-                }
-
-                members = new_members;
+                resync = true;
             }
             _ = self_heal_interval.tick() => {
                 let user_ids: Vec<String> = members.iter().cloned().collect();
@@ -372,21 +519,137 @@ async fn handle_group_ws(
                 }
             }
         }
+
+        if resync {
+            match resync_group_members(
+                &state,
+                &group_id,
+                &auth_user,
+                &mut members,
+                &mut streams,
+                &mut last_sent,
+                &mut sender,
+            )
+            .await
+            {
+                GroupResync::Continue => {}
+                GroupResync::Revoked => {
+                    let _ = sender.send(permission_revoked_close_frame()).await;
+                    break;
+                }
+                GroupResync::Disconnect => break,
+            }
+        }
     }
+}
+
+/// Whether `event` can change what this group socket may show.
+///
+/// A `GroupDeleted` for this group is re-checked rather than trusted: the
+/// membership query then finds nothing and the socket closes with 4403, so
+/// the event alone never decides access either way.
+///
+/// A visibility change of a user *not* currently shown can only add them
+/// (private → group_default); that is left to the periodic re-check rather
+/// than costing every open group socket a query on every visibility change.
+fn affects_group_view(
+    event: &PermissionChangeEvent,
+    group_id: &str,
+    members: &HashSet<String>,
+) -> bool {
+    match event {
+        PermissionChangeEvent::GroupDeleted { group_id: g }
+        | PermissionChangeEvent::GroupMembershipChanged { group_id: g, .. } => g == group_id,
+        PermissionChangeEvent::UserVisibilityChanged { user_id } => members.contains(user_id),
+    }
+}
+
+enum GroupResync {
+    Continue,
+    /// The viewer is no longer an active member (left, removed, or the group
+    /// was deleted).
+    Revoked,
+    /// The membership query or a send failed; close without a reason.
+    Disconnect,
+}
+
+/// Re-reads who this socket may show and applies the difference: departing
+/// members are unsubscribed and blanked out, arriving ones subscribed and
+/// sent their current value.
+async fn resync_group_members<Si>(
+    state: &WsState,
+    group_id: &str,
+    auth_user: &AuthenticatedUser,
+    members: &mut HashSet<String>,
+    streams: &mut MemberStreams,
+    last_sent: &mut HashMap<String, HeartRateReceived>,
+    sender: &mut Si,
+) -> GroupResync
+where
+    Si: Sink<Message> + Unpin,
+{
+    let new_members = match fetch_sharing_members(&state.db, group_id, &auth_user.id).await {
+        Ok(m) => m,
+        Err(e) => {
+            return match Reauth::from_denial(&e) {
+                Reauth::Revoked => GroupResync::Revoked,
+                _ => GroupResync::Disconnect,
+            };
+        }
+    };
+
+    let removed: Vec<String> = members.difference(&new_members).cloned().collect();
+    if !removed.is_empty() {
+        let mut removal_data: HashMap<String, Option<HeartRateReceived>> =
+            HashMap::with_capacity(removed.len());
+        for uid in &removed {
+            // Unsubscribe first: nothing more of theirs may reach this socket.
+            streams.remove(uid);
+            last_sent.remove(uid);
+            removal_data.insert(uid.clone(), None);
+        }
+        let msg = WsServerMessage::Snapshot { data: removal_data };
+        if !send_ws_message(sender, &msg).await {
+            return GroupResync::Disconnect;
+        }
+    }
+
+    let added: Vec<String> = new_members.difference(members).cloned().collect();
+    *members = new_members;
+    if !added.is_empty() {
+        // Subscribe before reading the snapshot so no update falls in between.
+        for uid in &added {
+            streams.insert(uid.clone(), state.hr_hub.subscribe(uid));
+        }
+        match read_snapshot(state, &added).await {
+            Ok(snap) => {
+                for (uid, entry) in &snap {
+                    if let Some(hr) = entry {
+                        last_sent.insert(uid.clone(), hr.clone());
+                    }
+                }
+                let msg = WsServerMessage::Snapshot { data: snap };
+                if !send_ws_message(sender, &msg).await {
+                    return GroupResync::Disconnect;
+                }
+            }
+            Err(e) => warn_snapshot_error("group added_members", &e),
+        }
+    }
+
+    GroupResync::Continue
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-async fn make_ws_intervals() -> (Interval, Interval, Interval) {
-    let mut reauth = interval(Duration::from_secs(30));
+async fn make_ws_intervals() -> (Interval, Interval) {
+    let mut reauth = interval(REAUTH_INTERVAL);
     reauth.tick().await;
-    let mut self_heal = interval(Duration::from_secs(10));
+    let mut self_heal = interval(SELF_HEAL_INTERVAL);
     self_heal.tick().await;
-    let mut ping = interval(Duration::from_secs(30));
-    ping.tick().await;
-    (reauth, self_heal, ping)
+    (reauth, self_heal)
 }
 
 /// Serialize `msg` and send it. Returns `false` iff the socket send failed —
@@ -394,39 +657,101 @@ async fn make_ws_intervals() -> (Interval, Interval, Interval) {
 /// `serde_json::to_string` failure, preserving the original
 /// `if let Ok(json) = … && sender.send(…).is_err() { break }` semantics that
 /// silently skip unsendable messages rather than tearing down the connection.
-async fn send_ws_message(
-    sender: &mut SplitSink<WebSocket, Message>,
-    msg: &WsServerMessage,
-) -> bool {
+async fn send_ws_message<Si>(sender: &mut Si, msg: &WsServerMessage) -> bool
+where
+    Si: Sink<Message> + Unpin,
+{
     let Ok(json) = serde_json::to_string(msg) else {
         return true;
     };
     sender.send(Message::Text(json.into())).await.is_ok()
 }
 
-async fn poll_receiver_or_ping(
-    receiver: &mut SplitStream<WebSocket>,
-    sender: &mut SplitSink<WebSocket, Message>,
-    ping_interval: &mut Interval,
-) -> bool {
-    tokio::select! {
-        msg = receiver.next() => {
-            matches!(msg, Some(Ok(Message::Close(_))) | None)
-        }
-        _ = ping_interval.tick() => {
-            sender.send(Message::Ping(Default::default())).await.is_err()
+/// Client liveness tracking for one socket.
+struct Keepalive {
+    ping_interval: Interval,
+    last_activity: Instant,
+}
+
+impl Keepalive {
+    fn new() -> Self {
+        // First Ping one full interval from now, not immediately.
+        let mut ping_interval = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+        // A late tick must not be followed by a burst of catch-up Pings.
+        ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Self {
+            ping_interval,
+            last_activity: Instant::now(),
         }
     }
 }
 
-fn broadcast_error_should_break(err: tokio::sync::broadcast::error::RecvError) -> bool {
-    match err {
-        tokio::sync::broadcast::error::RecvError::Lagged(n) => {
-            tracing::warn!("WebSocket broadcast lagged by {n} messages");
-            false
+/// Reads one client frame or, on the Ping timer, checks liveness and sends a
+/// Ping. Returns `true` when the socket should be closed.
+///
+/// Any Text/Binary/Ping/Pong frame counts as activity. Browsers answer our
+/// Ping with a Pong automatically, so a live but silent viewer stays well
+/// inside [`IDLE_TIMEOUT`]; a vanished one is dropped instead of lingering as
+/// a zombie that still costs a hub subscription and periodic DB/Redis work.
+async fn poll_receiver_or_ping<St, Si, E>(
+    receiver: &mut St,
+    sender: &mut Si,
+    keepalive: &mut Keepalive,
+) -> bool
+where
+    St: Stream<Item = Result<Message, E>> + Unpin,
+    Si: Sink<Message> + Unpin,
+{
+    tokio::select! {
+        msg = receiver.next() => match msg {
+            Some(Ok(Message::Text(_) | Message::Binary(_) | Message::Ping(_) | Message::Pong(_))) => {
+                keepalive.last_activity = Instant::now();
+                false
+            }
+            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => true,
+        },
+        _ = keepalive.ping_interval.tick() => {
+            let idle = keepalive.last_activity.elapsed();
+            if idle >= IDLE_TIMEOUT {
+                tracing::debug!(idle_secs = idle.as_secs(), "WebSocket client idle; disconnecting");
+                return true;
+            }
+            !matches!(
+                tokio::time::timeout(PING_SEND_TIMEOUT, sender.send(Message::Ping(Default::default()))).await,
+                Ok(Ok(()))
+            )
         }
-        tokio::sync::broadcast::error::RecvError::Closed => true,
     }
+}
+
+enum PermSignal {
+    Event(PermissionChangeEvent),
+    /// This socket fell behind on `perm.changed` and missed some events.
+    Lagged,
+}
+
+/// Next permission signal for this socket; never resolves when `rx` is
+/// `None` (a socket that only watches its owner has nothing to re-check).
+async fn next_perm_signal(
+    rx: &mut Option<broadcast::Receiver<PermissionChangeEvent>>,
+) -> PermSignal {
+    let Some(rx) = rx else {
+        return std::future::pending().await;
+    };
+    match rx.recv().await {
+        Ok(ev) => PermSignal::Event(ev),
+        Err(broadcast::error::RecvError::Lagged(n)) => {
+            tracing::warn!("perm.changed broadcast lagged by {n} events; re-checking");
+            PermSignal::Lagged
+        }
+        // The sender lives in WsState for the whole process, so this only
+        // happens during teardown. The periodic re-check still runs.
+        Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+    }
+}
+
+fn warn_lagged(n: u64) {
+    tracing::warn!("WebSocket heart-rate subscription lagged by {n} messages");
 }
 
 async fn fetch_sharing_members(
@@ -535,6 +860,229 @@ mod tests {
             other => panic!("expected Close(Some(_)), got {other:?}"),
         }
         assert_ne!(CLOSE_TOKEN_EXPIRED, close_code::AWAY);
+    }
+
+    #[test]
+    fn permission_revoked_close_frame_uses_4403() {
+        match permission_revoked_close_frame() {
+            Message::Close(Some(cf)) => {
+                assert_eq!(cf.code, CLOSE_PERMISSION_REVOKED);
+                assert_eq!(cf.code, 4403);
+                assert_eq!(&*cf.reason, "permission revoked");
+            }
+            other => panic!("expected Close(Some(_)), got {other:?}"),
+        }
+        // Must not be mistaken for "refresh and reconnect".
+        assert_ne!(CLOSE_PERMISSION_REVOKED, CLOSE_TOKEN_EXPIRED);
+    }
+
+    #[test]
+    fn denial_errors_map_to_revoked_and_others_to_failed() {
+        assert_eq!(
+            Reauth::from_denial(&AppError::Forbidden("x".into())),
+            Reauth::Revoked
+        );
+        assert_eq!(
+            Reauth::from_denial(&AppError::NotFound("x".into())),
+            Reauth::Revoked
+        );
+        assert_eq!(
+            Reauth::from_denial(&AppError::Internal("db".into())),
+            Reauth::Failed
+        );
+    }
+
+    fn vis(user: &str) -> PermissionChangeEvent {
+        PermissionChangeEvent::UserVisibilityChanged {
+            user_id: user.into(),
+        }
+    }
+    fn membership(group: &str, user: &str) -> PermissionChangeEvent {
+        PermissionChangeEvent::GroupMembershipChanged {
+            group_id: group.into(),
+            user_id: user.into(),
+        }
+    }
+    fn deleted(group: &str) -> PermissionChangeEvent {
+        PermissionChangeEvent::GroupDeleted {
+            group_id: group.into(),
+        }
+    }
+
+    #[test]
+    fn single_view_rechecks_on_events_touching_viewer_or_target() {
+        let (viewer, target) = ("v", "t");
+        assert!(affects_single_view(&vis(target), viewer, target));
+        assert!(
+            !affects_single_view(&vis(viewer), viewer, target),
+            "viewer's own visibility is irrelevant"
+        );
+        assert!(!affects_single_view(&vis("other"), viewer, target));
+
+        assert!(affects_single_view(
+            &membership("g", target),
+            viewer,
+            target
+        ));
+        assert!(affects_single_view(
+            &membership("g", viewer),
+            viewer,
+            target
+        ));
+        assert!(!affects_single_view(
+            &membership("g", "other"),
+            viewer,
+            target
+        ));
+
+        // Memberships are gone once a group is deleted; cannot be filtered.
+        assert!(affects_single_view(&deleted("g"), viewer, target));
+    }
+
+    #[test]
+    fn group_view_rechecks_on_its_own_group_and_shown_members_only() {
+        let members: HashSet<String> = ["a".to_string(), "b".to_string()].into();
+
+        assert!(affects_group_view(&deleted("g"), "g", &members));
+        assert!(!affects_group_view(&deleted("other"), "g", &members));
+
+        assert!(affects_group_view(&membership("g", "zzz"), "g", &members));
+        assert!(!affects_group_view(
+            &membership("other", "a"),
+            "g",
+            &members
+        ));
+
+        assert!(affects_group_view(&vis("a"), "g", &members));
+        assert!(!affects_group_view(&vis("not-shown"), "g", &members));
+    }
+
+    // --- keepalive -------------------------------------------------------
+
+    type TestErr = std::convert::Infallible;
+
+    /// In-memory socket halves: `client_tx` feeds what the server reads,
+    /// `server_rx` observes what the server sends.
+    type ClientTx = futures_channel::mpsc::UnboundedSender<Result<Message, TestErr>>;
+    type ServerRead = futures_channel::mpsc::UnboundedReceiver<Result<Message, TestErr>>;
+    type ServerWrite = futures_channel::mpsc::UnboundedSender<Message>;
+    type ServerSent = futures_channel::mpsc::UnboundedReceiver<Message>;
+
+    fn fake_socket() -> (ClientTx, ServerRead, ServerWrite, ServerSent) {
+        let (client_tx, server_read) = futures_channel::mpsc::unbounded();
+        let (server_write, server_rx) = futures_channel::mpsc::unbounded();
+        (client_tx, server_read, server_write, server_rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_client_is_dropped_after_idle_timeout() {
+        let (_client_tx, mut read, mut write, mut sent) = fake_socket();
+        let mut ka = Keepalive::new();
+        let started = Instant::now();
+
+        // Pings at 30s and 60s keep going; the 90s tick finds 90s of silence.
+        let mut pings = 0;
+        loop {
+            if poll_receiver_or_ping(&mut read, &mut write, &mut ka).await {
+                break;
+            }
+            pings += 1;
+            assert!(matches!(sent.try_recv(), Ok(Message::Ping(_))));
+        }
+        assert_eq!(pings, 2);
+        assert_eq!(started.elapsed(), IDLE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pong_keeps_the_connection_alive() {
+        let (client_tx, mut read, mut write, mut sent) = fake_socket();
+        let mut ka = Keepalive::new();
+
+        // Answer every Ping with a Pong for five minutes.
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while Instant::now() < deadline {
+            assert!(!poll_receiver_or_ping(&mut read, &mut write, &mut ka).await);
+            if let Ok(Message::Ping(p)) = sent.try_recv() {
+                client_tx.unbounded_send(Ok(Message::Pong(p))).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_client_frame_counts_as_activity() {
+        for frame in [
+            Message::Text("x".into()),
+            Message::Binary(Default::default()),
+            Message::Ping(Default::default()),
+            Message::Pong(Default::default()),
+        ] {
+            let (client_tx, mut read, mut write, _sent) = fake_socket();
+            let mut ka = Keepalive::new();
+            // Nearly idle, but no Ping tick due yet, so the frame is the only
+            // ready branch.
+            ka.last_activity = Instant::now() - Duration::from_secs(80);
+            client_tx.unbounded_send(Ok(frame.clone())).unwrap();
+            assert!(!poll_receiver_or_ping(&mut read, &mut write, &mut ka).await);
+            assert!(
+                ka.last_activity.elapsed() < Duration::from_secs(1),
+                "{frame:?} must refresh last_activity"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn close_or_end_of_stream_disconnects() {
+        let (client_tx, mut read, mut write, _sent) = fake_socket();
+        let mut ka = Keepalive::new();
+        client_tx.unbounded_send(Ok(Message::Close(None))).unwrap();
+        assert!(poll_receiver_or_ping(&mut read, &mut write, &mut ka).await);
+
+        drop(client_tx);
+        assert!(poll_receiver_or_ping(&mut read, &mut write, &mut ka).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ping_that_cannot_be_written_disconnects() {
+        let (_client_tx, mut read, mut write, sent) = fake_socket();
+        drop(sent); // the peer's side of our writes is gone
+        let mut ka = Keepalive::new();
+        assert!(poll_receiver_or_ping(&mut read, &mut write, &mut ka).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ping_write_that_never_completes_times_out() {
+        /// A sink whose buffer never drains.
+        struct Wedged;
+        impl Sink<Message> for Wedged {
+            type Error = TestErr;
+            fn poll_ready(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), TestErr>> {
+                std::task::Poll::Pending
+            }
+            fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), TestErr> {
+                Ok(())
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), TestErr>> {
+                std::task::Poll::Pending
+            }
+            fn poll_close(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), TestErr>> {
+                std::task::Poll::Pending
+            }
+        }
+
+        let (_client_tx, mut read, _write, _sent) = fake_socket();
+        let mut ka = Keepalive::new();
+        let started = Instant::now();
+        assert!(poll_receiver_or_ping(&mut read, &mut Wedged, &mut ka).await);
+        assert_eq!(started.elapsed(), PING_INTERVAL + PING_SEND_TIMEOUT);
     }
 
     #[test]

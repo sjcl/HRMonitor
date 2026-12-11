@@ -3228,6 +3228,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -4132,6 +4133,7 @@ dependencies = [
  "async-nats",
  "axum",
  "common",
+ "futures-channel",
  "futures-util",
  "redis",
  "reqwest",
@@ -4139,6 +4141,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tracing",
  "tracing-subscriber",

@@ -30,7 +30,8 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   連続集約 `heart_rate_1m` も同様に 7 日経過で圧縮 (segmentby `user_id`, orderby `bucket DESC`)
 - Redis 接続は `common::redis_conn` の `ConnectionManager` (自動再接続)。**Redis 再起動でサービスの再起動は不要**。
   失敗したコマンドは再実行せず呼び出し元に返すので、ローテーションの Lua が盲目的に再適用されることはない
-- NATS publish 専用: `pulsoid.connection.changed` (OAuth callback / manual token PUT/DELETE 時)
+- NATS publish 専用: `pulsoid.connection.changed` (OAuth callback / manual token PUT/DELETE 時)、
+  `perm.changed` (公開範囲・グループ所属/共有・グループ削除の DB コミット後、100ms タイムアウトの fire-and-forget)
 - OAuth 初回認可 (code 交換) と manual token PUT は api-backend が担当。token refresh は pulsoid-refresher が所有
 - WebSocket 配信には関与しない (ws-gateway に分離)
 - **認証の所有者**: Discord OAuth (PKCE + nonce 束縛)、Ed25519 JWT 発行、Redis リフレッシュセッションの回転・失効
@@ -38,7 +39,10 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 
 ### WS Gateway (ws-gateway)
 - axum 0.8 (ws feature) WebSocket 配信専用プロセス。HTTP API の再起動で WS が切れないよう分離
-- NATS `hr.received` を subscribe → `tokio::sync::broadcast` → WS クライアントに push
+- NATS `hr.received` を subscribe → `HrHub` (ユーザー別 `broadcast`、`src/hub.rs`) → そのユーザーを見ている WS クライアントのみに push。
+  チャネルは最後の購読ガード drop でマップから削除。グループ接続は `StreamMap` でメンバー別購読を動的に insert / remove
+- NATS `perm.changed` を subscribe → 他人/グループを見る接続が即時に DB で再認可し、失っていれば close code `4403`。30 秒周期の再認可はセーフティネットとして残置
+- 30 秒ごとに Ping、クライアントから 90 秒何も届かなければ切断。1 ユーザーの同時接続は `WS_MAX_CONNECTIONS_PER_USER` (既定 10) まで、超過は 429
 - 起動時に DB から `latest_bpm:*` を `SET NX EX` で warm-up (pulsoid-ingest 書き込みを上書きしない)
 - `/api/ws/me`, `/api/ws/users/{id}`, `/api/ws/groups/{id}` を配信
 - `PUBLIC_ORIGIN` 由来の Origin allowlist (`common::origin`) と `require_auth` (Cookie → JWT ローカル検証) を api-backend と共有
@@ -86,6 +90,7 @@ cd backend && cargo run -p api-backend
 # WS Gateway
 cd backend && cargo run -p ws-gateway
 # DATABASE_URL, REDIS_URL, NATS_URL, PUBLIC_ORIGIN, JWT_ISSUER, JWT_AUDIENCE, JWT_PUBLIC_KEYS 環境変数
+# 任意: WS_MAX_CONNECTIONS_PER_USER (既定 10、正の整数以外は起動時 panic)
 # PUBLIC_ORIGIN は Origin ヘッダ検証と Cookie 属性の決定に使用。未設定なら起動時 panic (fail-closed)
 
 # Pulsoid Ingest
@@ -141,6 +146,7 @@ docker compose up --build
 - サービス間通信: NATS (Core NATS, JetStream 不使用)
   - `hr.received`: pulsoid-ingest → ws-gateway (心拍データ、WS broadcast 用)
   - `pulsoid.connection.changed`: api-backend / pulsoid-refresher → pulsoid-ingest (トークン変更通知)
+  - `perm.changed`: api-backend → ws-gateway (閲覧権限に関わる変更。ヒントのみで ws-gateway は DB を引き直す)
 - OAuth token refresh は pulsoid-refresher が DB スキャンで proactive に実行 (NATS 要求経路は廃止)
 - Latest heart rate は WebSocket でリアルタイム配信 (NATS → Redis → broadcast → WS push、ws-gateway 担当)
 - Origin 検証は `common::origin`。api-backend は unsafe メソッドのみ (`require_origin_unsafe`)、ws-gateway は全リクエスト (`require_origin_always`)
