@@ -25,7 +25,8 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - Rust (edition 2024), axum 0.8, tokio, sqlx (PostgreSQL), async-nats, redis
 - DB: TimescaleDB (PostgreSQL)、マイグレーションは専用 migration crate が実行
 - Redis: latest heart rate キャッシュ (`latest_bpm:{user_id}`) + リフレッシュセッション (`auth:session:v1:{sid}`)
-- heart_rate_records は TimescaleDB hypertable (recorded_at でパーティション)
+- heart_rate_records は TimescaleDB hypertable (recorded_at でパーティション、1 日 chunk)。7 日経過した chunk は
+  columnstore 圧縮 (segmentby `user_id`, orderby `recorded_at DESC`)。直近 1 週間は非圧縮のまま
 - Redis 接続は `common::redis_conn` の `ConnectionManager` (自動再接続)。**Redis 再起動でサービスの再起動は不要**。
   失敗したコマンドは再実行せず呼び出し元に返すので、ローテーションの Lua が盲目的に再適用されることはない
 - NATS publish 専用: `pulsoid.connection.changed` (OAuth callback / manual token PUT/DELETE 時)

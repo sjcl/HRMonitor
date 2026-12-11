@@ -82,6 +82,14 @@ SELECT create_hypertable(
 
 CREATE INDEX idx_hr_user_time ON heart_rate_records (user_id, recorded_at DESC);
 
+-- Compression (columnstore): chunks older than 7 days, one segment per user.
+ALTER TABLE heart_rate_records SET (
+    timescaledb.enable_columnstore = true,
+    timescaledb.segmentby = 'user_id',
+    timescaledb.orderby = 'recorded_at DESC'
+);
+CALL add_columnstore_policy('heart_rate_records', after => INTERVAL '7 days');
+
 -- Continuous aggregate backing the minute-stats endpoints.
 CREATE MATERIALIZED VIEW heart_rate_1m
 WITH (timescaledb.continuous) AS
