@@ -49,24 +49,18 @@ export interface InviteListItem {
   created_at: number;
 }
 
-export interface InviteGroupDetails {
+/**
+ * Only returned for invites the caller can use, or when they are already an
+ * active member. Otherwise the server answers 410 (revoked / expired / usage
+ * limit reached) or 403 (addressed to someone else) and discloses nothing.
+ */
+export interface InviteInfo {
   group_id: string;
   group_name: string | null;
   group_display_name: string | null;
   inviter_name: string;
   expires_at: number;
-}
-
-/**
- * `group` is null for invites the caller cannot use (revoked / expired /
- * usage limit reached / addressed to someone else) unless they are already
- * an active member: the server discloses nothing about the group then.
- */
-export interface InviteInfo {
-  valid: boolean;
-  reason: string | null;
   already_member: boolean;
-  group: InviteGroupDetails | null;
 }
 
 export interface CreateInviteResponse {

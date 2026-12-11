@@ -219,25 +219,18 @@ pub struct InviteListItem {
 
 /// Response of `GET /api/invites/{token}`.
 ///
-/// `group` is only populated when the caller may learn about the group: the
-/// invite is usable by them, or they are already an active member. For
-/// revoked / expired / exhausted / someone-else's invites only the status
-/// fields are returned so a leaked or stale link discloses nothing.
+/// Only returned when the caller may see the group: the invite is usable by
+/// them, or they are already an active member. Otherwise the handler answers
+/// with an error status (410 for revoked / expired / exhausted, 403 for an
+/// invite addressed to someone else) and discloses nothing about the group.
 #[derive(Debug, Serialize)]
 pub struct InviteInfo {
-    pub valid: bool,
-    pub reason: Option<String>,
-    pub already_member: bool,
-    pub group: Option<InviteGroupDetails>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct InviteGroupDetails {
     pub group_id: String,
     pub group_name: Option<String>,
     pub group_display_name: Option<String>,
     pub inviter_name: String,
     pub expires_at: i64,
+    pub already_member: bool,
 }
 
 #[derive(Debug, Serialize)]

@@ -195,5 +195,5 @@ WebSocket はアップグレード時に一度だけ認証されるため、ト�
 
 - `/assets/*` — Vite のハッシュ付き成果物なので `immutable`、365 日。
 - `/` (index.html) — `no-cache`。ハッシュ付きアセットを指すため常に再検証が必要。
-- `/api/auth/*` — `no-store`。
+- `/api/auth/*`, `/api/*` (WS 以外) — `no-store`。心拍履歴などユーザー固有データをブラウザ・中間プロキシに残さない。api-backend も認証必須ルート全体に `no-store` を付ける (二重の防御)。
 - セキュリティヘッダ (CSP, `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`) は `nginx/security-headers.conf` に置き、**`add_header` を持つすべての location で `include` する**。nginx は同一階層に `add_header` が 1 つでもあると上位階層のものを継承しないため、`server` レベルに書くだけでは HTML と JS から消えてしまう。

@@ -5,6 +5,8 @@
 - `{id}` には `me` を指定できる (認証ユーザー自身に解決される)。
 - 状態を変更するメソッド (GET/HEAD/OPTIONS 以外) は `Origin` ヘッダが `PUBLIC_ORIGIN` と完全一致しなければ **403**。ヘッダ欠落も 403。
 - エラーは `{"error": "..."}` の JSON で返る。
+- 認証必須のエンドポイントは `Cache-Control: no-store` を返す (エラー応答を含む)。
+- 閲覧権限の無いリソースには 200 を返さない。存在しないものは **404**、権限が無いものは **403** (グループ非所属は存在を隠すため **404**)。
 
 ## 認証
 
@@ -93,9 +95,10 @@ WebSocket 接続前の事前確認に使う (失敗したアップグレード�
 
 招待トークンは SHA-256 でハッシュ化して保存される。
 
-`GET /api/invites/{token}` は `{valid, reason, already_member, group}` を返す。招待が使えない場合
-(`reason` が `revoked` / `expired` / `usage_limit_reached` / `not_for_you`) は、呼び出し元がそのグループの
-アクティブメンバーでない限り `group` は `null` で、グループ ID・名前・メンバー表示名・招待者名は一切返さない。
+`GET /api/invites/{token}` は、招待が使える場合か呼び出し元が既にそのグループのアクティブメンバーである場合のみ
+200 でグループ情報 (`group_id`, `group_name`, `group_display_name`, `inviter_name`, `expires_at`, `already_member`) を返す。
+それ以外は受諾 (`POST .../accept`) と同じステータスでエラーを返し、グループについて何も開示しない:
+無効化・期限切れ・使用回数上限は **410**、他人宛ての招待は **403**、存在しないトークンは **404**。
 
 ## Pulsoid 連携
 

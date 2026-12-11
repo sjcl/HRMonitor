@@ -3,6 +3,7 @@
 //! Exposed as a library as well as a binary so that integration tests can drive
 //! the session-rotation logic against a real Redis without duplicating it.
 
+pub mod cache_control;
 pub mod cookies;
 pub mod db;
 pub mod handlers;
@@ -300,7 +301,11 @@ pub async fn run() {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             common::auth::require_auth::<AppState>,
-        ));
+        ))
+        // Outermost on this router, so 401s from require_auth are covered too.
+        // Every response here is per-user (heart rate history, group members,
+        // tokens): nothing may be kept by a browser or proxy cache.
+        .layer(middleware::map_response(cache_control::no_store));
 
     let app = Router::new()
         .merge(public_routes)

@@ -14,7 +14,7 @@ use crate::AppState;
 use crate::models::{
     AcceptInviteRequest, AcceptInviteResponse, CreateGroupRequest, CreateInviteRequest,
     CreateInviteResponse, GroupDetail, GroupListItem, GroupMemberInfo, GroupMemberPreview,
-    InviteGroupDetails, InviteInfo, InviteListItem, UpdateGroupRequest, UpdateMembershipRequest,
+    InviteInfo, InviteListItem, UpdateGroupRequest, UpdateMembershipRequest,
 };
 
 const VALID_INVITE_POLICIES: &[&str] = &["group", "group+"];
@@ -641,25 +641,8 @@ pub async fn get_invite_info(
     .await?
     .ok_or_else(|| AppError::NotFound("Invite not found".into()))?;
 
-    let now = unix_now_secs();
-
-    let (valid, reason) = if row.revoked {
-        (false, Some("revoked".to_string()))
-    } else if row.expires_at <= now {
-        (false, Some("expired".to_string()))
-    } else if row.max_uses.is_some_and(|max| row.use_count >= max) {
-        (false, Some("usage_limit_reached".to_string()))
-    } else if row
-        .target_user_id
-        .as_ref()
-        .is_some_and(|tid| tid != &auth_user.id)
-    {
-        (false, Some("not_for_you".to_string()))
-    } else {
-        (true, None)
-    };
-
-    // Check if already a member
+    // Check if already a member. Active members can see the group anyway, so
+    // they get the details even if this particular invite is no longer usable.
     let already_member: bool = sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1 FROM group_members
@@ -671,16 +654,27 @@ pub async fn get_invite_info(
     .fetch_one(&state.db)
     .await?;
 
-    // An unusable invite (revoked / expired / exhausted / addressed to someone
-    // else) must not disclose the group: return the status only. Active members
-    // can already see the group, so they still get the details.
-    if !valid && !already_member {
-        return Ok(Json(InviteInfo {
-            valid,
-            reason,
-            already_member,
-            group: None,
-        }));
+    // An unusable invite must not disclose the group: answer with the same
+    // statuses as accept_invite and no group details.
+    if !already_member {
+        if row.revoked {
+            return Err(AppError::Gone("This invite has been revoked".into()));
+        }
+        if row.expires_at <= unix_now_secs() {
+            return Err(AppError::Gone("This invite has expired".into()));
+        }
+        if row.max_uses.is_some_and(|max| row.use_count >= max) {
+            return Err(AppError::Gone(
+                "This invite has reached its usage limit".into(),
+            ));
+        }
+        if row
+            .target_user_id
+            .as_ref()
+            .is_some_and(|tid| tid != &auth_user.id)
+        {
+            return Err(AppError::Forbidden("This invite is not for you".into()));
+        }
     }
 
     // Compute display name
@@ -694,16 +688,12 @@ pub async fn get_invite_info(
     );
 
     Ok(Json(InviteInfo {
-        valid,
-        reason,
+        group_id: row.group_id,
+        group_name: row.group_name,
+        group_display_name,
+        inviter_name: row.inviter_name,
+        expires_at: row.expires_at,
         already_member,
-        group: Some(InviteGroupDetails {
-            group_id: row.group_id,
-            group_name: row.group_name,
-            group_display_name,
-            inviter_name: row.inviter_name,
-            expires_at: row.expires_at,
-        }),
     }))
 }
 

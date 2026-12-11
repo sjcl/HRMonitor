@@ -72,7 +72,11 @@ export function InvitePage() {
     const message =
       apiError.status === 404
         ? "この招待リンクは存在しません。"
-        : "招待情報の取得に失敗しました。";
+        : apiError.status === 410
+          ? "この招待リンクは期限切れ、無効化済み、または使用回数の上限に達しています。"
+          : apiError.status === 403
+            ? "この招待リンクはあなた宛てではありません。"
+            : "招待情報の取得に失敗しました。";
     return (
       <div className="flex flex-col items-center justify-center min-h-[60vh] gap-4">
         <h1 className="text-2xl font-bold">招待エラー</h1>
@@ -83,17 +87,16 @@ export function InvitePage() {
 
   if (!invite) return null;
 
-  const { group } = invite;
+  const displayName = invite.group_display_name ?? invite.group_name ?? "グループ";
 
-  // Already a member (the server always includes the group for members)
-  if (invite.already_member && group) {
-    const displayName = group.group_display_name ?? group.group_name ?? "グループ";
+  // Already a member
+  if (invite.already_member) {
     return (
       <div className="flex flex-col items-center justify-center min-h-[60vh] gap-4">
         <h1 className="text-2xl font-bold">{displayName}</h1>
         <p className="text-gray-400">既にこのグループに参加しています。</p>
         <Link
-          to={`/groups/${group.group_id}`}
+          to={`/groups/${invite.group_id}`}
           className="bg-blue-600 hover:bg-blue-700 px-6 py-3 rounded-lg font-medium transition-colors"
         >
           グループを開く
@@ -101,29 +104,6 @@ export function InvitePage() {
       </div>
     );
   }
-
-  // Invalid invite: the server returns status only, no group details
-  if (!invite.valid || !group) {
-    const reasonText =
-      invite.reason === "expired"
-        ? "この招待リンクは期限切れです。"
-        : invite.reason === "revoked"
-          ? "この招待リンクは無効化されています。"
-          : invite.reason === "usage_limit_reached"
-            ? "この招待リンクは使用回数の上限に達しました。"
-            : invite.reason === "not_for_you"
-              ? "この招待リンクはあなた宛てではありません。"
-              : "この招待リンクは無効です。";
-
-    return (
-      <div className="flex flex-col items-center justify-center min-h-[60vh] gap-4">
-        <h1 className="text-2xl font-bold">招待エラー</h1>
-        <p className="text-gray-400">{reasonText}</p>
-      </div>
-    );
-  }
-
-  const displayName = group.group_display_name ?? group.group_name ?? "グループ";
 
   // Accept error
   const acceptError = acceptMutation.error as ApiError | null;
@@ -142,10 +122,10 @@ export function InvitePage() {
     <div className="flex flex-col items-center justify-center min-h-[60vh] gap-6">
       <h1 className="text-2xl font-bold">{displayName}</h1>
       <p className="text-gray-400">
-        {group.inviter_name}さんからの招待です。
+        {invite.inviter_name}さんからの招待です。
       </p>
       <p className="text-sm text-gray-500">
-        有効期限: {new Date(group.expires_at * 1000).toLocaleString()}
+        有効期限: {new Date(invite.expires_at * 1000).toLocaleString()}
       </p>
 
       <div className="flex items-center gap-3">
