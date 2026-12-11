@@ -36,7 +36,7 @@ hmac = "0.13.0"
 subtle = "2.6.1"
 metrics = "0.25.1"
 tokio-util = "0.7.18"
-tower-http = { version = "0.6.8", features = ["request-id", "trace"] }
+tower-http = { version = "0.7.0", features = ["request-id", "trace"] }
 
 [dev-dependencies]
 tower = { version = "0.5.3", features = ["util"] }
