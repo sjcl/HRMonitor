@@ -17,7 +17,7 @@ tokio-util = { version = "0.7.18", optional = true }
 reqwest = { version = "0.13.2", features = ["json", "form"], optional = true }
 urlencoding = { version = "2.1.3", optional = true }
 axum = { version = "0.8.8", optional = true }
-jsonwebtoken = { version = "11.0.0", default-features = false, features = ["rust_crypto"], optional = true }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"], optional = true }
 # Used for exactly one thing: deriving the Ed25519 public key from a private
 # seed (`public_key_for_seed`), for `gen-keys` to print a JWK and for the
 # startup check that JWT_PRIVATE_KEY matches the published JWT_PUBLIC_KEYS.
