@@ -11,7 +11,7 @@ base64 = "0.23.0"
 rand = "0.10.0"
 sqlx = { version = "0.9.0", features = ["runtime-tokio", "postgres"] }
 tracing = "0.1.44"
-tokio = { version = "1.51.1", features = ["signal", "macros", "rt", "time"], optional = true }
+tokio = { version = "1.51.1", features = ["signal", "macros", "rt", "time", "net"], optional = true }
 futures-util = { version = "0.3.32", optional = true }
 tokio-util = { version = "0.7.18", optional = true }
 reqwest = { version = "0.13.2", features = ["json", "form"], optional = true }
@@ -37,6 +37,11 @@ redis = { version = "1.5.0", features = [
     "connection-manager",
 ], optional = true }
 
+# Observability (`telemetry`): log initialisation and Prometheus metrics.
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"], optional = true }
+metrics = { version = "0.25.1", optional = true }
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false, optional = true }
+
 [features]
 oauth = ["dep:reqwest", "dep:urlencoding"]
 
@@ -46,6 +51,16 @@ redis-conn = ["dep:redis"]
 # Shared heart-rate write path (`ingest`): DB history, latest_bpm
 # compare-and-set, hr.received publish. Used by pulsoid-ingest and api-backend.
 ingest = ["redis-conn", "dep:async-nats", "dep:tokio"]
+# Log initialisation (`LOG_FORMAT=json|pretty`), the Prometheus recorder and
+# the internal-only `:9090` admin listener (`/metrics`, `/healthz`). Enabled by
+# every long-running service.
+telemetry = [
+    "dep:tracing-subscriber",
+    "dep:metrics",
+    "dep:metrics-exporter-prometheus",
+    "dep:axum",
+    "dep:tokio",
+]
 signal = ["dep:tokio", "dep:futures-util", "dep:tokio-util"]
 # `web` implies `jwt`: request authentication *is* JWT verification now.
 web = ["dep:axum", "dep:url", "jwt"]
@@ -62,3 +77,4 @@ jwt-issue = ["jwt", "dep:ed25519-dalek"]
 
 [dev-dependencies]
 tokio = { version = "1.51.1", features = ["macros", "rt-multi-thread"] }
+tower = { version = "0.5.3", features = ["util"] }

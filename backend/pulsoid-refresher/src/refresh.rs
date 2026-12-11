@@ -68,6 +68,18 @@ pub enum RefreshOutcome {
     TransientFailure,
 }
 
+impl RefreshOutcome {
+    /// `outcome` label of `pulsoid_token_refreshes_total`.
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Refreshed => "ok",
+            Self::Skipped => "skipped",
+            Self::TerminalFailure => "terminal_err",
+            Self::TransientFailure => "retryable_err",
+        }
+    }
+}
+
 /// Attempt to refresh the OAuth token for `user_id` if its `revision`
 /// still matches the value the scanner observed. All side effects are
 /// described in the module docs; the returned [`RefreshOutcome`] is the

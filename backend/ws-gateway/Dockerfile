@@ -32,5 +32,7 @@ COPY --from=builder /app/target/release/ws-gateway /usr/local/bin/ws-gateway
 USER app:app
 
 EXPOSE 3002
+# Internal admin listener (/metrics, /healthz). Never published.
+EXPOSE 9090
 
 CMD ["ws-gateway"]

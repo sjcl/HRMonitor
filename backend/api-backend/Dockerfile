@@ -32,5 +32,7 @@ COPY --from=builder /app/target/release/api-backend /usr/local/bin/api-backend
 USER app:app
 
 EXPOSE 3001
+# Internal admin listener (/metrics, /healthz). Never published.
+EXPOSE 9090
 
 CMD ["api-backend"]

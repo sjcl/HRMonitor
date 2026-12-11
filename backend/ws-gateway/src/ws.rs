@@ -16,6 +16,9 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
 use crate::WsState;
 use crate::hub::{ConnectionPermit, UserSubscription};
+use crate::telemetry::{
+    ConnectionMetrics, DisconnectReason, RejectReason, record_lagged, record_rejection,
+};
 use common::access::ViewableUserId;
 
 use common::access::{ensure_active_member, ensure_can_view_user};
@@ -115,6 +118,7 @@ fn acquire_connection_slot(
 ) -> Option<ConnectionPermit> {
     let permit = state.conn_limiter.try_acquire(&auth_user.id);
     if permit.is_none() {
+        record_rejection(RejectReason::RateLimit);
         tracing::info!(
             user_id = %auth_user.id,
             "WebSocket refused: per-user connection limit reached"
@@ -147,7 +151,7 @@ pub async fn my_heart_rate_ws(
     let user_id = auth_user.id.clone();
     let token_exp = claims.exp;
     ws.on_upgrade(move |socket| {
-        handle_single_user_ws(socket, state, user_id, None, token_exp, permit)
+        handle_single_user_ws(socket, state, "me", user_id, None, token_exp, permit)
     })
 }
 
@@ -172,7 +176,7 @@ pub async fn user_heart_rate_ws(
     };
     let token_exp = claims.exp;
     ws.on_upgrade(move |socket| {
-        handle_single_user_ws(socket, state, target_id, reauth, token_exp, permit)
+        handle_single_user_ws(socket, state, "users", target_id, reauth, token_exp, permit)
     })
 }
 
@@ -204,12 +208,14 @@ pub async fn group_heart_rate_ws(
 async fn handle_single_user_ws(
     socket: WebSocket,
     state: Arc<WsState>,
+    endpoint: &'static str,
     target_user_id: String,
     reauth: Option<AuthenticatedUser>, // None = self, skip reauth
     token_exp: i64,
     // Held for the life of the socket; dropping it frees the slot.
     _permit: ConnectionPermit,
 ) {
+    let mut conn = ConnectionMetrics::open(endpoint);
     let (mut sender, mut receiver) = socket.split();
     // Subscribe before reading the snapshot so no update falls in between.
     let mut hr_sub = state.hr_hub.subscribe(&target_user_id);
@@ -222,6 +228,7 @@ async fn handle_single_user_ws(
         match check_single_view(&state, auth_user, &target_user_id).await {
             Reauth::Allowed => {}
             Reauth::Revoked => {
+                conn.set_reason(DisconnectReason::PermRevoked);
                 send_close(&mut sender, permission_revoked_close_frame()).await;
                 return;
             }
@@ -239,7 +246,8 @@ async fn handle_single_user_ws(
     let mut last_sent: Option<HeartRateReceived> =
         snap.get(&target_user_id).and_then(|hr| hr.clone());
     let initial = WsServerMessage::Snapshot { data: snap };
-    if !send_ws_message(&mut sender, &initial).await {
+    if let Err(reason) = send_ws_message(&mut sender, &initial).await {
+        conn.set_reason(reason);
         return;
     }
 
@@ -260,10 +268,12 @@ async fn handle_single_user_ws(
         tokio::select! {
             biased;
             _ = state.shutdown.cancelled() => {
+                conn.set_reason(DisconnectReason::Shutdown);
                 send_close(&mut sender, shutdown_close_frame()).await;
                 break;
             }
             _ = &mut token_deadline => {
+                conn.set_reason(DisconnectReason::TokenExpired);
                 send_close(&mut sender, token_expired_close_frame()).await;
                 break;
             }
@@ -272,10 +282,16 @@ async fn handle_single_user_ws(
             // branch future, a Ping still pending when another arm became
             // ready would be dropped mid-write with its tick already spent.
             msg = receiver.next() => {
-                if on_client_frame(msg, &mut keepalive) { break; }
+                if let Some(reason) = on_client_frame(msg, &mut keepalive) {
+                    conn.set_reason(reason);
+                    break;
+                }
             }
             _ = keepalive.ping_interval.tick() => {
-                if on_ping_tick(&mut sender, &keepalive).await { break; }
+                if let Some(reason) = on_ping_tick(&mut sender, &keepalive).await {
+                    conn.set_reason(reason);
+                    break;
+                }
             }
             signal = next_perm_signal(&mut perm_rx) => {
                 if let Some(ref auth_user) = reauth {
@@ -293,7 +309,10 @@ async fn handle_single_user_ws(
                     Ok(update) => {
                         last_sent = Some(update.clone());
                         let msg = WsServerMessage::Update { data: update };
-                        if !send_ws_message(&mut sender, &msg).await { break; }
+                        if let Err(reason) = send_ws_message(&mut sender, &msg).await {
+                            conn.set_reason(reason);
+                            break;
+                        }
                     }
                     Err(BroadcastStreamRecvError::Lagged(n)) => warn_lagged(n),
                 }
@@ -314,7 +333,10 @@ async fn handle_single_user_ws(
                         if last_sent.as_ref() != Some(hr) {
                             last_sent = Some(hr.clone());
                             let msg = WsServerMessage::Update { data: hr.clone() };
-                            if !send_ws_message(&mut sender, &msg).await { break; }
+                            if let Err(reason) = send_ws_message(&mut sender, &msg).await {
+                            conn.set_reason(reason);
+                            break;
+                        }
                         }
                     }
                     Some(None) | None => {
@@ -324,7 +346,10 @@ async fn handle_single_user_ws(
                                 HashMap::with_capacity(1);
                             data.insert(target_user_id.clone(), None);
                             let msg = WsServerMessage::Snapshot { data };
-                            if !send_ws_message(&mut sender, &msg).await { break; }
+                            if let Err(reason) = send_ws_message(&mut sender, &msg).await {
+                            conn.set_reason(reason);
+                            break;
+                        }
                         }
                     }
                 }
@@ -335,6 +360,7 @@ async fn handle_single_user_ws(
             match check_single_view(&state, auth_user, &target_user_id).await {
                 Reauth::Allowed => {}
                 Reauth::Revoked => {
+                    conn.set_reason(DisconnectReason::PermRevoked);
                     send_close(&mut sender, permission_revoked_close_frame()).await;
                     break;
                 }
@@ -409,6 +435,7 @@ async fn handle_group_ws(
     // Held for the life of the socket; dropping it frees the slot.
     _permit: ConnectionPermit,
 ) {
+    let mut conn = ConnectionMetrics::open("groups");
     let (mut sender, mut receiver) = socket.split();
     // Before the membership read, so no permission change can slip between
     // the read and the subscription.
@@ -419,6 +446,7 @@ async fn handle_group_ws(
             Ok(m) => m,
             Err(e) => {
                 if Reauth::from_denial(&e) == Reauth::Revoked {
+                    conn.set_reason(DisconnectReason::PermRevoked);
                     send_close(&mut sender, permission_revoked_close_frame()).await;
                 }
                 return;
@@ -447,7 +475,8 @@ async fn handle_group_ws(
         }
     }
     let initial = WsServerMessage::Snapshot { data: snap };
-    if !send_ws_message(&mut sender, &initial).await {
+    if let Err(reason) = send_ws_message(&mut sender, &initial).await {
+        conn.set_reason(reason);
         return;
     }
 
@@ -466,10 +495,12 @@ async fn handle_group_ws(
         tokio::select! {
             biased;
             _ = state.shutdown.cancelled() => {
+                conn.set_reason(DisconnectReason::Shutdown);
                 send_close(&mut sender, shutdown_close_frame()).await;
                 break;
             }
             _ = &mut token_deadline => {
+                conn.set_reason(DisconnectReason::TokenExpired);
                 send_close(&mut sender, token_expired_close_frame()).await;
                 break;
             }
@@ -478,10 +509,16 @@ async fn handle_group_ws(
             // branch future, a Ping still pending when another arm became
             // ready would be dropped mid-write with its tick already spent.
             msg = receiver.next() => {
-                if on_client_frame(msg, &mut keepalive) { break; }
+                if let Some(reason) = on_client_frame(msg, &mut keepalive) {
+                    conn.set_reason(reason);
+                    break;
+                }
             }
             _ = keepalive.ping_interval.tick() => {
-                if on_ping_tick(&mut sender, &keepalive).await { break; }
+                if let Some(reason) = on_ping_tick(&mut sender, &keepalive).await {
+                    conn.set_reason(reason);
+                    break;
+                }
             }
             signal = next_perm_signal(&mut perm_rx) => {
                 resync = match signal {
@@ -494,7 +531,10 @@ async fn handle_group_ws(
                     Ok(update) => {
                         last_sent.insert(update.user_id.clone(), update.clone());
                         let msg = WsServerMessage::Update { data: update };
-                        if !send_ws_message(&mut sender, &msg).await { break; }
+                        if let Err(reason) = send_ws_message(&mut sender, &msg).await {
+                            conn.set_reason(reason);
+                            break;
+                        }
                     }
                     Err(BroadcastStreamRecvError::Lagged(n)) => warn_lagged(n),
                 }
@@ -529,7 +569,10 @@ async fn handle_group_ws(
                 }
                 if !diffs.is_empty() {
                     let msg = WsServerMessage::Snapshot { data: diffs };
-                    if !send_ws_message(&mut sender, &msg).await { break; }
+                    if let Err(reason) = send_ws_message(&mut sender, &msg).await {
+                            conn.set_reason(reason);
+                            break;
+                        }
                 }
             }
         }
@@ -548,10 +591,14 @@ async fn handle_group_ws(
             {
                 GroupResync::Continue => {}
                 GroupResync::Revoked => {
+                    conn.set_reason(DisconnectReason::PermRevoked);
                     send_close(&mut sender, permission_revoked_close_frame()).await;
                     break;
                 }
-                GroupResync::Disconnect => break,
+                GroupResync::Disconnect(reason) => {
+                    conn.set_reason(reason);
+                    break;
+                }
             }
         }
     }
@@ -584,7 +631,7 @@ enum GroupResync {
     /// was deleted).
     Revoked,
     /// The membership query or a send failed; close without a reason.
-    Disconnect,
+    Disconnect(DisconnectReason),
 }
 
 /// Re-reads who this socket may show and applies the difference: departing
@@ -607,7 +654,7 @@ where
         Err(e) => {
             return match Reauth::from_denial(&e) {
                 Reauth::Revoked => GroupResync::Revoked,
-                _ => GroupResync::Disconnect,
+                _ => GroupResync::Disconnect(DisconnectReason::Error),
             };
         }
     };
@@ -623,8 +670,8 @@ where
             removal_data.insert(uid.clone(), None);
         }
         let msg = WsServerMessage::Snapshot { data: removal_data };
-        if !send_ws_message(sender, &msg).await {
-            return GroupResync::Disconnect;
+        if let Err(reason) = send_ws_message(sender, &msg).await {
+            return GroupResync::Disconnect(reason);
         }
     }
 
@@ -643,8 +690,8 @@ where
                     }
                 }
                 let msg = WsServerMessage::Snapshot { data: snap };
-                if !send_ws_message(sender, &msg).await {
-                    return GroupResync::Disconnect;
+                if let Err(reason) = send_ws_message(sender, &msg).await {
+                    return GroupResync::Disconnect(reason);
                 }
             }
             Err(e) => warn_snapshot_error("group added_members", &e),
@@ -666,21 +713,22 @@ async fn make_ws_intervals() -> (Interval, Interval) {
     (reauth, self_heal)
 }
 
-/// Writes one frame, giving up after [`SEND_TIMEOUT`]. Returns `true` only
-/// if the frame was accepted; on `false` the caller must drop the socket.
-async fn send_with_timeout<Si>(sender: &mut Si, msg: Message) -> bool
+/// Writes one frame, giving up after [`SEND_TIMEOUT`]. `Ok` only if the frame
+/// was accepted; on `Err` the caller must drop the socket, and the error says
+/// why for `ws_disconnects_total`.
+async fn send_with_timeout<Si>(sender: &mut Si, msg: Message) -> Result<(), DisconnectReason>
 where
     Si: Sink<Message> + Unpin,
 {
     match tokio::time::timeout(SEND_TIMEOUT, sender.send(msg)).await {
-        Ok(Ok(())) => true,
-        Ok(Err(_)) => false,
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(DisconnectReason::Error),
         Err(_) => {
             tracing::debug!(
                 timeout_secs = SEND_TIMEOUT.as_secs(),
                 "WebSocket write timed out; disconnecting"
             );
-            false
+            Err(DisconnectReason::WriteTimeout)
         }
     }
 }
@@ -694,17 +742,17 @@ where
     let _ = send_with_timeout(sender, frame).await;
 }
 
-/// Serialize `msg` and send it. Returns `false` iff the socket send failed or
-/// timed out — caller should `break` the loop. Returns `true` on success and
+/// Serialize `msg` and send it. Returns `Err` iff the socket send failed or
+/// timed out — caller should `break` the loop. Returns `Ok` on success and
 /// also on `serde_json::to_string` failure, preserving the original
 /// `if let Ok(json) = … && sender.send(…).is_err() { break }` semantics that
 /// silently skip unsendable messages rather than tearing down the connection.
-async fn send_ws_message<Si>(sender: &mut Si, msg: &WsServerMessage) -> bool
+async fn send_ws_message<Si>(sender: &mut Si, msg: &WsServerMessage) -> Result<(), DisconnectReason>
 where
     Si: Sink<Message> + Unpin,
 {
     let Ok(json) = serde_json::to_string(msg) else {
-        return true;
+        return Ok(());
     };
     send_with_timeout(sender, Message::Text(json.into())).await
 }
@@ -728,27 +776,31 @@ impl Keepalive {
     }
 }
 
-/// Arm body for `receiver.next()`. Returns `true` when the socket should be
-/// closed.
+/// Arm body for `receiver.next()`. Returns `Some(reason)` when the socket
+/// should be closed.
 ///
 /// Any Text/Binary/Ping/Pong frame counts as activity. Browsers answer our
 /// Ping with a Pong automatically, so a live but silent viewer stays well
 /// inside [`IDLE_TIMEOUT`].
-fn on_client_frame<E>(msg: Option<Result<Message, E>>, keepalive: &mut Keepalive) -> bool {
+fn on_client_frame<E>(
+    msg: Option<Result<Message, E>>,
+    keepalive: &mut Keepalive,
+) -> Option<DisconnectReason> {
     match msg {
         Some(Ok(Message::Text(_) | Message::Binary(_) | Message::Ping(_) | Message::Pong(_))) => {
             keepalive.last_activity = Instant::now();
-            false
+            None
         }
-        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => true,
+        Some(Ok(Message::Close(_))) | None => Some(DisconnectReason::ClientClose),
+        Some(Err(_)) => Some(DisconnectReason::Error),
     }
 }
 
 /// Arm body for the Ping timer: drops a client that has been silent for
-/// [`IDLE_TIMEOUT`], otherwise sends a Ping. Returns `true` when the socket
-/// should be closed. A vanished client is dropped instead of lingering as a
+/// [`IDLE_TIMEOUT`], otherwise sends a Ping. Returns `Some(reason)` when the
+/// socket should be closed. A vanished client is dropped instead of lingering as a
 /// zombie that still costs a hub subscription and periodic DB/Redis work.
-async fn on_ping_tick<Si>(sender: &mut Si, keepalive: &Keepalive) -> bool
+async fn on_ping_tick<Si>(sender: &mut Si, keepalive: &Keepalive) -> Option<DisconnectReason>
 where
     Si: Sink<Message> + Unpin,
 {
@@ -758,9 +810,11 @@ where
             idle_secs = idle.as_secs(),
             "WebSocket client idle; disconnecting"
         );
-        return true;
+        return Some(DisconnectReason::IdleTimeout);
     }
-    !send_with_timeout(sender, Message::Ping(Default::default())).await
+    send_with_timeout(sender, Message::Ping(Default::default()))
+        .await
+        .err()
 }
 
 enum PermSignal {
@@ -780,6 +834,7 @@ async fn next_perm_signal(
     match rx.recv().await {
         Ok(ev) => PermSignal::Event(ev),
         Err(broadcast::error::RecvError::Lagged(n)) => {
+            record_lagged("perm", n);
             tracing::warn!("perm.changed broadcast lagged by {n} events; re-checking");
             PermSignal::Lagged
         }
@@ -790,6 +845,7 @@ async fn next_perm_signal(
 }
 
 fn warn_lagged(n: u64) {
+    record_lagged("hr", n);
     tracing::warn!("WebSocket heart-rate subscription lagged by {n} messages");
 }
 
@@ -1016,6 +1072,19 @@ mod tests {
         St: Stream<Item = Result<Message, TestErr>> + Unpin,
         Si: Sink<Message> + Unpin,
     {
+        keepalive_step_reason(read, write, ka).await.is_some()
+    }
+
+    /// Like [`keepalive_step`], but says why the loop would break.
+    async fn keepalive_step_reason<St, Si>(
+        read: &mut St,
+        write: &mut Si,
+        ka: &mut Keepalive,
+    ) -> Option<DisconnectReason>
+    where
+        St: Stream<Item = Result<Message, TestErr>> + Unpin,
+        Si: Sink<Message> + Unpin,
+    {
         tokio::select! {
             msg = read.next() => on_client_frame(msg, ka),
             _ = ka.ping_interval.tick() => on_ping_tick(write, ka).await,
@@ -1060,7 +1129,10 @@ mod tests {
                 received_at: 1,
             },
         };
-        assert!(!send_ws_message(&mut Wedged, &msg).await);
+        assert_eq!(
+            send_ws_message(&mut Wedged, &msg).await,
+            Err(DisconnectReason::WriteTimeout)
+        );
         assert_eq!(started.elapsed(), SEND_TIMEOUT);
     }
 
@@ -1086,7 +1158,8 @@ mod tests {
         // Pings at 30s and 60s keep going; the 90s tick finds 90s of silence.
         let mut pings = 0;
         loop {
-            if keepalive_step(&mut read, &mut write, &mut ka).await {
+            if let Some(reason) = keepalive_step_reason(&mut read, &mut write, &mut ka).await {
+                assert_eq!(reason, DisconnectReason::IdleTimeout);
                 break;
             }
             pings += 1;
@@ -1138,10 +1211,16 @@ mod tests {
         let (client_tx, mut read, mut write, _sent) = fake_socket();
         let mut ka = Keepalive::new();
         client_tx.unbounded_send(Ok(Message::Close(None))).unwrap();
-        assert!(keepalive_step(&mut read, &mut write, &mut ka).await);
+        assert_eq!(
+            keepalive_step_reason(&mut read, &mut write, &mut ka).await,
+            Some(DisconnectReason::ClientClose)
+        );
 
         drop(client_tx);
-        assert!(keepalive_step(&mut read, &mut write, &mut ka).await);
+        assert_eq!(
+            keepalive_step_reason(&mut read, &mut write, &mut ka).await,
+            Some(DisconnectReason::ClientClose)
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1157,7 +1236,10 @@ mod tests {
         let (_client_tx, mut read, _write, _sent) = fake_socket();
         let mut ka = Keepalive::new();
         let started = Instant::now();
-        assert!(keepalive_step(&mut read, &mut Wedged, &mut ka).await);
+        assert_eq!(
+            keepalive_step_reason(&mut read, &mut Wedged, &mut ka).await,
+            Some(DisconnectReason::WriteTimeout)
+        );
         assert_eq!(started.elapsed(), PING_INTERVAL + SEND_TIMEOUT);
     }
 

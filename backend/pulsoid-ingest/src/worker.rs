@@ -55,6 +55,9 @@ pub async fn run_worker(
     user_id: String,
     revision: i32,
 ) {
+    // Counts this worker for as long as its future exists, so every exit —
+    // return, abort by WorkerManager, panic — lowers the gauge again.
+    let _active = GaugeGuard::new("pulsoid_workers_active");
     let mut backoff = Duration::from_secs(1);
     let max_backoff = Duration::from_secs(60);
 
@@ -242,7 +245,12 @@ pub async fn run_worker(
                     user_id: user_id.clone(),
                 };
 
-                let reason = run_ws_session(&mut write, &mut read, &mut handler).await;
+                let reason = {
+                    let _connected = GaugeGuard::new("pulsoid_ws_connected");
+                    run_ws_session(&mut write, &mut read, &mut handler).await
+                };
+                metrics::counter!("pulsoid_disconnects_total", "reason" => reason.as_label())
+                    .increment(1);
                 match &reason {
                     DisconnectReason::ServerClose => {
                         tracing::info!(user_id = %user_id, "WebSocket closed by server");
@@ -289,6 +297,7 @@ pub async fn run_worker(
                 }
             }
             Err(error_msg) => {
+                metrics::counter!("pulsoid_connect_failures_total").increment(1);
                 tracing::warn!(user_id = %user_id, "Failed to connect: {error_msg}");
                 if persist_state_best_effort(
                     &db,
@@ -307,6 +316,22 @@ pub async fn run_worker(
         tracing::info!(user_id = %user_id, backoff_secs = backoff.as_secs(), "Reconnecting after backoff");
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(max_backoff);
+    }
+}
+
+/// Raises a gauge on creation and lowers it on drop.
+struct GaugeGuard(&'static str);
+
+impl GaugeGuard {
+    fn new(name: &'static str) -> Self {
+        metrics::gauge!(name).increment(1.0);
+        Self(name)
+    }
+}
+
+impl Drop for GaugeGuard {
+    fn drop(&mut self) {
+        metrics::gauge!(self.0).decrement(1.0);
     }
 }
 
@@ -332,6 +357,19 @@ enum DisconnectReason {
 }
 
 impl DisconnectReason {
+    /// `reason` label of `pulsoid_disconnects_total`. Fixed strings only: the
+    /// error text inside some variants must never become a label value.
+    fn as_label(&self) -> &'static str {
+        match self {
+            Self::ServerClose => "server_close",
+            Self::ReadError(_) => "read_error",
+            Self::StreamEnded => "stream_ended",
+            Self::IdleTimeout { .. } => "idle_timeout",
+            Self::PingFailed(_) => "ping_failed",
+            Self::PingTimedOut => "ping_timed_out",
+        }
+    }
+
     /// State to persist before reconnecting. Always `Pending`: a dead
     /// transport is not a credential problem, so it must not become terminal.
     fn next_state(&self) -> ConnectionState {
@@ -534,6 +572,7 @@ async fn handle_message(
 ) -> Result<(), String> {
     let now = unix_now_secs();
     let sample = parse_message(text, now)?;
+    metrics::counter!("pulsoid_samples_received_total").increment(1);
     // History, latest_bpm and hr.received are all owned by the shared write
     // path, so a Pulsoid frame and a self-hosted client's POST obey exactly
     // the same staleness and ordering rules.
@@ -1095,6 +1134,22 @@ mod watchdog_tests {
                 "pings burst after the stall: {offsets:?}"
             );
         }
+    }
+
+    #[test]
+    fn disconnect_labels_never_carry_error_text() {
+        assert_eq!(
+            DisconnectReason::ReadError("secret detail".into()).as_label(),
+            "read_error"
+        );
+        assert_eq!(
+            DisconnectReason::PingFailed("secret detail".into()).as_label(),
+            "ping_failed"
+        );
+        assert_eq!(
+            DisconnectReason::IdleTimeout { idle_secs: 90 }.as_label(),
+            "idle_timeout"
+        );
     }
 
     #[test]

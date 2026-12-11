@@ -16,6 +16,8 @@ pub mod redis_conn;
 pub mod redis_keys;
 #[cfg(feature = "signal")]
 pub mod signal;
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
 pub mod time;
 pub mod token_encryption;
 

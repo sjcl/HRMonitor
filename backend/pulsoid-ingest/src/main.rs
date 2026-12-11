@@ -5,6 +5,7 @@ mod worker_manager;
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 use common::messages::{ConnectionChangeCommand, subjects};
 use common::nats_backoff::{INITIAL_BACKOFF, advance_backoff};
@@ -14,12 +15,16 @@ use worker_manager::WorkerManager;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "pulsoid_ingest=info".parse().unwrap()),
-        )
-        .init();
+    common::telemetry::init_tracing("pulsoid_ingest=info");
+    let metrics_handle = common::telemetry::install_metrics_recorder();
+
+    // Internal-only `/metrics` + `/healthz` on :9090. Bound before anything
+    // else so the Compose healthcheck sees the process as soon as it can.
+    let admin_shutdown = CancellationToken::new();
+    let admin =
+        common::telemetry::serve_admin(metrics_handle, admin_shutdown.clone().cancelled_owned())
+            .await;
+    let admin_task = tokio::spawn(admin);
 
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://hrmonitor:hrmonitor@localhost:5432/hrmonitor".into());
@@ -144,6 +149,9 @@ async fn main() {
 
     // Flush outbound NATS messages
     nats.flush().await.ok();
+
+    admin_shutdown.cancel();
+    let _ = admin_task.await;
 
     tracing::info!("pulsoid-ingest shut down gracefully");
 }

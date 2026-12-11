@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 
 use common::auth::AuthenticatedUser;
 use common::error::AppError;
-use common::ingest::{HeartRateSample, IngestError, record_samples};
+use common::ingest::{HeartRateSample, IngestError, LatestOutcome, RecordOutcome, record_samples};
 use common::time::unix_now_secs;
 
 use crate::AppState;
@@ -135,6 +135,42 @@ fn unauthorized(invalid_token: bool) -> Response {
     resp
 }
 
+/// Why [`require_ingest_token`] turned a request away. Becomes the `reason`
+/// label of `ingest_auth_failures_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestAuthFailure {
+    /// No `Authorization` header at all (misconfigured client).
+    Missing,
+    /// A header that is not a well-formed `hrm_` token, or a token we never
+    /// issued (typo, wrong environment, guessing).
+    Invalid,
+    /// A token that exists but was revoked by its owner.
+    Revoked,
+    /// A token that exists but is past its `expires_at`.
+    Expired,
+}
+
+impl IngestAuthFailure {
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Invalid => "invalid",
+            Self::Revoked => "revoked",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+fn reject(failure: IngestAuthFailure) -> Response {
+    metrics::counter!("ingest_auth_failures_total", "reason" => failure.as_label()).increment(1);
+    // Same response for every reason: a caller learns nothing about whether a
+    // guessed token ever existed.
+    unauthorized(failure != IngestAuthFailure::Missing)
+}
+
+/// `(id, user_id, last_used_at is stale, revoked, expired)`.
+type TokenRow = (String, String, bool, bool, bool);
+
 /// Authenticates a request by ingest token. Never reads cookies.
 pub async fn require_ingest_token<S: IngestTokenContext>(
     State(state): State<Arc<S>>,
@@ -142,25 +178,34 @@ pub async fn require_ingest_token<S: IngestTokenContext>(
     next: Next,
 ) -> Response {
     let Some(token) = bearer_token(req.headers()) else {
-        let had_header = req.headers().contains_key(header::AUTHORIZATION);
-        return unauthorized(had_header);
+        let failure = if req.headers().contains_key(header::AUTHORIZATION) {
+            IngestAuthFailure::Invalid
+        } else {
+            IngestAuthFailure::Missing
+        };
+        return reject(failure);
     };
 
-    let row: Result<Option<(String, String, bool)>, sqlx::Error> = sqlx::query_as(
+    // Revoked and expired rows are fetched too (instead of filtered out in
+    // SQL) only so the failure metric can tell them apart from unknown tokens.
+    // The decision below is the same as before.
+    let row: Result<Option<TokenRow>, sqlx::Error> = sqlx::query_as(
         "SELECT id, user_id,
-                (last_used_at IS NULL OR last_used_at < now() - INTERVAL '5 minutes') AS stale
+                (last_used_at IS NULL OR last_used_at < now() - INTERVAL '5 minutes') AS stale,
+                revoked_at IS NOT NULL AS revoked,
+                (expires_at IS NOT NULL AND expires_at <= now()) AS expired
          FROM ingest_tokens
-         WHERE token_hash = $1
-           AND revoked_at IS NULL
-           AND (expires_at IS NULL OR expires_at > now())",
+         WHERE token_hash = $1",
     )
     .bind(hash_token(token))
     .fetch_optional(state.db())
     .await;
 
     let (token_id, user_id, touch) = match row {
-        Ok(Some(row)) => row,
-        Ok(None) => return unauthorized(true),
+        Ok(Some((_, _, _, true, _))) => return reject(IngestAuthFailure::Revoked),
+        Ok(Some((_, _, _, _, true))) => return reject(IngestAuthFailure::Expired),
+        Ok(Some((id, user_id, stale, false, false))) => (id, user_id, stale),
+        Ok(None) => return reject(IngestAuthFailure::Invalid),
         Err(e) => return AppError::from(e).into_response(),
     };
 
@@ -245,6 +290,37 @@ pub fn validate_samples(
         .collect()
 }
 
+/// `outcome` label of `ingest_samples_total` for one batch.
+///
+/// * `accepted` — stored, and the newest sample became the live value.
+/// * `stale` / `superseded` — stored as history only (too old for live, or a
+///   newer reading is already live). Normal for back-filling clients.
+/// * `latest_error` — stored, but the Redis live-value write failed.
+/// * `db_error` — nothing stored.
+pub fn ingest_outcome_label(result: &Result<RecordOutcome, IngestError>) -> &'static str {
+    match result {
+        Ok(RecordOutcome {
+            latest: LatestOutcome::Updated,
+            ..
+        }) => "accepted",
+        Ok(RecordOutcome {
+            latest: LatestOutcome::Stale,
+            ..
+        }) => "stale",
+        Ok(RecordOutcome {
+            latest: LatestOutcome::Superseded,
+            ..
+        }) => "superseded",
+        // Unreachable after validation (batches are never empty); kept total.
+        Ok(RecordOutcome {
+            latest: LatestOutcome::Empty,
+            ..
+        }) => "empty",
+        Err(IngestError::Redis(_)) => "latest_error",
+        Err(IngestError::Db(_)) => "db_error",
+    }
+}
+
 /// Turn a JSON extractor rejection into the API's `{ "error": ... }` shape,
 /// keeping its status (400 / 413 / 415 / 422).
 fn json_rejection(rejection: JsonRejection) -> Response {
@@ -270,7 +346,7 @@ pub async fn ingest_heart_rates(
     let samples = validate_samples(&body.samples, now)?;
 
     let mut redis = state.redis.clone();
-    match record_samples(
+    let result = record_samples(
         &state.db,
         &state.nats,
         &mut redis,
@@ -278,8 +354,15 @@ pub async fn ingest_heart_rates(
         &samples,
         now,
     )
-    .await
-    {
+    .await;
+    metrics::counter!(
+        "ingest_samples_total",
+        "source" => "http",
+        "outcome" => ingest_outcome_label(&result),
+    )
+    .increment(samples.len() as u64);
+
+    match result {
         Ok(_) => {}
         Err(IngestError::Db(e)) => return Err(e.into()),
         // History is stored; only the live value is behind. Reporting failure
@@ -534,6 +617,37 @@ mod tests {
         assert!(validate_samples(&[ok_past], NOW).is_ok());
         assert!(validate_samples(&[bad_future], NOW).is_err());
         assert!(validate_samples(&[bad_past], NOW).is_err());
+    }
+
+    #[test]
+    fn outcome_labels_cover_every_result() {
+        let ok = |latest| {
+            Ok(RecordOutcome {
+                inserted: 1,
+                latest,
+            })
+        };
+        assert_eq!(
+            ingest_outcome_label(&ok(LatestOutcome::Updated)),
+            "accepted"
+        );
+        assert_eq!(ingest_outcome_label(&ok(LatestOutcome::Stale)), "stale");
+        assert_eq!(
+            ingest_outcome_label(&ok(LatestOutcome::Superseded)),
+            "superseded"
+        );
+        assert_eq!(
+            ingest_outcome_label(&Err(IngestError::Db(sqlx::Error::PoolTimedOut))),
+            "db_error"
+        );
+    }
+
+    #[test]
+    fn auth_failure_labels_are_stable() {
+        assert_eq!(IngestAuthFailure::Missing.as_label(), "missing");
+        assert_eq!(IngestAuthFailure::Invalid.as_label(), "invalid");
+        assert_eq!(IngestAuthFailure::Revoked.as_label(), "revoked");
+        assert_eq!(IngestAuthFailure::Expired.as_label(), "expired");
     }
 
     #[test]

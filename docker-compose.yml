@@ -62,6 +62,8 @@ services:
       - REDIS_URL=redis://redis:6379
       - NATS_URL=nats://nats:4222
       - RUST_LOG=api_backend=info
+      # json for log shipping; pretty (default) for reading by eye.
+      - LOG_FORMAT=${LOG_FORMAT:-pretty}
       - PUBLIC_ORIGIN=${PUBLIC_ORIGIN:?PUBLIC_ORIGIN must be set}
       # Ed25519 signing key. Only this service holds the private half.
       - JWT_ISSUER=${JWT_ISSUER:?JWT_ISSUER must be set}
@@ -79,8 +81,11 @@ services:
       - PULSOID_CLIENT_SECRET=${PULSOID_CLIENT_SECRET}
       - PULSOID_REDIRECT_URI=${PULSOID_REDIRECT_URI}
       - TOKEN_ENCRYPTION_KEY=${TOKEN_ENCRYPTION_KEY}
+    # 9090: internal /metrics + /healthz. `expose` only (no `ports`), and nginx
+    # never routes to it, so it is reachable from the Docker network alone.
     expose:
       - "3001"
+      - "9090"
     depends_on:
       timescaledb:
         condition: service_healthy
@@ -107,6 +112,8 @@ services:
       - REDIS_URL=redis://redis:6379
       - NATS_URL=nats://nats:4222
       - RUST_LOG=ws_gateway=info
+      # json for log shipping; pretty (default) for reading by eye.
+      - LOG_FORMAT=${LOG_FORMAT:-pretty}
       - PUBLIC_ORIGIN=${PUBLIC_ORIGIN:?PUBLIC_ORIGIN must be set}
       # Public keys only: ws-gateway is built without common's `jwt-issue`
       # feature, so it has no code that can read a private key.
@@ -115,6 +122,7 @@ services:
       - JWT_PUBLIC_KEYS=${JWT_PUBLIC_KEYS:?JWT_PUBLIC_KEYS must be set}
     expose:
       - "3002"
+      - "9090"
     depends_on:
       timescaledb:
         condition: service_healthy
@@ -141,7 +149,11 @@ services:
       - REDIS_URL=redis://redis:6379
       - NATS_URL=nats://nats:4222
       - RUST_LOG=pulsoid_ingest=info
+      # json for log shipping; pretty (default) for reading by eye.
+      - LOG_FORMAT=${LOG_FORMAT:-pretty}
       - TOKEN_ENCRYPTION_KEY=${TOKEN_ENCRYPTION_KEY}
+    expose:
+      - "9090"
     depends_on:
       timescaledb:
         condition: service_healthy
@@ -151,6 +163,13 @@ services:
         condition: service_started
       migration:
         condition: service_completed_successfully
+    # No public HTTP listener, so the check hits the internal admin one.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
     restart: unless-stopped
 
   # Proactive Pulsoid OAuth token refresher. Run as a single instance;
@@ -165,9 +184,13 @@ services:
       - DATABASE_URL=postgres://hrmonitor:hrmonitor@timescaledb:5432/hrmonitor
       - NATS_URL=nats://nats:4222
       - RUST_LOG=pulsoid_refresher=info
+      # json for log shipping; pretty (default) for reading by eye.
+      - LOG_FORMAT=${LOG_FORMAT:-pretty}
       - TOKEN_ENCRYPTION_KEY=${TOKEN_ENCRYPTION_KEY}
       - PULSOID_CLIENT_ID=${PULSOID_CLIENT_ID}
       - PULSOID_CLIENT_SECRET=${PULSOID_CLIENT_SECRET}
+    expose:
+      - "9090"
     depends_on:
       timescaledb:
         condition: service_healthy
@@ -175,6 +198,12 @@ services:
         condition: service_started
       migration:
         condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
     restart: unless-stopped
     stop_grace_period: 45s
 

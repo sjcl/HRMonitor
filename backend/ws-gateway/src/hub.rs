@@ -59,6 +59,7 @@ impl HrHub {
                 None => {
                     let (tx, rx) = broadcast::channel(self.capacity);
                     channels.insert(user_id.to_owned(), tx);
+                    report_watched_users(&channels);
                     rx
                 }
             }
@@ -97,6 +98,7 @@ impl HrHub {
             .is_some_and(|tx| tx.receiver_count() == 0)
         {
             channels.remove(user_id);
+            report_watched_users(&channels);
         }
     }
 
@@ -104,6 +106,13 @@ impl HrHub {
     fn watched_users(&self) -> usize {
         read(&self.channels).len()
     }
+}
+
+/// `ws_hub_watched_users`: how many distinct users at least one socket is
+/// watching. Set (not incremented) under the write lock, so it can never drift
+/// from the map. There is one hub per process.
+fn report_watched_users(channels: &Channels) {
+    metrics::gauge!("ws_hub_watched_users").set(channels.len() as f64);
 }
 
 /// A live subscription to one user's updates, and the RAII guard that keeps

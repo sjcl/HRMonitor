@@ -1,4 +1,5 @@
 mod hub;
+mod telemetry;
 mod ws;
 
 use axum::Router;
@@ -21,6 +22,7 @@ use common::signal::{shutdown_signal, spawn_critical_task};
 use common::time::unix_now_secs;
 
 use crate::hub::{ConnectionLimiter, HrHub};
+use crate::telemetry::Guard;
 
 /// Default for `WS_MAX_CONNECTIONS_PER_USER`. A handful of tabs each showing
 /// a couple of views fits comfortably; a runaway client does not.
@@ -325,12 +327,8 @@ async fn run_nats_subscriber<T, F>(
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "ws_gateway=info".parse().unwrap()),
-        )
-        .init();
+    common::telemetry::init_tracing("ws_gateway=info");
+    let metrics_handle = common::telemetry::install_metrics_recorder();
 
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://hrmonitor:hrmonitor@localhost:5432/hrmonitor".into());
@@ -351,6 +349,12 @@ async fn main() {
     let redis_conn = common::redis_conn::connect_lazy(&redis_url).expect("Invalid REDIS_URL");
 
     let shutdown = CancellationToken::new();
+
+    // Internal-only `/metrics` + `/healthz` on :9090. The public `/healthz` on
+    // :3002 stays as it is for the existing Compose healthcheck.
+    let admin =
+        common::telemetry::serve_admin(metrics_handle, shutdown.clone().cancelled_owned()).await;
+    let admin_task = tokio::spawn(admin);
 
     // Warm latest_bpm cache in the background so axum::serve can start
     // accepting WS upgrades immediately. `SET NX EX` preserves any fresher
@@ -470,13 +474,34 @@ async fn main() {
         .route("/api/ws/me", get(ws::my_heart_rate_ws))
         .route("/api/ws/users/{id}", get(ws::user_heart_rate_ws))
         .route("/api/ws/groups/{id}", get(ws::group_heart_rate_ws))
+        // Each guard is bracketed by a stamp (inside) and a counter (outside)
+        // so `ws_connections_rejected_total` can tell an Origin 403 from a
+        // view-permission 403. See `telemetry`. The last `.layer()` is the
+        // outermost, so read this bottom-up: origin → auth → handler.
+        .layer(middleware::from_fn(telemetry::count_handler_refusals))
+        .layer(middleware::from_fn_with_state(
+            Guard::Auth,
+            telemetry::stamp,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             common::auth::require_auth::<WsState>,
         ))
         .layer(middleware::from_fn_with_state(
+            Guard::Auth,
+            telemetry::count_unstamped,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Guard::Origin,
+            telemetry::stamp,
+        ))
+        .layer(middleware::from_fn_with_state(
             state.clone(),
             common::origin::require_origin_always::<WsState>,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Guard::Origin,
+            telemetry::count_unstamped,
         ));
 
     // Deliberately static: liveness, not readiness. Redis goes through
@@ -515,6 +540,9 @@ async fn main() {
         Ok(Err(e)) => tracing::warn!("NATS flush on shutdown failed: {e}"),
         Err(_) => tracing::warn!("NATS flush timed out after 1s on shutdown"),
     }
+
+    // `shutdown` is already cancelled here, so the admin listener is draining.
+    let _ = admin_task.await;
 
     tracing::info!("ws-gateway shut down gracefully");
 }
