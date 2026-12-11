@@ -18,6 +18,22 @@ use crate::models::{
 };
 use common::access::ViewableUserId;
 
+/// Upper bound for `heart_rates_by_date`: one sample per second for a full day.
+/// Pulsoid streams at about 1 Hz, so a real day fits; this only stops a
+/// misbehaving source from turning one request into an unbounded response.
+const MAX_BY_DATE_ROWS: i64 = 86_400;
+
+/// Longest period `group_heart_rates` serves as raw samples. The SPA switches
+/// to `/heart-rates/minute-stats` from 3h up; anything longer belongs there,
+/// where the row count is bounded by minutes rather than samples.
+const MAX_GROUP_RAW_PERIOD_SECS: i64 = 3600;
+
+/// Row cap for `group_heart_rates`. Groups have no member limit, so even 1h of
+/// 1 Hz data grows with group size (14+ sharing members already exceed this).
+/// When it bites, the newest rows are kept: the realtime chart appends live
+/// WebSocket data to the end, so the recent edge matters most.
+const MAX_GROUP_RAW_ROWS: i64 = 50_000;
+
 fn parse_date(s: &str) -> Result<NaiveDate, AppError> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .map_err(|_| AppError::BadRequest(format!("Invalid date: {s}, expected YYYY-MM-DD")))
@@ -77,14 +93,27 @@ pub async fn heart_rates_by_date(
          WHERE user_id = $1
            AND recorded_at >= ($2::date::timestamp AT TIME ZONE tz.timezone)
            AND recorded_at <  (($2::date + INTERVAL '1 day')::timestamp AT TIME ZONE tz.timezone)
-         ORDER BY recorded_at",
+         ORDER BY recorded_at
+         LIMIT $3",
     )
     .bind(&user_id)
     .bind(&params.date)
+    .bind(MAX_BY_DATE_ROWS)
     .fetch_all(&state.db)
     .await?;
 
     Ok(Json(records))
+}
+
+fn parse_group_raw_period(s: &str) -> Result<i64, AppError> {
+    let seconds = parse_period(s)?;
+    if seconds > MAX_GROUP_RAW_PERIOD_SECS {
+        return Err(AppError::BadRequest(format!(
+            "Period {s} is too long for raw group heart rates (max 1h). \
+             Use /api/groups/{{id}}/heart-rates/minute-stats instead"
+        )));
+    }
+    Ok(seconds)
 }
 
 pub async fn daily_stats(
@@ -181,30 +210,36 @@ pub async fn group_heart_rates(
     Extension(auth_user): Extension<AuthenticatedUser>,
     Query(params): Query<HeartRateQuery>,
 ) -> Result<Json<Vec<GroupHeartRateResponse>>, AppError> {
-    let seconds = parse_period(&params.period)?;
+    let seconds = parse_group_raw_period(&params.period)?;
     let now = unix_now_secs();
     let from = now - seconds;
 
     ensure_active_member(&state.db, &group_id, &auth_user.id).await?;
 
     let records: Vec<GroupHeartRateResponse> = sqlx::query_as(
-        "SELECT hr.user_id,
-                hr.bpm,
-                EXTRACT(EPOCH FROM hr.recorded_at)::BIGINT AS timestamp
-         FROM heart_rate_records hr
-         JOIN group_members gm ON gm.user_id = hr.user_id
-         JOIN users u ON u.id = gm.user_id
-         WHERE gm.group_id = $1
-           AND gm.status = 'active'
-           AND (gm.sharing = true OR gm.user_id = $2)
-           AND (u.heart_rate_visibility != $4 OR gm.user_id = $2)
-           AND hr.recorded_at >= to_timestamp($3)
-         ORDER BY hr.recorded_at",
+        "SELECT user_id, bpm, timestamp FROM (
+             SELECT hr.user_id,
+                    hr.bpm,
+                    hr.recorded_at,
+                    EXTRACT(EPOCH FROM hr.recorded_at)::BIGINT AS timestamp
+             FROM heart_rate_records hr
+             JOIN group_members gm ON gm.user_id = hr.user_id
+             JOIN users u ON u.id = gm.user_id
+             WHERE gm.group_id = $1
+               AND gm.status = 'active'
+               AND (gm.sharing = true OR gm.user_id = $2)
+               AND (u.heart_rate_visibility != $4 OR gm.user_id = $2)
+               AND hr.recorded_at >= to_timestamp($3)
+             ORDER BY hr.recorded_at DESC
+             LIMIT $5
+         ) newest
+         ORDER BY recorded_at",
     )
     .bind(&group_id)
     .bind(&auth_user.id)
     .bind(from)
     .bind(PRIVATE)
+    .bind(MAX_GROUP_RAW_ROWS)
     .fetch_all(&state.db)
     .await?;
 
@@ -248,4 +283,34 @@ pub async fn group_minute_stats(
     .await?;
 
     Ok(Json(records))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_raw_period_accepts_up_to_one_hour() {
+        assert_eq!(parse_group_raw_period("10m").unwrap(), 600);
+        assert_eq!(parse_group_raw_period("30m").unwrap(), 1800);
+        assert_eq!(parse_group_raw_period("1h").unwrap(), 3600);
+    }
+
+    #[test]
+    fn group_raw_period_rejects_longer_periods() {
+        for p in ["3h", "6h", "12h", "24h"] {
+            match parse_group_raw_period(p) {
+                Err(AppError::BadRequest(msg)) => assert!(msg.contains("minute-stats"), "{msg}"),
+                other => panic!("{p}: expected BadRequest, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn group_raw_period_still_rejects_unknown_periods() {
+        assert!(matches!(
+            parse_group_raw_period("2h"),
+            Err(AppError::BadRequest(_))
+        ));
+    }
 }

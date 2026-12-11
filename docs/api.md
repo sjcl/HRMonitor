@@ -72,12 +72,16 @@ WebSocket 接続前の事前確認に使う (失敗したアップグレード�
 | メソッド | パス | 説明 |
 |---|---|---|
 | `GET` | `/api/users/{id}/heart-rates?period=` | 生データ (期間指定) |
-| `GET` | `/api/users/{id}/heart-rates/by-date?date=` | 生データ (日付指定) |
+| `GET` | `/api/users/{id}/heart-rates/by-date?date=` | 生データ (日付指定、最大 86400 件) |
 | `GET` | `/api/users/{id}/heart-rates/daily-stats?date=` | 日別統計 |
 | `GET` | `/api/users/{id}/heart-rates/minute-stats?period=` | 分単位集計 |
 | `GET` | `/api/users/{id}/heart-rates/minute-stats/by-date?date=` | 分単位集計 (日付指定) |
-| `GET` | `/api/groups/{id}/heart-rates` | グループメンバーの生データ |
-| `GET` | `/api/groups/{id}/heart-rates/minute-stats` | グループメンバーの分単位集計 |
+| `GET` | `/api/groups/{id}/heart-rates?period=` | グループメンバーの生データ (`10m` / `30m` / `1h` のみ) |
+| `GET` | `/api/groups/{id}/heart-rates/minute-stats?period=` | グループメンバーの分単位集計 |
+
+`GET /api/groups/{id}/heart-rates` は 1h を超える `period` を **400** で拒否する (長い期間は `minute-stats` を使う)。
+結果は最大 50000 件で、超えた場合は**新しい側**を残して時系列順に返す。
+`GET /api/users/{id}/heart-rates/by-date` は時系列順に最大 86400 件 (1 Hz で丸 1 日分)。
 
 閲覧可否はリクエストごとに DB を参照して判定する (JWT の内容では判定しない)。
 
