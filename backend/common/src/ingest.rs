@@ -299,8 +299,15 @@ pub async fn update_latest(
     })
 }
 
-/// Best-effort, time-bounded `hr.received` publish.
+/// Best-effort, time-bounded publish on `hr.received.<user_id>`.
 pub async fn publish_hr_received(nats: &async_nats::Client, update: &HeartRateReceived) {
+    let subject = match subjects::hr_received_for(&update.user_id) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(user_id = %update.user_id, "Dropped hr.received publish: user_id {e}");
+            return;
+        }
+    };
     let payload = match serde_json::to_vec(update) {
         Ok(p) => p,
         Err(e) => {
@@ -311,7 +318,7 @@ pub async fn publish_hr_received(nats: &async_nats::Client, update: &HeartRateRe
 
     match tokio::time::timeout(
         HR_RECEIVED_PUBLISH_TIMEOUT,
-        nats.publish(subjects::HR_RECEIVED, payload.into()),
+        nats.publish(subject, payload.into()),
     )
     .await
     {

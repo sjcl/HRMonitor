@@ -221,7 +221,7 @@ ingest を Origin 検証から外してよいのは、`require_ingest_token` が
 
 ```
 Pulsoid WS → pulsoid-ingest ワーカー ─(即時)→ Redis 更新 (latest_bpm:v2:{user_id}, TTL 6h)
-                               │              → NATS publish (hr.received)
+                               │              → NATS publish (hr.received.<user_id>)
                                │                     ↓
                                │                ws-gateway → ユーザー別 broadcast (HrHub) → その user を見ている WS クライアントのみ
                                └─(try_send)→ BatchWriter (全ワーカー共有) ─(500 件 or 5 秒)→ TimescaleDB へ一括 INSERT
@@ -253,13 +253,25 @@ pulsoid-ingest の Pulsoid WS ワーカーは接続中、30 秒ごとに WebSock
 2. バッチ中で `recorded_at` が最大のサンプルだけを最新値の候補にする。`latest_bpm_ttl_secs` で 6 時間以上前なら最新値を更新しない。
 3. Redis の Lua (`UPDATE_LATEST_SCRIPT`) で「キャッシュの `recorded_at` の方が**厳密に**新しければ何もしない、そうでなければ `SET EX`」を原子的に行う。
    同じ秒の値は上書きする (Pulsoid の `measured_at` は秒に切り捨てるため、同じ秒に 2 つの実測値が来うる)。
-4. 3 で書き込んだときだけ `hr.received` を publish (100ms のタイムアウト付き best-effort)。
+4. 3 で書き込んだときだけ `hr.received.<user_id>` を publish (100ms のタイムアウト付き best-effort)。
 
 これによりバックフィルや到着順の入れ替わりで現在値が巻き戻ることはない。
 
 ws-gateway は起動時に直近 6 時間の心拍から Redis を `SET NX EX` で warm-up する (`NX` なので pulsoid-ingest の書き込みを上書きしない)。
 
 ws-gateway の配信は `HrHub` (ユーザー ID → `broadcast` チャネル) で行う。各ソケットは自分が見ているユーザーのチャネルだけを購読するため、心拍 1 件の配信コストはそのユーザーの視聴者数に比例し、全接続数には依存しない。チャネルは最初の購読で作られ、最後の購読 (RAII ガード) が drop された時点でマップから消える。グループ接続はメンバーごとの購読を `StreamMap` で持ち、メンバー増減に合わせて insert / remove する。
+
+NATS 側も同じ単位で絞る。サブジェクトはユーザーごと (`hr.received.<user_id>`、`common::messages::subjects::hr_received_for` が
+`.` / `*` / `>` / 空白 / 空文字を拒否) で、ws-gateway は誰かが見ているユーザーのサブジェクトだけを購読する。
+誰も見ていないユーザーの心拍は NATS サーバーで捨てられ、ws-gateway には届かない。
+
+- `HrHub` はチャネルの作成 (`0 → 1`) と削除 (`1 → 0`) のたびに `user_id` だけを `mpsc::UnboundedSender` に送る
+  (同期の `Drop` とロック内から送るので unbounded)。
+- 専用の 1 タスク `HrSubscriptionManager` (`src/hr_subscriptions.rs`) がそれを受け、`HrHub::is_watched` で**現在の状態**を読み直して
+  ユーザー別の購読タスク (`CancellationToken` 付き、中身は既存の `run_nats_subscriber` = 切断時の指数バックオフ再購読) を起動 / 停止する。
+  イベントはエッジ通知でしかなく、状態はレベルで判定するので、`0 → 1 → 0 → 1` が連続しても古い unsubscribe が新しい購読を消すことはない。
+- 購読開始が NATS サーバーに届くまでの間の更新は取りこぼしうるが、ソケットは Redis スナップショットから始まり 10 秒ごとに self-heal する。
+- ペイロードの `user_id` がサブジェクトと違うメッセージは破棄する (他人の視聴者に届けない)。
 
 WebSocket はアップグレード時に一度だけ認証されるため、トークンの `exp` に達したら close code **4401** で切断する。SPA はリフレッシュしてから再接続する。
 
@@ -308,7 +320,7 @@ pulsoid-ingest に同居する (`backend/pulsoid-ingest/src/refresher/`)。以�
 
 | サブジェクト | 送信元 → 受信先 | 内容 |
 |---|---|---|
-| `hr.received` | pulsoid-ingest / api-backend (ingest) → ws-gateway | 心拍データ (WS ブロードキャスト用) |
+| `hr.received.<user_id>` | pulsoid-ingest / api-backend (ingest) → ws-gateway | 心拍データ (WS ブロードキャスト用)。ws-gateway は視聴中のユーザーの分だけ購読 |
 | `pulsoid.connection.changed` | api-backend / pulsoid-ingest (refresher) → pulsoid-ingest | トークン変更通知 |
 | `perm.changed` | api-backend → ws-gateway | 閲覧権限に関わる変更の通知 (`PermissionChangeEvent`) |
 
@@ -350,6 +362,7 @@ pulsoid-ingest に同居する (`backend/pulsoid-ingest/src/refresher/`)。以�
 | api-backend | `ingest_auth_failures_total` | counter | `reason` = `missing` / `invalid` / `revoked` / `expired` |
 | ws-gateway | `ws_active_connections` | gauge | `endpoint` = `me` / `users` / `groups` |
 | ws-gateway | `ws_hub_watched_users` | gauge | — (`HrHub` のマップサイズ) |
+| ws-gateway | `ws_nats_hr_subscriptions` | gauge | — (保持中の `hr.received.<user_id>` 購読数。反映遅延ぶんを除き `ws_hub_watched_users` と一致) |
 | ws-gateway | `ws_connections_rejected_total` | counter | `reason` = `rate_limit_429` / `auth` / `origin` / `forbidden` |
 | ws-gateway | `ws_disconnects_total` | counter | `endpoint`, `reason` = `client_close` / `shutdown` / `token_expired_4401` / `perm_revoked_4403` / `idle_timeout` / `write_timeout` / `error` |
 | ws-gateway | `ws_broadcast_lagged_total` / `ws_broadcast_lagged_messages_total` | counter | `channel` = `hr` / `perm` (発生回数 / 欠落件数) |

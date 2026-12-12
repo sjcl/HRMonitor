@@ -50,7 +50,7 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   失敗したコマンドは再実行せず呼び出し元に返すので、ローテーションの Lua が盲目的に再適用されることはない
 - NATS publish 専用: `pulsoid.connection.changed` (OAuth callback / manual token PUT/DELETE 時)、
   `perm.changed` (公開範囲・グループ所属/共有・グループ削除の DB コミット後、100ms タイムアウトの fire-and-forget)、
-  `hr.received` (`POST /api/ingest/heart-rates` 経由、`common::ingest` が publish)
+  `hr.received.<user_id>` (`POST /api/ingest/heart-rates` 経由、`common::ingest` が publish)
 - **自前クライアント ingest**: `POST /api/ingest/heart-rates` は `Authorization: Bearer hrm_...` のみで認証 (Cookie を読まない)。
   そのため Origin 検証の外に置く。`compose_app` が browser_routes (Origin 検証) と ingest_routes (Bearer + 16 KiB 上限 + no-store)
   に別々にガードを付けてから merge する。トークンは `ingest_tokens` テーブルに SHA-256 のみ保存、1 ユーザー有効 10 本まで
@@ -61,7 +61,9 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 
 ### WS Gateway (ws-gateway)
 - axum 0.8 (ws feature) WebSocket 配信専用プロセス。HTTP API の再起動で WS が切れないよう分離
-- NATS `hr.received` を subscribe → `HrHub` (ユーザー別 `broadcast`、`src/hub.rs`) → そのユーザーを見ている WS クライアントのみに push。
+- NATS `hr.received.<user_id>` を視聴中のユーザーの分だけ subscribe → `HrHub` (ユーザー別 `broadcast`、`src/hub.rs`) → そのユーザーを見ている WS クライアントのみに push。
+  `HrHub` が `0 → 1` / `1 → 0` の遷移で `user_id` を unbounded mpsc に送り、単一タスクの `HrSubscriptionManager` (`src/hr_subscriptions.rs`) が
+  `is_watched` をレベルで読み直して購読タスク (`run_nats_subscriber` + `CancellationToken`) を起動 / 停止する (同期 Drop × 非同期 unsubscribe のレースを避けるため)
   チャネルは最後の購読ガード drop でマップから削除。グループ接続は `StreamMap` でメンバー別購読を動的に insert / remove
 - NATS `perm.changed` を subscribe → 他人/グループを見る接続が即時に DB で再認可し、失っていれば close code `4403`。30 秒周期の再認可はセーフティネットとして残置
 - 30 秒ごとに Ping、クライアントから 90 秒何も届かなければ切断。1 ユーザーの同時接続は `WS_MAX_CONNECTIONS_PER_USER` (既定 10) まで、超過は 429
@@ -195,7 +197,7 @@ docker compose up --build
   - `add_header` は継承されないため、セキュリティヘッダは `nginx/security-headers.conf` を各 location で include する
 - cloudflared トンネルで nginx を公開
 - サービス間通信: NATS (Core NATS, JetStream 不使用)
-  - `hr.received`: pulsoid-ingest / api-backend (ingest API) → ws-gateway (心拍データ、WS broadcast 用)
+  - `hr.received.<user_id>`: pulsoid-ingest / api-backend (ingest API) → ws-gateway (心拍データ、WS broadcast 用。サブジェクトは `subjects::hr_received_for` で組み立てる)
   - `pulsoid.connection.changed`: api-backend / pulsoid-ingest (refresher) → pulsoid-ingest (トークン変更通知)
   - `perm.changed`: api-backend → ws-gateway (閲覧権限に関わる変更。ヒントのみで ws-gateway は DB を引き直す)
 - OAuth token refresh は pulsoid-ingest 内の refresher が DB スキャンで proactive に実行 (NATS 要求経路は廃止)

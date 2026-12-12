@@ -4,6 +4,7 @@
 //! the metrics recorder, the `:9090` admin listener, signal handling) and
 //! calls [`run`].
 
+mod hr_subscriptions;
 mod hub;
 mod telemetry;
 mod ws;
@@ -16,6 +17,7 @@ use redis::{ExistenceCheck, SetExpiry, SetOptions};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast as tokio_broadcast;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use common::auth::{AuthConfig, AuthContext};
@@ -27,6 +29,7 @@ use common::redis_keys::{latest_bpm_key, latest_bpm_ttl_secs, serialize_latest_b
 use common::signal::spawn_critical_task;
 use common::time::unix_now_secs;
 
+use crate::hr_subscriptions::HrSubscriptionManager;
 use crate::hub::{ConnectionLimiter, HrHub};
 use crate::telemetry::Guard;
 
@@ -41,7 +44,8 @@ const PERM_BROADCAST_CAPACITY: usize = 1024;
 pub struct WsState {
     pub db: sqlx::PgPool,
     pub redis: redis::aio::ConnectionManager,
-    /// Per-user fan-out of `hr.received`.
+    /// Per-user fan-out of `hr.received.<user_id>`. Also decides which of
+    /// those subjects are subscribed (see `hr_subscriptions`).
     pub hr_hub: Arc<HrHub>,
     /// Fan-out of `perm.changed` to every socket that watches someone else.
     pub perm_broadcast: tokio_broadcast::Sender<PermissionChangeEvent>,
@@ -270,7 +274,7 @@ fn load_max_connections_per_user() -> usize {
 /// fails or ends. Returns only on shutdown.
 async fn run_nats_subscriber<T, F>(
     nats: async_nats::Client,
-    subject: &'static str,
+    subject: String,
     shutdown: CancellationToken,
     mut on_msg: F,
 ) where
@@ -282,7 +286,7 @@ async fn run_nats_subscriber<T, F>(
         let sub_result = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
-            r = nats.subscribe(subject) => r,
+            r = nats.subscribe(subject.clone()) => r,
         };
         let mut sub = match sub_result {
             Ok(s) => {
@@ -331,6 +335,38 @@ async fn run_nats_subscriber<T, F>(
             _ = tokio::time::sleep(backoff) => {}
         }
     }
+}
+
+/// One user's `hr.received.<user_id>` feed into the hub, until `cancel`.
+async fn run_user_hr_subscriber(
+    nats: async_nats::Client,
+    hr_hub: Arc<HrHub>,
+    user_id: String,
+    cancel: CancellationToken,
+) {
+    let subject = match subjects::hr_received_for(&user_id) {
+        Ok(s) => s,
+        Err(e) => {
+            // Unreachable for real ids (UUIDs). Such a user gets no live
+            // updates; the snapshot / self-heal path still serves them.
+            tracing::warn!(user_id = %user_id, "Not subscribing to hr.received: user_id {e}");
+            return;
+        }
+    };
+    run_nats_subscriber(nats, subject, cancel, move |update: HeartRateReceived| {
+        // The subject already names the user; a mismatching payload is a
+        // publisher bug and must not reach another user's viewers.
+        if update.user_id == user_id {
+            hr_hub.publish(update);
+        } else {
+            tracing::warn!(
+                subject_user_id = %user_id,
+                payload_user_id = %update.user_id,
+                "Dropped hr.received whose payload names another user"
+            );
+        }
+    })
+    .await;
 }
 
 /// Default size of ws-gateway's own pool. Override with
@@ -409,7 +445,8 @@ pub async fn run(shutdown: CancellationToken) {
 
     tracing::info!("Connected to NATS at {nats_url}");
 
-    let hr_hub = Arc::new(HrHub::default());
+    let (watch_tx, watch_rx) = mpsc::unbounded_channel::<String>();
+    let hr_hub = Arc::new(HrHub::with_watch_notifier(watch_tx));
     let (perm_tx, _) = tokio_broadcast::channel::<PermissionChangeEvent>(PERM_BROADCAST_CAPACITY);
     let max_connections_per_user = load_max_connections_per_user();
 
@@ -439,15 +476,27 @@ pub async fn run(shutdown: CancellationToken) {
     // NATS subscribers. Every .await inside them is raced against
     // `shutdown.cancelled()` so they return cooperatively during HTTP
     // graceful shutdown.
+    //
+    // Heart rates: one `hr.received.<user_id>` subscription per watched user,
+    // started and stopped by a single manager task that follows the hub. A
+    // dead manager would stop live updates for every newly watched user, so
+    // it is critical like the old catch-all subscription it replaces.
     let _hr_sub_task = spawn_critical_task(
-        "NATS hr.received subscriber",
+        "NATS hr.received subscription manager",
         Some(shutdown.clone()),
-        run_nats_subscriber(
-            nats.clone(),
-            subjects::HR_RECEIVED,
-            shutdown.clone(),
-            move |update: HeartRateReceived| hr_hub.publish(update),
-        ),
+        HrSubscriptionManager::new(hr_hub.clone(), {
+            let nats = nats.clone();
+            let hr_hub = hr_hub.clone();
+            move |user_id: String, cancel: CancellationToken| {
+                tokio::spawn(run_user_hr_subscriber(
+                    nats.clone(),
+                    hr_hub.clone(),
+                    user_id,
+                    cancel,
+                ))
+            }
+        })
+        .run(watch_rx, shutdown.clone()),
     );
 
     // A dead permission feed would silently fall back to the 30 s re-check,
@@ -457,7 +506,7 @@ pub async fn run(shutdown: CancellationToken) {
         Some(shutdown.clone()),
         run_nats_subscriber(
             nats.clone(),
-            subjects::PERM_CHANGED,
+            subjects::PERM_CHANGED.to_owned(),
             shutdown.clone(),
             move |event: PermissionChangeEvent| {
                 // Err only means no socket is listening right now.
@@ -538,4 +587,126 @@ pub async fn run(shutdown: CancellationToken) {
     }
 
     tracing::info!("ws-gateway shut down gracefully");
+}
+
+#[cfg(test)]
+mod nats_tests {
+    //! Runs only when `NATS_URL` points at a NATS server.
+
+    use super::*;
+    use futures_util::StreamExt;
+
+    async fn nats() -> Option<async_nats::Client> {
+        match std::env::var("NATS_URL") {
+            Ok(u) if !u.trim().is_empty() => Some(
+                async_nats::connect(u)
+                    .await
+                    .expect("NATS_URL is set but unreachable"),
+            ),
+            _ => {
+                eprintln!("SKIP: NATS_URL is not set.");
+                None
+            }
+        }
+    }
+
+    fn hr(user_id: &str, bpm: i32) -> HeartRateReceived {
+        HeartRateReceived {
+            user_id: user_id.into(),
+            bpm,
+            recorded_at: 1,
+            received_at: 1,
+        }
+    }
+
+    /// Publish `bpm` for `user` until `sub` yields it: covers the gap until the
+    /// manager's SUB has reached the server.
+    async fn publish_until_seen(
+        nats: &async_nats::Client,
+        sub: &mut crate::hub::UserSubscription,
+        user: &str,
+        bpm: i32,
+    ) {
+        let subject = subjects::hr_received_for(user).unwrap();
+        let payload = serde_json::to_vec(&hr(user, bpm)).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                nats.publish(subject.clone(), payload.clone().into())
+                    .await
+                    .unwrap();
+                nats.flush().await.unwrap();
+                if let Ok(Some(Ok(u))) =
+                    tokio::time::timeout(Duration::from_millis(50), sub.next()).await
+                {
+                    assert_eq!(u, hr(user, bpm));
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("update never arrived");
+    }
+
+    #[tokio::test]
+    async fn per_user_subjects_follow_the_hub() {
+        let Some(nats) = nats().await else { return };
+        let suffix = uuid_like();
+        let (a, b) = (format!("a-{suffix}"), format!("b-{suffix}"));
+
+        let (watch_tx, watch_rx) = mpsc::unbounded_channel();
+        let hub = Arc::new(HrHub::with_watch_notifier(watch_tx));
+        let shutdown = CancellationToken::new();
+        let manager = tokio::spawn(
+            HrSubscriptionManager::new(hub.clone(), {
+                let nats = nats.clone();
+                let hub = hub.clone();
+                move |user_id: String, cancel: CancellationToken| {
+                    tokio::spawn(run_user_hr_subscriber(
+                        nats.clone(),
+                        hub.clone(),
+                        user_id,
+                        cancel,
+                    ))
+                }
+            })
+            .run(watch_rx, shutdown.clone()),
+        );
+
+        let mut sa = hub.subscribe(&a);
+        publish_until_seen(&nats, &mut sa, &a, 70).await;
+
+        // Unwatch, re-watch at once: the new subscription must work.
+        drop(sa);
+        let mut sa = hub.subscribe(&a);
+        publish_until_seen(&nats, &mut sa, &a, 71).await;
+
+        // A payload naming b on a's subject must not reach b's viewers: if
+        // it leaked, sb would see 99 before 81 and publish_until_seen fails.
+        let mut sb = hub.subscribe(&b);
+        publish_until_seen(&nats, &mut sb, &b, 80).await;
+        nats.publish(
+            subjects::hr_received_for(&a).unwrap(),
+            serde_json::to_vec(&hr(&b, 99)).unwrap().into(),
+        )
+        .await
+        .unwrap();
+        publish_until_seen(&nats, &mut sa, &a, 72).await;
+        publish_until_seen(&nats, &mut sb, &b, 81).await;
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), manager)
+            .await
+            .expect("manager must stop on shutdown")
+            .unwrap();
+    }
+
+    fn uuid_like() -> String {
+        format!(
+            "{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
 }
