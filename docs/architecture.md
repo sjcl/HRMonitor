@@ -21,8 +21,7 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
                                ├── Redis ─────────────┤
                                └── NATS ──────────────┘
 
-  pulsoid-ingest ──── Pulsoid WebSocket
-  pulsoid-refresher ─ Pulsoid OAuth token refresh
+  pulsoid-ingest ──── Pulsoid WebSocket + Pulsoid OAuth token refresh
 ```
 
 ## サービス
@@ -32,8 +31,7 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
 | `nginx` | SPA のビルドと配信、リバースプロキシ、セキュリティヘッダ |
 | `api-backend` | REST API、Discord OAuth、JWT 発行、リフレッシュセッション管理 |
 | `ws-gateway` | WebSocket 配信専用。HTTP API の再起動で接続が切れないよう分離 |
-| `pulsoid-ingest` | ユーザーごとに Pulsoid WS ワーカーを張り、心拍を DB / Redis / NATS へ |
-| `pulsoid-refresher` | Pulsoid OAuth トークンを期限前にリフレッシュ |
+| `pulsoid-ingest` | ユーザーごとに Pulsoid WS ワーカーを張り、心拍を DB / Redis / NATS へ。同一プロセスで Pulsoid OAuth トークンを期限前にリフレッシュ (`src/refresher/`) |
 | `migration` | 起動時に一度だけ DB マイグレーションを実行 |
 | `timescaledb` | 心拍時系列 (hypertable) とユーザー / グループ |
 | `redis` | 最新心拍キャッシュ + リフレッシュセッション (AOF 有効) |
@@ -251,12 +249,27 @@ ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒�
   旧設定 (5 分) のままだとマテリアライズ済みの分への遅延 INSERT が集約に反映されず、日別統計が生データとずれる。
   リフレッシュは無効化された範囲だけを再計算し、ライブの行はウォーターマークより先に入るので無効化を生まない。
 
+## Pulsoid OAuth トークンリフレッシュ
+
+pulsoid-ingest に同居する (`backend/pulsoid-ingest/src/refresher/`)。以前は独立サービス `pulsoid-refresher` だった。
+
+- 60 秒ごとに `pulsoid_connections` をスキャンし、`token_expires_at` が 300 秒以内に迫った OAuth 行を事前リフレッシュ
+  (`REFRESH_CONCURRENCY`、既定 10 並列)。スキャンは直列 (前のパスの完了を待ってから次を開始)。
+- ユーザー単位の排他は Postgres advisory lock (`pg_try_advisory_xact_lock`)。redeploy 時の一瞬の二重起動は安全。
+- 成功時は `revision` を bump し `pulsoid.connection.changed` を **NATS 経由で** publish する。同一プロセス内の
+  `WorkerManager` を直接呼ぶこともできるが、将来 ingest を複数ノードにシャードしても担当ノードへ届くよう NATS を残している。
+- 失敗時は sticky-error invariant に従い、401 / `invalid_grant` のみ `connection_state = 'error'` (terminal)。
+- ワーカー側の「期限に近いトークンでは接続しない」閾値 (60 秒) はリフレッシュ窓 (300 秒) より小さいことをコンパイル時に検証する。
+- DB プールはワーカー / BatchWriter 用 5 本 + リフレッシュ用 `2 × REFRESH_CONCURRENCY + 4` 本を 1 つのプールで共有。
+- 終了時 (SIGTERM) は新規候補の投入を止め、実行中のリフレッシュを最後まで待つ (Tx B で `pending` にした行を放置しないため)。
+  ワーカー停止 + BatchWriter の flush と並行して待つ。Compose の `stop_grace_period: 45s` はこのため。
+
 ## NATS サブジェクト
 
 | サブジェクト | 送信元 → 受信先 | 内容 |
 |---|---|---|
 | `hr.received` | pulsoid-ingest / api-backend (ingest) → ws-gateway | 心拍データ (WS ブロードキャスト用) |
-| `pulsoid.connection.changed` | api-backend / pulsoid-refresher → pulsoid-ingest | トークン変更通知 |
+| `pulsoid.connection.changed` | api-backend / pulsoid-ingest (refresher) → pulsoid-ingest | トークン変更通知 |
 | `perm.changed` | api-backend → ws-gateway | 閲覧権限に関わる変更の通知 (`PermissionChangeEvent`) |
 
 ## Redis キー
@@ -272,7 +285,7 @@ ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒�
 
 ### ログ
 
-- 4 サービス (api-backend / ws-gateway / pulsoid-ingest / pulsoid-refresher) は `common::telemetry::init_tracing` で初期化する。
+- 3 サービス (api-backend / ws-gateway / pulsoid-ingest) は `common::telemetry::init_tracing` で初期化する。
   `LOG_FORMAT=json` で 1 行 1 JSON (本番のログ収集向け)、未指定または `pretty` で従来の人間向け表示。それ以外の値は起動時 panic。
   フィルタは従来どおり `RUST_LOG` が優先。
 - api-backend はリクエストごとに `http` span (`request_id`, `method`, `route`) を張り、その中のログすべてに `request_id` が付く。
@@ -284,7 +297,7 @@ ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒�
 
 - 各サービスは**内部専用の管理リスナー `:9090`** で `/metrics` (Prometheus text) と `/healthz` を提供する。
   Compose では `expose` のみ (`ports` なし)、nginx はこのポートにルーティングしないので、公開経路から到達する手段はない。
-  4 サービスとも同じポート・同じパスなので scrape 設定も 1 種類で済む。`ADMIN_ADDR` で bind 先を変更可 (開発時に同一ホストで複数起動する場合)。
+  3 サービスとも同じポート・同じパスなので scrape 設定も 1 種類で済む。`ADMIN_ADDR` で bind 先を変更可 (開発時に同一ホストで複数起動する場合)。
 - ラベル値はすべて固定文字列。ユーザー ID・生パス・エラーメッセージはラベルにしない (カーディナリティと情報漏洩の両対策)。
 
 | サービス | メトリクス | 型 | ラベル |
@@ -307,7 +320,7 @@ ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒�
 | pulsoid-ingest | `pulsoid_batch_flush_errors_total` / `pulsoid_batch_rows_discarded_total` | counter | — (リトライ後に破棄したバッチ数 / 行数) |
 | pulsoid-ingest | `pulsoid_batch_rows_written_total` | counter | — |
 | pulsoid-ingest | `pulsoid_batch_flush_duration_seconds` | histogram | — (リトライ込み) |
-| pulsoid-refresher | `pulsoid_token_refreshes_total` | counter | `outcome` = `ok` / `skipped` / `retryable_err` / `terminal_err` |
+| pulsoid-ingest | `pulsoid_token_refreshes_total` | counter | `outcome` = `ok` / `skipped` / `retryable_err` / `terminal_err` (起動時に全 outcome を 0 で登録) |
 
 - ws-gateway の拒否理由は、Origin 検証・認証の各ガードを「内側でスタンプ、外側でスタンプ無しのエラーを数える」層で挟んで判定する
   (Origin の 403 とハンドラの閲覧権限 403 をステータスだけでは区別できないため)。
@@ -315,7 +328,7 @@ ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒�
 
 ### Healthcheck
 
-- api-backend / ws-gateway は従来どおり公開ポートの `/healthz`。pulsoid-ingest / pulsoid-refresher には HTTP リスナーが無かったので、
+- api-backend / ws-gateway は従来どおり公開ポートの `/healthz`。pulsoid-ingest には HTTP リスナーが無かったので、
   `:9090/healthz` を Compose の `healthcheck` に使う。いずれも liveness のみ (依存先の再接続中に unhealthy にしてもリスタートを招くだけ)。
 
 ## キャッシュとセキュリティヘッダ (nginx)

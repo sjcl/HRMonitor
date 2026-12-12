@@ -152,6 +152,9 @@ services:
       # json for log shipping; pretty (default) for reading by eye.
       - LOG_FORMAT=${LOG_FORMAT:-pretty}
       - TOKEN_ENCRYPTION_KEY=${TOKEN_ENCRYPTION_KEY}
+      # The proactive OAuth token refresher runs inside this service.
+      - PULSOID_CLIENT_ID=${PULSOID_CLIENT_ID}
+      - PULSOID_CLIENT_SECRET=${PULSOID_CLIENT_SECRET}
     expose:
       - "9090"
     depends_on:
@@ -171,40 +174,10 @@ services:
       retries: 3
       start_period: 10s
     restart: unless-stopped
-
-  # Proactive Pulsoid OAuth token refresher. Run as a single instance;
-  # cross-process safety is guaranteed by a Postgres advisory lock inside
-  # the service (see backend/pulsoid-refresher/src/refresh.rs) so a brief
-  # double-start during redeploys is safe.
-  pulsoid-refresher:
-    build:
-      context: ./backend
-      dockerfile: pulsoid-refresher/Dockerfile
-    environment:
-      - DATABASE_URL=postgres://hrmonitor:hrmonitor@timescaledb:5432/hrmonitor
-      - NATS_URL=nats://nats:4222
-      - RUST_LOG=pulsoid_refresher=info
-      # json for log shipping; pretty (default) for reading by eye.
-      - LOG_FORMAT=${LOG_FORMAT:-pretty}
-      - TOKEN_ENCRYPTION_KEY=${TOKEN_ENCRYPTION_KEY}
-      - PULSOID_CLIENT_ID=${PULSOID_CLIENT_ID}
-      - PULSOID_CLIENT_SECRET=${PULSOID_CLIENT_SECRET}
-    expose:
-      - "9090"
-    depends_on:
-      timescaledb:
-        condition: service_healthy
-      nats:
-        condition: service_started
-      migration:
-        condition: service_completed_successfully
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9090/healthz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 10s
-    restart: unless-stopped
+    # On SIGTERM the token refresher drains in-flight refreshes (each may wait
+    # up to ~30s on Pulsoid) so no row is left in 'pending'. Run as a single
+    # instance; a brief double-start during redeploys is safe because of the
+    # Postgres advisory lock in backend/pulsoid-ingest/src/refresher/refresh.rs.
     stop_grace_period: 45s
 
   # Builds the SPA and serves it, and is the only public entry point.

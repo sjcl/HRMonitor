@@ -21,12 +21,17 @@ use crate::models::{PulsoidConnectionRow, PulsoidMessage, SOURCE_OAUTH};
 const PULSOID_WS_URL: &str = "wss://dev.pulsoid.net/api/v1/data/real_time";
 /// Worker-side expiry floor: if `token_expires_at` is within this many
 /// seconds of `now()` the worker will NOT attempt a WS connect and will
-/// instead back off until pulsoid-refresher bumps `revision`. This
+/// instead back off until the token refresher bumps `revision`. This
 /// is deliberately smaller than the refresher's own
-/// `REFRESH_SAFETY_MARGIN_SECS` (300s) so that in steady state the
-/// refresher always has a window to swap in a fresh token before the
-/// worker gives up on the current one.
+/// [`crate::refresher::REFRESH_SAFETY_MARGIN_SECS`] (300s) so that in steady
+/// state the refresher always has a window to swap in a fresh token before
+/// the worker gives up on the current one.
 const REFRESH_SAFETY_MARGIN_SECS: i64 = 60;
+
+const _: () = assert!(
+    REFRESH_SAFETY_MARGIN_SECS < crate::refresher::REFRESH_SAFETY_MARGIN_SECS,
+    "the worker's expiry floor must be below the refresher's safety margin"
+);
 
 /// How often the worker sends a WebSocket Ping control frame while a
 /// connection is up. Pulsoid does not document Ping/Pong support, but any
@@ -120,7 +125,7 @@ pub async fn run_worker(
         };
 
         // Check token expiry for OAuth connections. The worker is passive:
-        // pulsoid-refresher proactively refreshes any OAuth token whose
+        // The token refresher (`crate::refresher`) proactively refreshes any OAuth token whose
         // `token_expires_at` is within its own (larger) safety margin, so
         // all we need to do here is refuse to (re)connect with a token that
         // is already too close to expiry and sleep. The refresher will bump
@@ -152,7 +157,7 @@ pub async fn run_worker(
                     tracing::info!(
                         user_id = %user_id,
                         backoff_secs = backoff.as_secs(),
-                        "Token expired; deferring WS connect — pulsoid-refresher will refresh on its next scan"
+                        "Token expired; deferring WS connect — the token refresher will refresh on its next scan"
                     );
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(max_backoff);

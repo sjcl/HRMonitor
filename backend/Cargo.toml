@@ -4,7 +4,6 @@ members = [
     "common",
     "migration",
     "pulsoid-ingest",
-    "pulsoid-refresher",
     "ws-gateway"
 ]
 resolver = "3"

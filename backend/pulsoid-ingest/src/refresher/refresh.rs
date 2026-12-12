@@ -43,7 +43,7 @@ use sqlx::PgPool;
 /// Sized to comfortably cover: Pulsoid OAuth refresh call (up to ~30s) +
 /// `CONNECTION_CHANGED` NATS hint propagation + `WorkerManager`
 /// `reconcile_user` + `replace_worker` swap + one fallback scan cycle.
-/// The worker-side `REFRESH_SAFETY_MARGIN_SECS` in pulsoid-ingest is a
+/// The worker-side `REFRESH_SAFETY_MARGIN_SECS` in `worker.rs` is a
 /// *different* threshold (the "do not reconnect with a token this close to
 /// expiry" floor) and must remain strictly smaller than this value.
 pub const REFRESH_SAFETY_MARGIN_SECS: i64 = 300;
@@ -500,16 +500,22 @@ async fn write_error_state(
     }
 
     // Publish the hint only after a successful commit of a terminal error
-    // state, so pulsoid-ingest can immediately stop the worker instead of
+    // state, so the worker manager can immediately stop the worker instead of
     // waiting for the next 60-second reconcile pass.
     if did_write && is_terminal {
         publish_connection_changed(nats, user_id).await;
     }
 }
 
-/// Publish a `CONNECTION_CHANGED` hint via NATS so pulsoid-ingest can
+/// Publish a `CONNECTION_CHANGED` hint via NATS so the worker manager can
 /// reconcile immediately. Best-effort: failures are logged but do not
 /// affect the caller's outcome.
+///
+/// Deliberately NATS rather than an in-process call into `WorkerManager`:
+/// the refresher runs in the same process today, but if pulsoid-ingest is
+/// ever sharded across nodes the owning worker may live on another node,
+/// and the existing `CONNECTION_CHANGED` subscriber already reaches all of
+/// them. The local subscriber picks the hint up like any other.
 async fn publish_connection_changed(nats: &async_nats::Client, user_id: &str) {
     let payload = ConnectionChangeCommand::payload_for(user_id).into();
     if let Err(e) = nats.publish(subjects::CONNECTION_CHANGED, payload).await {
