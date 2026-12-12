@@ -84,7 +84,7 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   既存の再接続経路 (pending + backoff) へ合流する (terminal error にはしない)
 - 定期 DB reconciliation (60秒) で connection.changed ロストを補完
 - ユーザー:Pulsoidトークンは 1:1 (pulsoid_connections テーブル)
-- 水平シャード (`src/shard.rs`): `INGEST_SHARD_COUNT` (既定 1) / `INGEST_SHARD_INDEX` (既定 0、`0..COUNT`)、範囲外は起動時 panic。
+- 水平シャード (`src/shard.rs`): `INGEST_SHARD_COUNT` (既定 1) / `INGEST_SHARD_INDEX` (`0..COUNT`。省略可は `COUNT = 1` のときだけ)、範囲外・`COUNT > 1` で未設定は起動時 panic。
   担当判定は Postgres の `mod(abs(hashtext(user_id)::bigint), count) = index` **だけ** (`in_shard!` マクロで
   `SPAWNABLE_CONNECTIONS_SQL` / `SPAWNABLE_USER_SQL` / refresher の候補 SELECT に埋め込む)。Rust 側でユーザー ID をハッシュしないこと。
   `COUNT = 1` は導入前と完全一致。`COUNT` を変えるときは全シャードを同時に再起動
@@ -145,7 +145,7 @@ cd backend && cargo run -p hrmonitor -- ws
 cd backend && cargo run -p hrmonitor -- ingest
 # DATABASE_URL, REDIS_URL, NATS_URL, TOKEN_ENCRYPTION_KEY, PULSOID_CLIENT_ID, PULSOID_CLIENT_SECRET 環境変数
 # 任意: REFRESH_CONCURRENCY (既定 10), INGEST_DB_MAX_CONNECTIONS (既定 5),
-#       INGEST_SHARD_COUNT (既定 1) / INGEST_SHARD_INDEX (既定 0、0..COUNT。範囲外は起動時 panic)
+#       INGEST_SHARD_COUNT (既定 1) / INGEST_SHARD_INDEX (0..COUNT。COUNT > 1 では必須。範囲外・未設定は起動時 panic)
 
 # Migration
 cd backend && cargo run -p hrmonitor -- migrate

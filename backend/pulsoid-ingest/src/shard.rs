@@ -61,9 +61,14 @@ impl ShardConfig {
     #[cfg(test)]
     pub const SINGLE: Self = Self { count: 1, index: 0 };
 
-    /// Read `INGEST_SHARD_COUNT` (default 1) and `INGEST_SHARD_INDEX`
-    /// (default 0). An unusable value panics: a shard that silently fell back
-    /// to the defaults would serve every user next to the real shards.
+    /// Read `INGEST_SHARD_COUNT` (default 1) and `INGEST_SHARD_INDEX`.
+    /// An unusable value panics: a shard that silently fell back to a default
+    /// would serve the wrong users next to the real shards.
+    ///
+    /// `INGEST_SHARD_INDEX` may be omitted only when the count is 1. With
+    /// more shards a missing index is almost always a typo in the variable
+    /// name, and defaulting it to 0 would start two shard-0 processes and
+    /// leave the users of the intended shard silently without a worker.
     pub fn from_env() -> Self {
         let count = std::env::var("INGEST_SHARD_COUNT").ok();
         let index = std::env::var("INGEST_SHARD_INDEX").ok();
@@ -83,7 +88,13 @@ impl ShardConfig {
             },
         };
         let index = match index {
-            None => 0,
+            None if count == 1 => 0,
+            None => {
+                return Err(format!(
+                    "INGEST_SHARD_INDEX must be set when INGEST_SHARD_COUNT={count} \
+                     (an integer in 0..{count})"
+                ));
+            }
             Some(raw) => match raw.trim().parse::<i64>() {
                 Ok(i) if (0..count).contains(&i) => i,
                 _ => {
@@ -126,9 +137,17 @@ mod tests {
     }
 
     #[test]
-    fn index_defaults_to_zero_with_a_count() {
-        let c = ShardConfig::parse(Some("2"), None).unwrap();
-        assert_eq!((c.count(), c.index()), (2, 0));
+    fn index_defaults_to_zero_only_for_a_single_shard() {
+        assert_eq!(ShardConfig::parse(Some("1"), None), Ok(ShardConfig::SINGLE));
+        assert_eq!(ShardConfig::parse(None, Some("0")), Ok(ShardConfig::SINGLE));
+    }
+
+    #[test]
+    fn index_is_required_with_more_than_one_shard() {
+        for count in ["2", "8"] {
+            let e = ShardConfig::parse(Some(count), None).unwrap_err();
+            assert!(e.contains("INGEST_SHARD_INDEX must be set"), "{count}: {e}");
+        }
     }
 
     #[test]

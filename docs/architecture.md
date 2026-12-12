@@ -307,8 +307,10 @@ pulsoid-ingest に同居する (`backend/pulsoid-ingest/src/refresher/`)。以�
 
 ## pulsoid-ingest の水平シャード
 
-`INGEST_SHARD_COUNT` (既定 1、>= 1) 個の ingest プロセスに `INGEST_SHARD_INDEX` (既定 0、`0..COUNT`) を 1 つずつ割り当てると、
+`INGEST_SHARD_COUNT` (既定 1、>= 1) 個の ingest プロセスに `INGEST_SHARD_INDEX` (`0..COUNT`) を 1 つずつ割り当てると、
 各プロセスは次を満たすユーザーだけを担当する (`backend/pulsoid-ingest/src/shard.rs`)。範囲外・不正な値は起動時に panic。
+`INGEST_SHARD_INDEX` を省略できるのは `COUNT = 1` のときだけ (既定 0)。`COUNT > 1` で未設定なら起動時に panic する
+(変数名のタイプミスで 2 台目も shard 0 として起動し、残りのユーザーが黙って無受信になる事故を防ぐ)。
 
 ```sql
 mod(abs(hashtext(user_id)::bigint), shard_count) = shard_index
