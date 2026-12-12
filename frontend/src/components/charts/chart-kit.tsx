@@ -15,6 +15,16 @@ export const PRESETS = [
 
 export type Preset = (typeof PRESETS)[number];
 
+/** A past window does not change (bar a few seconds of ingest delay), so
+ *  "← / →" back over one already seen is served from cache. */
+export const PAST_QUERY = {
+  refetchInterval: false,
+  refetchOnMount: true,
+  refetchOnWindowFocus: false,
+  refetchOnReconnect: false,
+  staleTime: 5 * 60_000,
+} as const;
+
 export type AxisMode = "auto" | "fixed";
 
 export const FIXED_DOMAIN: [number, number] = [40, 200];
@@ -51,6 +61,42 @@ export function computeTicks(data: Array<{ timestamp: number }>, count = 6): num
   if (min === max) return [min];
   const step = (max - min) / (count - 1);
   return Array.from({ length: count }, (_, i) => min + step * i);
+}
+
+/**
+ * Evenly spaced ticks across the whole window, independent of the data, so
+ * the axis does not shrink when part (or all) of the window has no samples.
+ */
+export function computeWindowTicks(startMs: number, endMs: number, count = 6): number[] {
+  if (endMs <= startMs) return [startMs];
+  const step = (endMs - startMs) / (count - 1);
+  return Array.from({ length: count }, (_, i) => startMs + step * i);
+}
+
+function sameLocalDay(a: Date, b: Date, timeZone?: string) {
+  const f = (d: Date) => d.toLocaleDateString("ja-JP", { timeZone });
+  return f(a) === f(b);
+}
+
+/**
+ * Header label for a window, e.g. "13:00 – 14:00" today,
+ * "12/11 13:00 – 14:00" on an earlier day, "12/11 23:00 – 12/12 05:00"
+ * across midnight. The axis ticks show only times for short ranges, so the
+ * date has to live here or a past trace loses its day.
+ */
+export function formatWindowLabel(
+  startSecs: number,
+  endSecs: number,
+  timeZone?: string,
+  today: Date = new Date(),
+): string {
+  const s = new Date(startSecs * 1000);
+  const e = new Date(endSecs * 1000);
+  const time = (d: Date) => d.toLocaleTimeString("ja-JP", { timeZone, hour: "2-digit", minute: "2-digit" });
+  const date = (d: Date) => d.toLocaleDateString("ja-JP", { timeZone, month: "numeric", day: "numeric" });
+  if (!sameLocalDay(s, e, timeZone)) return `${date(s)} ${time(s)} – ${date(e)} ${time(e)}`;
+  if (sameLocalDay(e, today, timeZone)) return `${time(s)} – ${time(e)}`;
+  return `${date(s)} ${time(s)} – ${time(e)}`;
 }
 
 /** Tick / tooltip label for a timestamp (ms), short or with the date. */

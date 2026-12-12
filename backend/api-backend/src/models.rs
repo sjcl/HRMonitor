@@ -77,6 +77,9 @@ pub struct UpdateUserRequest {
 #[derive(Debug, Deserialize)]
 pub struct HeartRateQuery {
     pub period: String,
+    /// Right edge of the window, Unix seconds. Absent = now (live). A future
+    /// value is clamped to now; zero or negative is a 400.
+    pub to: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]

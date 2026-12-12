@@ -72,13 +72,17 @@ WebSocket 接続前の事前確認に使う (失敗したアップグレード�
 
 | メソッド | パス | 説明 |
 |---|---|---|
-| `GET` | `/api/users/{id}/heart-rates?period=` | 生データ (期間指定) |
+| `GET` | `/api/users/{id}/heart-rates?period=&to=` | 生データ (期間指定) |
 | `GET` | `/api/users/{id}/heart-rates/by-date?date=` | 生データ (日付指定、最大 86400 件) |
 | `GET` | `/api/users/{id}/heart-rates/daily-stats?date=` | 日別統計 |
-| `GET` | `/api/users/{id}/heart-rates/minute-stats?period=` | 分単位集計 |
+| `GET` | `/api/users/{id}/heart-rates/minute-stats?period=&to=` | 分単位集計 |
 | `GET` | `/api/users/{id}/heart-rates/minute-stats/by-date?date=` | 分単位集計 (日付指定) |
-| `GET` | `/api/groups/{id}/heart-rates?period=` | グループメンバーの生データ (`10m` / `30m` / `1h` のみ) |
-| `GET` | `/api/groups/{id}/heart-rates/minute-stats?period=` | グループメンバーの分単位集計 |
+| `GET` | `/api/groups/{id}/heart-rates?period=&to=` | グループメンバーの生データ (`10m` / `30m` / `1h` のみ) |
+| `GET` | `/api/groups/{id}/heart-rates/minute-stats?period=&to=` | グループメンバーの分単位集計 |
+
+`period` 系の 4 エンドポイントは任意の `to` (Unix 秒) で窓の右端を指定でき、`[to - period, to]` を返す (両端を含む)。
+省略時は現在時刻 (従来どおり)。現在より未来の `to` は現在時刻に丸め、0 以下は **400**。
+両端で絞るので TimescaleDB は窓に重なる chunk (圧縮済みなら該当 `user_id` のセグメント) だけを読む。
 
 `GET /api/groups/{id}/heart-rates` は 1h を超える `period` を **400** で拒否する (長い期間は `minute-stats` を使う)。
 結果は最大 50000 件で、超えた場合は**新しい側**を残して時系列順に返す。

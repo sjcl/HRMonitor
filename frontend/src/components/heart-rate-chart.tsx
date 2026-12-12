@@ -1,4 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useId, type ReactNode } from "react";
+import { useTimeWindow } from "@/hooks/use-time-window";
+import { TimeNav, timeNavKeyProps } from "@/components/charts/time-nav";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity } from "lucide-react";
 import {
@@ -21,17 +23,16 @@ import {
   AxisModeToggle,
   ChartSkeleton,
   GRID_PROPS,
-  PRESETS,
+  PAST_QUERY,
   RangeSelect,
   TooltipCard,
   TooltipRow,
   ZoneRow,
-  computeTicks,
+  computeWindowTicks,
   computeYDomain,
   makeTimeFormatter,
   renderZoneBands,
   type AxisMode,
-  type Preset,
 } from "@/components/charts/chart-kit";
 
 const LINE = "#fb7185";
@@ -48,35 +49,44 @@ export function HeartRateChart({
   /** Shown under the empty state (e.g. a link to set up a data source). */
   emptyAction?: ReactNode;
 }) {
-  const [range, setRange] = useState<Preset>(PRESETS[2]);
+  const timeWindow = useTimeWindow(latestHr?.recorded_at);
+  const { range, setRange, windowEnd, isLive, isRealtime, start, end } = timeWindow;
   const [axisMode, setAxisMode] = useState<AxisMode>("auto");
-  const isRealtime = range.seconds <= 3600;
   const useMinuteStats = range.seconds >= 10800;
+  // Part of every query key: "live" is one cache entry that the WebSocket
+  // tops up; each past window is its own, immutable entry.
+  const windowKey = windowEnd ?? "live";
   const queryClient = useQueryClient();
   const gradientId = `hr-fill-${useId().replace(/:/g, "")}`;
 
   const { data: records, isPending: isPendingRaw } = useQuery({
-    queryKey: ["heart-rates", userId, range.label],
-    queryFn: () => getHeartRates(userId, range.label),
+    queryKey: ["heart-rates", userId, range.label, windowKey],
+    queryFn: () => getHeartRates(userId, range.label, windowEnd ?? undefined),
     enabled: !useMinuteStats,
-    refetchInterval: isRealtime ? false : 60_000,
-    refetchOnMount: isRealtime ? "always" : true,
-    refetchOnWindowFocus: isRealtime ? "always" : true,
-    refetchOnReconnect: isRealtime ? "always" : true,
-    staleTime: isRealtime ? Infinity : undefined,
+    ...(isLive
+      ? {
+          refetchInterval: isRealtime ? false : 60_000,
+          refetchOnMount: isRealtime ? "always" : true,
+          refetchOnWindowFocus: isRealtime ? "always" : true,
+          refetchOnReconnect: isRealtime ? "always" : true,
+          staleTime: isRealtime ? Infinity : undefined,
+        }
+      : PAST_QUERY),
   });
 
   const { data: minuteRecords, isPending: isPendingMinute } = useQuery({
-    queryKey: ["minute-stats", userId, range.label],
-    queryFn: () => getMinuteStats(userId, range.label),
+    queryKey: ["minute-stats", userId, range.label, windowKey],
+    queryFn: () => getMinuteStats(userId, range.label, windowEnd ?? undefined),
     enabled: useMinuteStats,
-    refetchInterval: 60_000,
-    refetchOnMount: true,
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    ...(isLive
+      ? { refetchInterval: 60_000, refetchOnMount: true, refetchOnWindowFocus: true, refetchOnReconnect: true }
+      : PAST_QUERY),
   });
 
   const isPending = useMinuteStats ? isPendingMinute : isPendingRaw;
+
+  // WS buffer for realtime mode
+  const [wsBuffer, setWsBuffer] = useState<Array<{ timestamp: number; bpm: number }>>([]);
 
   // Refetch on WS reconnect to fill gaps
   const prevReconnectCount = useRef(wsReconnectCount);
@@ -84,13 +94,22 @@ export function HeartRateChart({
     if (wsReconnectCount !== undefined && wsReconnectCount !== prevReconnectCount.current) {
       prevReconnectCount.current = wsReconnectCount;
       if (isRealtime) {
-        queryClient.invalidateQueries({ queryKey: ["heart-rates", userId, range.label] });
+        queryClient.invalidateQueries({ queryKey: ["heart-rates", userId, range.label, "live"] });
       }
     }
   }, [wsReconnectCount, isRealtime, queryClient, userId, range.label]);
 
-  // WS buffer for realtime mode
-  const [wsBuffer, setWsBuffer] = useState<Array<{ timestamp: number; bpm: number }>>([]);
+  // The WebSocket buffer is not topped up while looking at the past, so the
+  // cached live entry has a hole for that time. Refetch it on the way back.
+  const wasLive = useRef(isLive);
+  useEffect(() => {
+    if (isLive && !wasLive.current) {
+      setWsBuffer([]);
+      queryClient.invalidateQueries({ queryKey: ["heart-rates", userId, range.label, "live"] });
+    }
+    wasLive.current = isLive;
+  }, [isLive, queryClient, userId, range.label]);
+
 
   useEffect(() => {
     setWsBuffer([]);
@@ -112,18 +131,16 @@ export function HeartRateChart({
   // Merge API + WS data with moving window cutoff (raw mode)
   const rawChartData = useMemo(() => {
     if (useMinuteStats) return [];
-    const now = Date.now() / 1000;
-    const cutoff = isRealtime ? now - range.seconds : 0;
 
     const apiPoints = (records ?? []).map((r) => ({ timestamp: r.timestamp, bpm: r.bpm }));
     const apiTimestamps = new Set(apiPoints.map((p) => p.timestamp));
-    const uniqueWsPoints = wsBuffer.filter((p) => !apiTimestamps.has(p.timestamp));
+    const uniqueWsPoints = isRealtime ? wsBuffer.filter((p) => !apiTimestamps.has(p.timestamp)) : [];
 
     return [...apiPoints, ...uniqueWsPoints]
-      .filter((p) => p.timestamp >= cutoff)
+      .filter((p) => p.timestamp >= start && p.timestamp <= end)
       .sort((a, b) => a.timestamp - b.timestamp)
       .map((r) => ({ timestamp: r.timestamp * 1000, bpm: r.bpm }));
-  }, [records, wsBuffer, isRealtime, range.seconds, useMinuteStats]);
+  }, [records, wsBuffer, isRealtime, start, end, useMinuteStats]);
 
   // Minute-stats chart data (aggregate mode)
   const minuteChartData = useMemo(() => {
@@ -138,7 +155,9 @@ export function HeartRateChart({
   }, [minuteRecords, useMinuteStats]);
 
   const chartData = useMinuteStats ? minuteChartData : rawChartData;
-  const xTicks = useMemo(() => computeTicks(chartData as Array<{ timestamp: number }>), [chartData]);
+  const startMs = start * 1000;
+  const endMs = end * 1000;
+  const xTicks = useMemo(() => computeWindowTicks(startMs, endMs), [startMs, endMs]);
 
   const yDomain = useMemo(() => {
     const values = useMinuteStats
@@ -153,99 +172,105 @@ export function HeartRateChart({
         <div>
           <CardTitle>心拍の推移</CardTitle>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            {useMinuteStats ? "1 分ごとの平均と範囲" : isRealtime ? "リアルタイム更新" : "1 分ごとに更新"}
+            {useMinuteStats ? "1 分ごとの平均と範囲" : "生データ"}
+            {" · "}
+            {!isLive ? "過去の表示" : isRealtime ? "リアルタイム更新" : "1 分ごとに更新"}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <AxisModeToggle value={axisMode} onChange={setAxisMode} />
           <RangeSelect value={range} onChange={setRange} />
         </div>
+        <TimeNav window={timeWindow} className="basis-full" />
       </CardHeader>
-      <CardContent className="px-2 pt-4 pb-3 sm:px-4">
-        {isPending ? (
-          <ChartSkeleton />
-        ) : chartData.length === 0 ? (
-          <EmptyState
-            icon={<Activity />}
-            title={`過去 ${range.label} の心拍データはありません`}
-            description="データが届くと、ここに波形が表示されます。"
-            action={emptyAction}
-            className="h-[300px]"
-          />
-        ) : (
-          <ResponsiveContainer width="100%" height={300}>
-            <ComposedChart data={chartData as Record<string, unknown>[]} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
-              <AreaGradient id={gradientId} color={LINE} />
-              <CartesianGrid {...GRID_PROPS} />
-              {renderZoneBands(yDomain)}
-              <XAxis
-                dataKey="timestamp"
-                type="number"
-                domain={["dataMin", "dataMax"]}
-                ticks={xTicks}
-                tickFormatter={formatTimestamp}
-                {...AXIS_PROPS}
-                minTickGap={24}
-              />
-              <YAxis domain={yDomain} allowDataOverflow {...AXIS_PROPS} width={44} />
-              <Tooltip
-                cursor={{ stroke: "rgb(255 255 255 / 0.2)", strokeDasharray: "3 3" }}
-                content={({ active, payload }) => {
-                  if (!active || !payload?.length) return null;
-                  const d = payload[0]?.payload as Record<string, number> | undefined;
-                  if (!d) return null;
-                  return useMinuteStats ? (
-                    <TooltipCard title={formatTimestamp(d.timestamp)}>
-                      <TooltipRow color={LINE} label="平均" value={`${d.avg_bpm} BPM`} strong />
-                      <TooltipRow label="最小" value={`${d.min_bpm} BPM`} />
-                      <TooltipRow label="最大" value={`${d.max_bpm} BPM`} />
-                      <ZoneRow bpm={d.avg_bpm} />
-                    </TooltipCard>
-                  ) : (
-                    <TooltipCard title={formatTimestamp(d.timestamp)}>
-                      <TooltipRow color={LINE} label="心拍数" value={`${d.bpm} BPM`} strong />
-                      <ZoneRow bpm={d.bpm} />
-                    </TooltipCard>
-                  );
-                }}
-              />
-              {useMinuteStats ? (
-                <>
+      <CardContent className="px-2 pt-3 pb-3 sm:px-4">
+        <div {...timeNavKeyProps(timeWindow)}>
+          {isPending ? (
+            <ChartSkeleton />
+          ) : chartData.length === 0 ? (
+            <EmptyState
+              icon={<Activity />}
+              title={isLive ? `過去 ${range.label} の心拍データはありません` : "この時間帯の心拍データはありません"}
+              description={isLive ? "データが届くと、ここに波形が表示されます。" : "← / → で表示する時間を移動できます。"}
+              action={isLive ? emptyAction : undefined}
+              className="h-[300px]"
+            />
+          ) : (
+            <ResponsiveContainer width="100%" height={300}>
+              <ComposedChart data={chartData as Record<string, unknown>[]} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
+                <AreaGradient id={gradientId} color={LINE} />
+                <CartesianGrid {...GRID_PROPS} />
+                {renderZoneBands(yDomain)}
+                <XAxis
+                  dataKey="timestamp"
+                  type="number"
+                  domain={[startMs, endMs]}
+                  allowDataOverflow
+                  ticks={xTicks}
+                  tickFormatter={formatTimestamp}
+                  {...AXIS_PROPS}
+                  minTickGap={24}
+                />
+                <YAxis domain={yDomain} allowDataOverflow {...AXIS_PROPS} width={44} />
+                <Tooltip
+                  cursor={{ stroke: "rgb(255 255 255 / 0.2)", strokeDasharray: "3 3" }}
+                  content={({ active, payload }) => {
+                    if (!active || !payload?.length) return null;
+                    const d = payload[0]?.payload as Record<string, number> | undefined;
+                    if (!d) return null;
+                    return useMinuteStats ? (
+                      <TooltipCard title={formatTimestamp(d.timestamp)}>
+                        <TooltipRow color={LINE} label="平均" value={`${d.avg_bpm} BPM`} strong />
+                        <TooltipRow label="最小" value={`${d.min_bpm} BPM`} />
+                        <TooltipRow label="最大" value={`${d.max_bpm} BPM`} />
+                        <ZoneRow bpm={d.avg_bpm} />
+                      </TooltipCard>
+                    ) : (
+                      <TooltipCard title={formatTimestamp(d.timestamp)}>
+                        <TooltipRow color={LINE} label="心拍数" value={`${d.bpm} BPM`} strong />
+                        <ZoneRow bpm={d.bpm} />
+                      </TooltipCard>
+                    );
+                  }}
+                />
+                {useMinuteStats ? (
+                  <>
+                    <Area
+                      type="monotone"
+                      dataKey="bpmRange"
+                      fill={LINE}
+                      fillOpacity={0.18}
+                      stroke="none"
+                      isAnimationActive={false}
+                      tooltipType="none"
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="avg_bpm"
+                      stroke={LINE}
+                      strokeWidth={2}
+                      dot={false}
+                      activeDot={{ r: 4, strokeWidth: 0 }}
+                      isAnimationActive={false}
+                    />
+                  </>
+                ) : (
                   <Area
                     type="monotone"
-                    dataKey="bpmRange"
-                    fill={LINE}
-                    fillOpacity={0.18}
-                    stroke="none"
-                    isAnimationActive={false}
-                    tooltipType="none"
-                  />
-                  <Line
-                    type="monotone"
-                    dataKey="avg_bpm"
+                    dataKey="bpm"
                     stroke={LINE}
                     strokeWidth={2}
+                    fill={`url(#${gradientId})`}
+                    baseValue={yDomain[0]}
                     dot={false}
-                    activeDot={{ r: 4, strokeWidth: 0 }}
+                    activeDot={{ r: 4, strokeWidth: 0, fill: LINE }}
                     isAnimationActive={false}
                   />
-                </>
-              ) : (
-                <Area
-                  type="monotone"
-                  dataKey="bpm"
-                  stroke={LINE}
-                  strokeWidth={2}
-                  fill={`url(#${gradientId})`}
-                  baseValue={yDomain[0]}
-                  dot={false}
-                  activeDot={{ r: 4, strokeWidth: 0, fill: LINE }}
-                  isAnimationActive={false}
-                />
-              )}
-            </ComposedChart>
-          </ResponsiveContainer>
-        )}
+                )}
+              </ComposedChart>
+            </ResponsiveContainer>
+          )}
+        </div>
       </CardContent>
     </Card>
   );

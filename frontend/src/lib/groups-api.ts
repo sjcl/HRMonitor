@@ -4,6 +4,7 @@ import {
   fetchJsonWithHeaders,
   jsonBody,
 } from "./http";
+import { windowParam } from "./api";
 
 // --- Types ---
 
@@ -176,15 +177,16 @@ export function acceptInvite(token: string, sharing: boolean = true) {
 export async function getGroupHeartRates(
   groupId: string,
   period: string,
+  to?: number,
 ): Promise<{ records: GroupHeartRateRecord[]; truncated: boolean }> {
   const { data, headers } = await fetchJsonWithHeaders<GroupHeartRateRecord[]>(
-    `/api/groups/${groupId}/heart-rates?period=${period}`,
+    `/api/groups/${groupId}/heart-rates?period=${period}${windowParam(to)}`,
   );
   return { records: data, truncated: headers.get(RESULT_TRUNCATED_HEADER) === "true" };
 }
 
-export function getGroupMinuteStats(groupId: string, period: string) {
+export function getGroupMinuteStats(groupId: string, period: string, to?: number) {
   return fetchJson<GroupMinuteStats[]>(
-    `/api/groups/${groupId}/heart-rates/minute-stats?period=${period}`,
+    `/api/groups/${groupId}/heart-rates/minute-stats?period=${period}${windowParam(to)}`,
   );
 }
