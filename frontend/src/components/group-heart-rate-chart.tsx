@@ -25,6 +25,7 @@ import { EmptyState } from "@/components/page";
 import {
   AXIS_PROPS,
   AxisModeToggle,
+  ChartLoadingBadge,
   ChartSkeleton,
   GRID_PROPS,
   PAST_QUERY,
@@ -33,6 +34,8 @@ import {
   TooltipRow,
   computeWindowTicks,
   computeYDomain,
+  invalidateLiveWindows,
+  keepWindowData,
   makeTimeFormatter,
   renderZoneBands,
   type AxisMode,
@@ -96,10 +99,11 @@ export function GroupHeartRateChart({
   const visibleMembers = useMemo(() => chartMembers(members, currentUserId), [members, currentUserId]);
   const memberColors = useMemberColors(members, currentUserId);
 
-  const { data: rawResult, isPending: isPendingRaw } = useQuery({
+  const { data: rawResult, isPending: isPendingRaw, isPlaceholderData: isPlaceholderRaw } = useQuery({
     queryKey: ["group-heart-rates", groupId, range.label, windowKey],
     queryFn: () => getGroupHeartRates(groupId, range.label, windowEnd ?? undefined),
     enabled: !useMinuteStats,
+    placeholderData: keepWindowData(groupId),
     ...(isLive
       ? {
           refetchInterval: isRealtime ? false : 60_000,
@@ -111,16 +115,18 @@ export function GroupHeartRateChart({
       : PAST_QUERY),
   });
 
-  const { data: minuteRecords, isPending: isPendingMinute } = useQuery({
+  const { data: minuteRecords, isPending: isPendingMinute, isPlaceholderData: isPlaceholderMinute } = useQuery({
     queryKey: ["group-minute-stats", groupId, range.label, windowKey],
     queryFn: () => getGroupMinuteStats(groupId, range.label, windowEnd ?? undefined),
     enabled: useMinuteStats,
+    placeholderData: keepWindowData(groupId),
     ...(isLive
       ? { refetchInterval: 60_000, refetchOnMount: true, refetchOnWindowFocus: true, refetchOnReconnect: true }
       : PAST_QUERY),
   });
 
   const isPending = useMinuteStats ? isPendingMinute : isPendingRaw;
+  const isPlaceholder = useMinuteStats ? isPlaceholderMinute : isPlaceholderRaw;
 
   // Refetch on WS reconnect
   const prevReconnectCount = useRef(wsReconnectCount);
@@ -143,10 +149,10 @@ export function GroupHeartRateChart({
   useEffect(() => {
     if (isLive && !wasLive.current) {
       setWsBuffer(new Map());
-      queryClient.invalidateQueries({ queryKey: ["group-heart-rates", groupId, range.label, "live"] });
+      invalidateLiveWindows(queryClient, ["group-heart-rates", "group-minute-stats"], groupId);
     }
     wasLive.current = isLive;
-  }, [isLive, queryClient, groupId, range.label]);
+  }, [isLive, queryClient, groupId]);
 
   useEffect(() => {
     setWsBuffer(new Map());
@@ -191,13 +197,17 @@ export function GroupHeartRateChart({
       );
     }
 
-    // Raw mode: 5-second buckets, merge API + WS
+    // Raw mode: 5-second buckets, merge API + WS. Rounding can push the edge
+    // buckets up to 2 s outside the window, where `allowDataOverflow` would
+    // clip them, so pin them to the window's ends.
+    const bucketOf = (ts: number) =>
+      Math.min(Math.max(Math.round(ts / BUCKET_SIZE) * BUCKET_SIZE, start), end);
     const bucketMap = new Map<number, Record<string, unknown>>();
 
     const apiTimestamps = new Set<string>();
     for (const r of rawResult?.records ?? []) {
       if (r.timestamp < start || r.timestamp > end) continue;
-      const bucket = Math.round(r.timestamp / BUCKET_SIZE) * BUCKET_SIZE;
+      const bucket = bucketOf(r.timestamp);
       apiTimestamps.add(`${r.user_id}:${r.timestamp}`);
       if (!bucketMap.has(bucket)) bucketMap.set(bucket, { _ts: bucket });
       bucketMap.get(bucket)![r.user_id] = r.bpm;
@@ -207,7 +217,7 @@ export function GroupHeartRateChart({
       for (const p of points) {
         if (p.timestamp < start || p.timestamp > end) continue;
         if (apiTimestamps.has(`${userId}:${p.timestamp}`)) continue;
-        const bucket = Math.round(p.timestamp / BUCKET_SIZE) * BUCKET_SIZE;
+        const bucket = bucketOf(p.timestamp);
         if (!bucketMap.has(bucket)) bucketMap.set(bucket, { _ts: bucket });
         bucketMap.get(bucket)![userId] = p.bpm;
       }
@@ -316,8 +326,13 @@ export function GroupHeartRateChart({
           </p>
         )}
 
-        <div {...timeNavKeyProps(timeWindow)}>
-          {isPending ? (
+        <div
+          {...timeNavKeyProps(timeWindow)}
+          className={cn(timeNavKeyProps(timeWindow).className, "relative")}
+          aria-busy={isPlaceholder}
+        >
+          {isPlaceholder && <ChartLoadingBadge />}
+          {isPending || (isPlaceholder && chartData.length === 0) ? (
             <ChartSkeleton />
           ) : chartData.length === 0 ? (
             <EmptyState
@@ -329,7 +344,11 @@ export function GroupHeartRateChart({
               className="h-[300px]"
             />
           ) : (
-            <ResponsiveContainer width="100%" height={300}>
+            <ResponsiveContainer
+              width="100%"
+              height={300}
+              className={cn("transition-opacity", isPlaceholder && "opacity-50")}
+            >
               <LineChart data={chartData as Record<string, unknown>[]} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
                 <CartesianGrid {...GRID_PROPS} />
                 {renderZoneBands(yDomain)}

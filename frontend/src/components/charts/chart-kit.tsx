@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import type { Query, QueryClient } from "@tanstack/react-query";
 import { ReferenceArea } from "recharts";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { ZONES, zoneFor } from "@/lib/zones";
@@ -24,6 +25,30 @@ export const PAST_QUERY = {
   refetchOnReconnect: false,
   staleTime: 5 * 60_000,
 } as const;
+
+/**
+ * `placeholderData` for a period chart: while a new window (or range) loads,
+ * keep showing the previous trace instead of flashing a skeleton, so paging
+ * back through the past stays readable. Only within the same user / group
+ * (key index 1): a different person's data must never stand in.
+ */
+export function keepWindowData(ownerId: string) {
+  return <T,>(prev: T | undefined, prevQuery?: Query<T, Error, T, readonly unknown[]>) =>
+    prevQuery?.queryKey[1] === ownerId ? prev : undefined;
+}
+
+/**
+ * Invalidate every live entry (all ranges) of the given chart queries for one
+ * user / group. Live entries of realtime ranges are `staleTime: Infinity` and
+ * only topped up by the WebSocket while shown, so any range visited before a
+ * trip to the past has a hole for the time spent away, not just the current one.
+ */
+export function invalidateLiveWindows(queryClient: QueryClient, prefixes: readonly string[], ownerId: string) {
+  return queryClient.invalidateQueries({
+    predicate: ({ queryKey }) =>
+      prefixes.includes(queryKey[0] as string) && queryKey[1] === ownerId && queryKey[3] === "live",
+  });
+}
 
 export type AxisMode = "auto" | "fixed";
 
@@ -240,6 +265,18 @@ export function AxisModeToggle({
         固定
       </ToggleGroupItem>
     </ToggleGroup>
+  );
+}
+
+/** Shown over the previous trace while the next window loads (see `keepWindowData`). */
+export function ChartLoadingBadge() {
+  return (
+    <span
+      role="status"
+      className="pointer-events-none absolute top-2 right-3 z-10 rounded-full border border-border bg-popover/90 px-2 py-0.5 text-[11px] text-muted-foreground"
+    >
+      読み込み中…
+    </span>
   );
 }
 

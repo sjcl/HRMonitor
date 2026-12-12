@@ -3,7 +3,17 @@ import { useNow } from "@/hooks/use-now";
 import { PRESETS, type Preset } from "@/components/charts/chart-kit";
 
 /**
- * Next right edge after moving a window: `null` (= live) once it reaches now.
+ * How close to now a forward shift has to land to snap back to live: a few
+ * seconds pass between pressing ← and →, so "one step back, one step forward"
+ * would otherwise stop just short of now in a past window.
+ */
+export function liveSnapSeconds(seconds: number): number {
+  return Math.min(30, seconds * 0.05);
+}
+
+/**
+ * Next right edge after moving a window: `null` (= live) once it reaches now,
+ * or lands within `liveSnapSeconds` of it when moving forward.
  * Pure, so the shift / zoom rules can be tested without rendering.
  */
 export function nextWindowEnd(
@@ -15,7 +25,9 @@ export function nextWindowEnd(
 ): number | null {
   const base = current ?? now;
   const next = Math.floor(base + direction * fraction * seconds);
-  return next >= now ? null : next;
+  if (next >= now) return null;
+  if (direction === 1 && now - next <= liveSnapSeconds(seconds)) return null;
+  return next;
 }
 
 /**

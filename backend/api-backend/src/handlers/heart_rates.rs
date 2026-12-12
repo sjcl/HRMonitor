@@ -133,7 +133,8 @@ pub async fn list_heart_rates(
     )
     .bind(&user_id)
     .bind(from)
-    .bind(seconds)
+    // The window [from, end] is closed, so it holds up to seconds + 1 samples at 1 Hz.
+    .bind(seconds + 1)
     .bind(end)
     .fetch_all(&state.db)
     .await?;

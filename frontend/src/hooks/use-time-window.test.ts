@@ -21,6 +21,25 @@ describe("nextWindowEnd", () => {
     expect(nextWindowEnd(NOW - 1000, 3600, 1, 0.5, NOW)).toBeNull();
     expect(nextWindowEnd(NOW - 1800, 3600, 1, 0.5, NOW)).toBeNull();
   });
+
+  it("snaps back to live when ← then → lands just short of now", () => {
+    const back = nextWindowEnd(null, 3600, -1, 0.5, NOW)!;
+    // A couple of seconds pass between the two clicks.
+    expect(nextWindowEnd(back, 3600, 1, 0.5, NOW + 2)).toBeNull();
+    // Short ranges snap within 5% of the width: 10m → 30 s, 1m → 3 s.
+    expect(nextWindowEnd(NOW - 330, 600, 1, 0.5, NOW)).toBeNull();
+    expect(nextWindowEnd(NOW - 33, 60, 1, 0.5, NOW)).toBeNull();
+    expect(nextWindowEnd(NOW - 34, 60, 1, 0.5, NOW)).toBe(NOW - 4);
+  });
+
+  it("does not snap a forward shift that stays clearly in the past", () => {
+    expect(nextWindowEnd(NOW - 331, 600, 1, 0.5, NOW)).toBe(NOW - 31);
+    expect(nextWindowEnd(NOW - 34, 60, 1, 0.4, NOW)).toBe(NOW - 10);
+  });
+
+  it("never snaps a backward shift", () => {
+    expect(nextWindowEnd(NOW - 5, 60, -1, 0.05, NOW)).toBe(NOW - 8);
+  });
 });
 
 describe("zoomWindowEnd", () => {

@@ -17,10 +17,12 @@ import { getHeartRates, getMinuteStats } from "@/lib/api";
 import type { LatestHeartRate } from "@/lib/ws";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { EmptyState } from "@/components/page";
+import { cn } from "@/lib/utils";
 import {
   AXIS_PROPS,
   AreaGradient,
   AxisModeToggle,
+  ChartLoadingBadge,
   ChartSkeleton,
   GRID_PROPS,
   PAST_QUERY,
@@ -30,6 +32,8 @@ import {
   ZoneRow,
   computeWindowTicks,
   computeYDomain,
+  invalidateLiveWindows,
+  keepWindowData,
   makeTimeFormatter,
   renderZoneBands,
   type AxisMode,
@@ -59,10 +63,11 @@ export function HeartRateChart({
   const queryClient = useQueryClient();
   const gradientId = `hr-fill-${useId().replace(/:/g, "")}`;
 
-  const { data: records, isPending: isPendingRaw } = useQuery({
+  const { data: records, isPending: isPendingRaw, isPlaceholderData: isPlaceholderRaw } = useQuery({
     queryKey: ["heart-rates", userId, range.label, windowKey],
     queryFn: () => getHeartRates(userId, range.label, windowEnd ?? undefined),
     enabled: !useMinuteStats,
+    placeholderData: keepWindowData(userId),
     ...(isLive
       ? {
           refetchInterval: isRealtime ? false : 60_000,
@@ -74,16 +79,18 @@ export function HeartRateChart({
       : PAST_QUERY),
   });
 
-  const { data: minuteRecords, isPending: isPendingMinute } = useQuery({
+  const { data: minuteRecords, isPending: isPendingMinute, isPlaceholderData: isPlaceholderMinute } = useQuery({
     queryKey: ["minute-stats", userId, range.label, windowKey],
     queryFn: () => getMinuteStats(userId, range.label, windowEnd ?? undefined),
     enabled: useMinuteStats,
+    placeholderData: keepWindowData(userId),
     ...(isLive
       ? { refetchInterval: 60_000, refetchOnMount: true, refetchOnWindowFocus: true, refetchOnReconnect: true }
       : PAST_QUERY),
   });
 
   const isPending = useMinuteStats ? isPendingMinute : isPendingRaw;
+  const isPlaceholder = useMinuteStats ? isPlaceholderMinute : isPlaceholderRaw;
 
   // WS buffer for realtime mode
   const [wsBuffer, setWsBuffer] = useState<Array<{ timestamp: number; bpm: number }>>([]);
@@ -105,10 +112,10 @@ export function HeartRateChart({
   useEffect(() => {
     if (isLive && !wasLive.current) {
       setWsBuffer([]);
-      queryClient.invalidateQueries({ queryKey: ["heart-rates", userId, range.label, "live"] });
+      invalidateLiveWindows(queryClient, ["heart-rates", "minute-stats"], userId);
     }
     wasLive.current = isLive;
-  }, [isLive, queryClient, userId, range.label]);
+  }, [isLive, queryClient, userId]);
 
 
   useEffect(() => {
@@ -184,8 +191,13 @@ export function HeartRateChart({
         <TimeNav window={timeWindow} className="basis-full" />
       </CardHeader>
       <CardContent className="px-2 pt-3 pb-3 sm:px-4">
-        <div {...timeNavKeyProps(timeWindow)}>
-          {isPending ? (
+        <div
+          {...timeNavKeyProps(timeWindow)}
+          className={cn(timeNavKeyProps(timeWindow).className, "relative")}
+          aria-busy={isPlaceholder}
+        >
+          {isPlaceholder && <ChartLoadingBadge />}
+          {isPending || (isPlaceholder && chartData.length === 0) ? (
             <ChartSkeleton />
           ) : chartData.length === 0 ? (
             <EmptyState
@@ -196,7 +208,11 @@ export function HeartRateChart({
               className="h-[300px]"
             />
           ) : (
-            <ResponsiveContainer width="100%" height={300}>
+            <ResponsiveContainer
+              width="100%"
+              height={300}
+              className={cn("transition-opacity", isPlaceholder && "opacity-50")}
+            >
               <ComposedChart data={chartData as Record<string, unknown>[]} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
                 <AreaGradient id={gradientId} color={LINE} />
                 <CartesianGrid {...GRID_PROPS} />
