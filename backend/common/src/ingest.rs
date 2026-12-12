@@ -5,9 +5,11 @@
 //! [`record_samples`], so history, the `latest_bpm` cache and the live
 //! `hr.received` notification are updated under one set of rules:
 //!
-//! 1. **History** — every sample is inserted into `heart_rate_records` in a
+//! 1. **History** — every sample is written to `heart_rate_records` in a
 //!    single `UNNEST` statement. This is the only step whose failure loses data,
-//!    so it runs first and its error is returned.
+//!    so it runs first and its error is returned. The write is idempotent:
+//!    `(user_id, recorded_at)` is unique, so a re-sent sample updates its row
+//!    instead of adding a second one (see [`insert_samples`]).
 //! 2. **Latest** — only the newest sample of the batch is considered for
 //!    `latest_bpm`, and only if (a) it is not already older than
 //!    [`LATEST_BPM_TTL_SECS`](crate::redis_keys::LATEST_BPM_TTL_SECS) and (b) the
@@ -58,6 +60,8 @@ pub enum LatestOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordOutcome {
+    /// History rows inserted or changed. Less than the batch size when it
+    /// re-sends samples already stored, or repeats a `recorded_at`.
     pub inserted: u64,
     pub latest: LatestOutcome,
 }
@@ -183,7 +187,22 @@ pub async fn record_live(
     })
 }
 
-/// Bulk-insert into `heart_rate_records` with one statement.
+/// Upsert one user's samples into `heart_rate_records` with one statement.
+///
+/// Idempotent on `(user_id, recorded_at)` (unique index `idx_hr_user_time`):
+///
+/// * Within the batch, the **last** sample of each `recorded_at` wins.
+///   `INSERT ... ON CONFLICT DO UPDATE` refuses to touch one row twice in a
+///   statement, and Pulsoid truncates timestamps to whole seconds, so a batch
+///   can legitimately carry two readings of one second. `WITH ORDINALITY` +
+///   `DISTINCT ON ... ORDER BY ord DESC` keeps the later one — the same rule
+///   as [`newest_sample`] and the `latest_bpm` script.
+/// * Against stored rows, a different `bpm` overwrites (later wins again); an
+///   identical re-send is a no-op, so a retry keeps the original
+///   `received_at` and does not invalidate `heart_rate_1m`.
+///
+/// Returns the number of rows inserted or changed, which can be less than
+/// `samples.len()`.
 pub async fn insert_samples(
     db: &PgPool,
     user_id: &str,
@@ -194,8 +213,13 @@ pub async fn insert_samples(
     let bpms: Vec<i32> = samples.iter().map(|s| s.bpm).collect();
     let result = sqlx::query(
         "INSERT INTO heart_rate_records (user_id, recorded_at, bpm, received_at)
-         SELECT $1, to_timestamp(s.recorded_at), s.bpm, to_timestamp($4)
-         FROM UNNEST($2::int8[], $3::int4[]) AS s(recorded_at, bpm)",
+         SELECT DISTINCT ON (s.recorded_at)
+                $1, to_timestamp(s.recorded_at), s.bpm, to_timestamp($4)
+         FROM UNNEST($2::int8[], $3::int4[]) WITH ORDINALITY AS s(recorded_at, bpm, ord)
+         ORDER BY s.recorded_at, s.ord DESC
+         ON CONFLICT (user_id, recorded_at) DO UPDATE
+           SET bpm = EXCLUDED.bpm, received_at = EXCLUDED.received_at
+           WHERE heart_rate_records.bpm IS DISTINCT FROM EXCLUDED.bpm",
     )
     .bind(user_id)
     .bind(&recorded)
@@ -217,11 +241,14 @@ pub struct BatchRow {
     pub received_at: i64,
 }
 
-/// Bulk-insert rows of possibly many users with one statement.
+/// Upsert rows of possibly many users with one statement.
 ///
-/// Same shape as [`insert_samples`] but with per-row `user_id` and
-/// `received_at`, so a writer shared by every Pulsoid worker can flush them
-/// all in one round-trip. An empty slice is a no-op.
+/// Same shape and idempotence rules as [`insert_samples`] (last row of each
+/// `(user_id, recorded_at)` in the slice wins; identical re-sends are no-ops)
+/// but with per-row `user_id` and `received_at`, so a writer shared by every
+/// Pulsoid worker can flush them all in one round-trip, and can retry a flush
+/// whose outcome it did not learn without duplicating history. An empty slice
+/// is a no-op.
 pub async fn insert_samples_multi(db: &PgPool, rows: &[BatchRow]) -> Result<u64, sqlx::Error> {
     if rows.is_empty() {
         return Ok(0);
@@ -238,9 +265,14 @@ pub async fn insert_samples_multi(db: &PgPool, rows: &[BatchRow]) -> Result<u64,
     }
     let result = sqlx::query(
         "INSERT INTO heart_rate_records (user_id, recorded_at, bpm, received_at)
-         SELECT s.user_id, to_timestamp(s.recorded_at), s.bpm, to_timestamp(s.received_at)
-         FROM UNNEST($1::text[], $2::int8[], $3::int4[], $4::int8[])
-           AS s(user_id, recorded_at, bpm, received_at)",
+         SELECT DISTINCT ON (s.user_id, s.recorded_at)
+                s.user_id, to_timestamp(s.recorded_at), s.bpm, to_timestamp(s.received_at)
+         FROM UNNEST($1::text[], $2::int8[], $3::int4[], $4::int8[]) WITH ORDINALITY
+           AS s(user_id, recorded_at, bpm, received_at, ord)
+         ORDER BY s.user_id, s.recorded_at, s.ord DESC
+         ON CONFLICT (user_id, recorded_at) DO UPDATE
+           SET bpm = EXCLUDED.bpm, received_at = EXCLUDED.received_at
+           WHERE heart_rate_records.bpm IS DISTINCT FROM EXCLUDED.bpm",
     )
     .bind(&user_ids)
     .bind(&recorded)

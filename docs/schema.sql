@@ -80,7 +80,8 @@ SELECT create_hypertable(
     by_range('recorded_at', INTERVAL '1 day')
 );
 
-CREATE INDEX idx_hr_user_time ON heart_rate_records (user_id, recorded_at DESC);
+-- One row per (user_id, recorded_at): ingest writes are idempotent upserts.
+CREATE UNIQUE INDEX idx_hr_user_time ON heart_rate_records (user_id, recorded_at DESC);
 
 -- Compression (columnstore): chunks older than 7 days, one segment per user.
 ALTER TABLE heart_rate_records SET (

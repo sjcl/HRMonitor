@@ -250,6 +250,10 @@ pulsoid-ingest の Pulsoid WS ワーカーは接続中、30 秒ごとに WebSock
 最新値の判定 (2〜4) は pulsoid-ingest と同じ `record_live` なので、staleness / 巻き戻り防止のルールは 1 か所:
 
 1. 全サンプルを `UNNEST` で 1 クエリにまとめて `heart_rate_records` へ INSERT (失敗したら何も保存されずエラー)。
+   `(user_id, recorded_at)` は一意 (`idx_hr_user_time`) で、書き込みは `ON CONFLICT DO UPDATE` の冪等な upsert。
+   同一バッチ内の同じ秒は `WITH ORDINALITY` + `DISTINCT ON` で最後の 1 件に絞る (同じ行を 1 文で 2 回更新するとエラーになるため)。
+   同じ値の再送は何もしない (`received_at` も連続集約も触らない)。pulsoid-ingest の `insert_samples_multi` も同じ規則なので、
+   コミット済みのフラッシュをリトライしても履歴は重複しない。
 2. バッチ中で `recorded_at` が最大のサンプルだけを最新値の候補にする。`latest_bpm_ttl_secs` で 6 時間以上前なら最新値を更新しない。
 3. Redis の Lua (`UPDATE_LATEST_SCRIPT`) で「キャッシュの `recorded_at` の方が**厳密に**新しければ何もしない、そうでなければ `SET EX`」を原子的に行う。
    同じ秒の値は上書きする (Pulsoid の `measured_at` は秒に切り捨てるため、同じ秒に 2 つの実測値が来うる)。
