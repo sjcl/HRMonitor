@@ -209,6 +209,8 @@ fn not_compiled_in(command: &str, feature: &str) -> ExitCode {
 /// Run `roles` in this process until SIGTERM/SIGINT, then wait for every role
 /// to drain before stopping the admin listener.
 async fn serve(roles: &[Role]) -> ExitCode {
+    // Before any role starts: the first TLS connection would otherwise panic.
+    install_crypto_provider();
     if let Some(missing) = roles.iter().find(|r| !r.compiled_in()) {
         let name = missing.name();
         return not_compiled_in(name, name);
@@ -259,9 +261,40 @@ async fn serve(roles: &[Role]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Pick rustls' process-wide `CryptoProvider` before any role opens a TLS
+/// connection. Called once at the top of `serve`; the one-shot commands
+/// (`migrate`, `gen-keys`, `gen-jwt-key`) open no TLS connection.
+///
+/// Linking the roles into one binary unifies their dependencies' features,
+/// and that turns on both of rustls' backends: `reqwest`'s default TLS brings
+/// `aws-lc-rs`, `async-nats`' defaults bring `ring`. With two compiled in,
+/// rustls refuses to guess, and anything calling `ClientConfig::builder()`
+/// without an explicit provider panics on first use; `tokio-tungstenite` does
+/// exactly that for the Pulsoid `wss://` connection (`reqwest` and `redis`
+/// also fall back to the default when one is set).
+///
+/// `ring` because it is in the tree of every build that uses TLS, including
+/// the ws-only one, which has no `aws-lc-rs`. Installing fails only if a
+/// provider is already set, which leaves a usable default either way.
+fn install_crypto_provider() {
+    #[cfg(any(feature = "api", feature = "ws", feature = "ingest"))]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "api", feature = "ws", feature = "ingest"))]
+    #[test]
+    fn crypto_provider_is_usable_with_both_backends_compiled_in() {
+        install_crypto_provider();
+        // Called twice (e.g. by another test) must not panic either.
+        install_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+        // What tokio-tungstenite does for wss:// — panicked without a default.
+        let _ = rustls::ClientConfig::builder();
+    }
 
     fn parse(args: &[&str]) -> Result<Command, String> {
         parse_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
