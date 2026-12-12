@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import type { Query, QueryClient } from "@tanstack/react-query";
 import { ReferenceArea } from "recharts";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { ZONES, zoneFor } from "@/lib/zones";
@@ -14,6 +15,40 @@ export const PRESETS = [
 ] as const;
 
 export type Preset = (typeof PRESETS)[number];
+
+/** A past window does not change (bar a few seconds of ingest delay), so
+ *  "← / →" back over one already seen is served from cache. */
+export const PAST_QUERY = {
+  refetchInterval: false,
+  refetchOnMount: true,
+  refetchOnWindowFocus: false,
+  refetchOnReconnect: false,
+  staleTime: 5 * 60_000,
+} as const;
+
+/**
+ * `placeholderData` for a period chart: while a new window (or range) loads,
+ * keep showing the previous trace instead of flashing a skeleton, so paging
+ * back through the past stays readable. Only within the same user / group
+ * (key index 1): a different person's data must never stand in.
+ */
+export function keepWindowData(ownerId: string) {
+  return <T,>(prev: T | undefined, prevQuery?: Query<T, Error, T, readonly unknown[]>) =>
+    prevQuery?.queryKey[1] === ownerId ? prev : undefined;
+}
+
+/**
+ * Invalidate every live entry (all ranges) of the given chart queries for one
+ * user / group. Live entries of realtime ranges are `staleTime: Infinity` and
+ * only topped up by the WebSocket while shown, so any range visited before a
+ * trip to the past has a hole for the time spent away, not just the current one.
+ */
+export function invalidateLiveWindows(queryClient: QueryClient, prefixes: readonly string[], ownerId: string) {
+  return queryClient.invalidateQueries({
+    predicate: ({ queryKey }) =>
+      prefixes.includes(queryKey[0] as string) && queryKey[1] === ownerId && queryKey[3] === "live",
+  });
+}
 
 export type AxisMode = "auto" | "fixed";
 
@@ -51,6 +86,42 @@ export function computeTicks(data: Array<{ timestamp: number }>, count = 6): num
   if (min === max) return [min];
   const step = (max - min) / (count - 1);
   return Array.from({ length: count }, (_, i) => min + step * i);
+}
+
+/**
+ * Evenly spaced ticks across the whole window, independent of the data, so
+ * the axis does not shrink when part (or all) of the window has no samples.
+ */
+export function computeWindowTicks(startMs: number, endMs: number, count = 6): number[] {
+  if (endMs <= startMs) return [startMs];
+  const step = (endMs - startMs) / (count - 1);
+  return Array.from({ length: count }, (_, i) => startMs + step * i);
+}
+
+function sameLocalDay(a: Date, b: Date, timeZone?: string) {
+  const f = (d: Date) => d.toLocaleDateString("ja-JP", { timeZone });
+  return f(a) === f(b);
+}
+
+/**
+ * Header label for a window, e.g. "13:00 – 14:00" today,
+ * "12/11 13:00 – 14:00" on an earlier day, "12/11 23:00 – 12/12 05:00"
+ * across midnight. The axis ticks show only times for short ranges, so the
+ * date has to live here or a past trace loses its day.
+ */
+export function formatWindowLabel(
+  startSecs: number,
+  endSecs: number,
+  timeZone?: string,
+  today: Date = new Date(),
+): string {
+  const s = new Date(startSecs * 1000);
+  const e = new Date(endSecs * 1000);
+  const time = (d: Date) => d.toLocaleTimeString("ja-JP", { timeZone, hour: "2-digit", minute: "2-digit" });
+  const date = (d: Date) => d.toLocaleDateString("ja-JP", { timeZone, month: "numeric", day: "numeric" });
+  if (!sameLocalDay(s, e, timeZone)) return `${date(s)} ${time(s)} – ${date(e)} ${time(e)}`;
+  if (sameLocalDay(e, today, timeZone)) return `${time(s)} – ${time(e)}`;
+  return `${date(s)} ${time(s)} – ${time(e)}`;
 }
 
 /** Tick / tooltip label for a timestamp (ms), short or with the date. */
@@ -194,6 +265,18 @@ export function AxisModeToggle({
         固定
       </ToggleGroupItem>
     </ToggleGroup>
+  );
+}
+
+/** Shown over the previous trace while the next window loads (see `keepWindowData`). */
+export function ChartLoadingBadge() {
+  return (
+    <span
+      role="status"
+      className="pointer-events-none absolute top-2 right-3 z-10 rounded-full border border-border bg-popover/90 px-2 py-0.5 text-[11px] text-muted-foreground"
+    >
+      読み込み中…
+    </span>
   );
 }
 

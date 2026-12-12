@@ -191,9 +191,17 @@ export interface MinuteStats {
   sample_count: number;
 }
 
-export function getMinuteStats(userId: string, period: string) {
+/**
+ * `&to=<unix secs>` for a past window, nothing for live. The server clamps a
+ * future `to` to now, so a slightly-ahead client clock is harmless.
+ */
+export function windowParam(to?: number): string {
+  return to === undefined ? "" : `&to=${Math.floor(to)}`;
+}
+
+export function getMinuteStats(userId: string, period: string, to?: number) {
   return fetchJson<MinuteStats[]>(
-    `/api/users/${userId}/heart-rates/minute-stats?period=${period}`
+    `/api/users/${userId}/heart-rates/minute-stats?period=${period}${windowParam(to)}`
   );
 }
 
@@ -203,9 +211,9 @@ export function getMinuteStatsByDate(userId: string, date: string) {
   );
 }
 
-export function getHeartRates(userId: string, period: string) {
+export function getHeartRates(userId: string, period: string, to?: number) {
   return fetchJson<HeartRateRecord[]>(
-    `/api/users/${userId}/heart-rates?period=${period}`
+    `/api/users/${userId}/heart-rates?period=${period}${windowParam(to)}`
   );
 }
 

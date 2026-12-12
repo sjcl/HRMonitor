@@ -104,6 +104,8 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - 確認は `useConfirm()` (AlertDialog、`window.confirm` は使わない)。コピーは `useCopy()` (トースト付き)
 - 心拍ゾーン (安静 <80 / 通常 <110 / 有酸素 <150 / 高強度) の判定は `lib/zones.ts` の `zoneFor` だけ。チャートの Y 軸は `chart-kit.tsx` の `computeYDomain` (自動 ±10 BPM / 固定 40–200)
 - UI 文言は日本語に統一 (`BPM` / `Live` / `10m` などの単位・バッジのみ英語)
+- 心拍の推移 / ライブ比較グラフは `useTimeWindow` (`windowEnd: null` = Live 追従) で時間窓を持ち、X 軸は常に `[start, end]` 固定 (`computeWindowTicks`)。
+  ← / → (ボタン・チャートフォーカス時のキー) で半画面、Shift で 1 画面送り。チャートの横ドラッグでも任意量パンできる (`useChartNav`、ドラッグ中は CSS transform のみ、離した時点で `shiftBy`)。過去窓は WS 追記・定期再取得を止め、queryKey に `windowEnd ?? "live"` を含めてキャッシュする
 - ナビ: デスクトップは 1 段トップバー、モバイル (`md` 未満) は下部固定タブバー (`components/app-shell.tsx`)
 - Vitest + Testing Library, ESLint (typescript-eslint + react-hooks)
 - `src/lib/http.ts` が唯一の API クライアント。401 → single-flight リフレッシュ → 1 回だけ再試行。
@@ -160,8 +162,9 @@ docker compose up --build
 - `POST /api/auth/refresh`, `POST /api/auth/logout`, `GET /api/auth/session`
 - `GET /api/users/{id}` (閲覧、`{id}` に `me` 可), `PATCH /api/users/me`
 - `GET/PUT/DELETE /api/users/me/pulsoid-token`
-- `GET /api/users/{id}/heart-rates?period=`, `GET /api/users/{id}/heart-rates/by-date?date=` (`{id}` に `me` 可)
-- `GET /api/users/{id}/heart-rates/daily-stats?date=`, `GET /api/users/{id}/heart-rates/minute-stats?period=`
+- `GET /api/users/{id}/heart-rates?period=&to=`, `GET /api/users/{id}/heart-rates/by-date?date=` (`{id}` に `me` 可)
+- `GET /api/users/{id}/heart-rates/daily-stats?date=`, `GET /api/users/{id}/heart-rates/minute-stats?period=&to=`
+  (期間系 4 本 (グループ版含む) は任意の `to` (Unix 秒) で窓の右端を指定。省略 = 現在、未来は現在に丸め、0 以下は 400)
 - `GET/POST /api/users/me/ingest-tokens`, `DELETE /api/users/me/ingest-tokens/{id}`
 - `POST /api/ingest/heart-rates` (Bearer `hrm_...` のみ。Origin 検証なし)
 - `WS /api/ws/me`, `WS /api/ws/users/{id}`, `WS /api/ws/groups/{id}`

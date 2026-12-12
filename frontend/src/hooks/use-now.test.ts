@@ -33,6 +33,18 @@ describe("useNow", () => {
     expect(result.current).toBe(1_800_000_010);
   });
 
+  it("re-reads the clock at once when the interval changes", () => {
+    const { result, rerender } = renderHook(({ ms }) => useNow(ms), {
+      initialProps: { ms: 60_000 },
+    });
+    act(() => vi.advanceTimersByTime(50_000));
+    expect(result.current).toBe(1_800_000_000);
+
+    rerender({ ms: 2_000 });
+    act(() => vi.advanceTimersByTime(0));
+    expect(result.current).toBe(1_800_000_050);
+  });
+
   it("stops ticking after unmount", () => {
     const { unmount } = renderHook(() => useNow());
     unmount();

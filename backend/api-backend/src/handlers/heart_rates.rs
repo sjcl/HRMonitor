@@ -91,25 +91,51 @@ fn parse_period(s: &str) -> Result<i64, AppError> {
     }
 }
 
+/// `[start, end]` for a period-based query: `end` is `to` (clamped to now) or
+/// now when absent, and `start = end - seconds`.
+///
+/// Bounding both sides lets TimescaleDB prune to the chunks (and, for
+/// compressed chunks, the `user_id` segments) that overlap the window, so
+/// looking at last month costs the same as looking at the last hour.
+fn resolve_window(seconds: i64, to: Option<i64>) -> Result<(i64, i64), AppError> {
+    resolve_window_at(seconds, to, unix_now_secs())
+}
+
+fn resolve_window_at(seconds: i64, to: Option<i64>, now: i64) -> Result<(i64, i64), AppError> {
+    let end = match to {
+        None => now,
+        Some(t) if t <= 0 => {
+            return Err(AppError::BadRequest(format!(
+                "Invalid to: {t}, expected a positive Unix timestamp in seconds"
+            )));
+        }
+        Some(t) => t.min(now),
+    };
+    Ok((end - seconds, end))
+}
+
 pub async fn list_heart_rates(
     State(state): State<Arc<AppState>>,
     ViewableUserId(user_id): ViewableUserId,
     Query(params): Query<HeartRateQuery>,
 ) -> Result<Json<Vec<HeartRateResponse>>, AppError> {
     let seconds = parse_period(&params.period)?;
-    let now = unix_now_secs();
-    let from = now - seconds;
+    let (from, end) = resolve_window(seconds, params.to)?;
 
     let records: Vec<HeartRateResponse> = sqlx::query_as(
         "SELECT bpm, EXTRACT(EPOCH FROM recorded_at)::BIGINT as timestamp
          FROM heart_rate_records
-         WHERE user_id = $1 AND recorded_at >= to_timestamp($2)
+         WHERE user_id = $1
+           AND recorded_at >= to_timestamp($2)
+           AND recorded_at <= to_timestamp($4)
          ORDER BY recorded_at DESC
          LIMIT $3",
     )
     .bind(&user_id)
     .bind(from)
-    .bind(seconds)
+    // The window [from, end] is closed, so it holds up to seconds + 1 samples at 1 Hz.
+    .bind(seconds + 1)
+    .bind(end)
     .fetch_all(&state.db)
     .await?;
 
@@ -210,8 +236,7 @@ pub async fn minute_stats(
     Query(params): Query<HeartRateQuery>,
 ) -> Result<Json<Vec<MinuteStatsResponse>>, AppError> {
     let seconds = parse_period(&params.period)?;
-    let now = unix_now_secs();
-    let from = now - seconds;
+    let (from, end) = resolve_window(seconds, params.to)?;
 
     let records: Vec<MinuteStatsResponse> = sqlx::query_as(
         "SELECT
@@ -223,10 +248,12 @@ pub async fn minute_stats(
          FROM heart_rate_1m
          WHERE user_id = $1
            AND bucket >= to_timestamp($2)
+           AND bucket <= to_timestamp($3)
          ORDER BY bucket",
     )
     .bind(&user_id)
     .bind(from)
+    .bind(end)
     .fetch_all(&state.db)
     .await?;
 
@@ -269,8 +296,7 @@ pub async fn group_heart_rates(
     Query(params): Query<HeartRateQuery>,
 ) -> Result<Response, AppError> {
     let seconds = parse_group_raw_period(&params.period)?;
-    let now = unix_now_secs();
-    let from = now - seconds;
+    let (from, end) = resolve_window(seconds, params.to)?;
 
     ensure_active_member(&state.db, &group_id, &auth_user.id).await?;
 
@@ -288,6 +314,7 @@ pub async fn group_heart_rates(
                AND (gm.sharing = true OR gm.user_id = $2)
                AND (u.heart_rate_visibility != $4 OR gm.user_id = $2)
                AND hr.recorded_at >= to_timestamp($3)
+               AND hr.recorded_at <= to_timestamp($6)
              ORDER BY hr.recorded_at DESC
              LIMIT $5
          ) newest
@@ -298,6 +325,7 @@ pub async fn group_heart_rates(
     .bind(from)
     .bind(PRIVATE)
     .bind(MAX_GROUP_RAW_ROWS + 1)
+    .bind(end)
     .fetch_all(&state.db)
     .await?;
 
@@ -311,8 +339,7 @@ pub async fn group_minute_stats(
     Query(params): Query<HeartRateQuery>,
 ) -> Result<Json<Vec<GroupMinuteStatsResponse>>, AppError> {
     let seconds = parse_period(&params.period)?;
-    let now = unix_now_secs();
-    let from = now - seconds;
+    let (from, end) = resolve_window(seconds, params.to)?;
 
     ensure_active_member(&state.db, &group_id, &auth_user.id).await?;
 
@@ -331,12 +358,14 @@ pub async fn group_minute_stats(
            AND (gm.sharing = true OR gm.user_id = $2)
            AND (u.heart_rate_visibility != $4 OR gm.user_id = $2)
            AND hm.bucket >= to_timestamp($3)
+           AND hm.bucket <= to_timestamp($5)
          ORDER BY hm.bucket",
     )
     .bind(&group_id)
     .bind(&auth_user.id)
     .bind(from)
     .bind(PRIVATE)
+    .bind(end)
     .fetch_all(&state.db)
     .await?;
 
@@ -373,6 +402,40 @@ mod tests {
         let resp = capped_json(vec![1, 2, 3, 4], 3, Keep::Newest);
         assert_eq!(resp.headers()[RESULT_TRUNCATED_HEADER], "true");
         assert_eq!(body_of(resp).await, vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn window_defaults_to_now() {
+        assert_eq!(
+            resolve_window_at(3600, None, 10_000).unwrap(),
+            (6_400, 10_000)
+        );
+    }
+
+    #[test]
+    fn window_ends_at_a_past_to() {
+        assert_eq!(
+            resolve_window_at(600, Some(5_000), 10_000).unwrap(),
+            (4_400, 5_000)
+        );
+    }
+
+    #[test]
+    fn window_clamps_a_future_to_to_now() {
+        assert_eq!(
+            resolve_window_at(600, Some(99_999), 10_000).unwrap(),
+            (9_400, 10_000)
+        );
+    }
+
+    #[test]
+    fn window_rejects_non_positive_to() {
+        for t in [0, -1] {
+            assert!(matches!(
+                resolve_window_at(600, Some(t), 10_000),
+                Err(AppError::BadRequest(_))
+            ));
+        }
     }
 
     #[test]
