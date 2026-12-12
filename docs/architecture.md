@@ -297,12 +297,38 @@ pulsoid-ingest に同居する (`backend/pulsoid-ingest/src/refresher/`)。以�
   (`REFRESH_CONCURRENCY`、既定 10 並列)。スキャンは直列 (前のパスの完了を待ってから次を開始)。
 - ユーザー単位の排他は Postgres advisory lock (`pg_try_advisory_xact_lock`)。redeploy 時の一瞬の二重起動は安全。
 - 成功時は `revision` を bump し `pulsoid.connection.changed` を **NATS 経由で** publish する。同一プロセス内の
-  `WorkerManager` を直接呼ぶこともできるが、将来 ingest を複数ノードにシャードしても担当ノードへ届くよう NATS を残している。
+  `WorkerManager` を直接呼ぶこともできるが、ingest を複数プロセスにシャードしても担当シャードへ届くよう NATS を使う
+  (全シャードが受信し、担当外のシャードでは `reconcile_user` が no-op になる)。
 - 失敗時は sticky-error invariant に従い、401 / `invalid_grant` のみ `connection_state = 'error'` (terminal)。
 - ワーカー側の「期限に近いトークンでは接続しない」閾値 (60 秒) はリフレッシュ窓 (300 秒) より小さいことをコンパイル時に検証する。
 - DB プールはワーカー / BatchWriter 用 5 本 (`INGEST_DB_MAX_CONNECTIONS`) + リフレッシュ用 `2 × REFRESH_CONCURRENCY + 4` 本を 1 つのプールで共有。
 - 終了時 (SIGTERM) は新規候補の投入を止め、実行中のリフレッシュを最後まで待つ (Tx B で `pending` にした行を放置しないため)。
   ワーカー停止 + BatchWriter の flush と並行して待つ。Compose の `stop_grace_period: 45s` はこのため。
+
+## pulsoid-ingest の水平シャード
+
+`INGEST_SHARD_COUNT` (既定 1、>= 1) 個の ingest プロセスに `INGEST_SHARD_INDEX` (既定 0、`0..COUNT`) を 1 つずつ割り当てると、
+各プロセスは次を満たすユーザーだけを担当する (`backend/pulsoid-ingest/src/shard.rs`)。範囲外・不正な値は起動時に panic。
+
+```sql
+mod(abs(hashtext(user_id)::bigint), shard_count) = shard_index
+```
+
+- **判定は Postgres だけが行う** (唯一の真実源)。`in_shard!` マクロが同じ式を `SPAWNABLE_CONNECTIONS_SQL` / `SPAWNABLE_USER_SQL`
+  (WorkerManager) と refresher の候補 SELECT に埋め込む。Rust 側ではユーザー ID をハッシュしない
+  (`DefaultHasher` はプロセスごとにシードが変わり、`hashtext` と一致させる手段もないため、二重接続や取りこぼしの原因になる)。
+- `hashtext` は `int4` を返し、`abs(-2147483648::int4)` は範囲外エラーになるので `abs` の前に `::bigint` へキャストする。
+- `COUNT = 1` では `mod(x, 1) = 0` が全行で真なので、結果はシャード導入前と完全に一致する。
+- `pulsoid.connection.changed` は全シャードが受け取るが、担当外のユーザーは `SPAWNABLE_USER_SQL` が行を返さないので何もしない。
+  refresher も担当ユーザーだけをスキャンするので、シャード間で advisory lock を取り合わない
+  (ロック自体はユーザー単位の排他として残る)。
+- すべてのシャードが同じ DB に問い合わせるので、Postgres のメジャーアップグレードで `hashtext` が変わっても割り当ては常に一貫し、
+  60 秒の reconcile で一度だけ担当が入れ替わる。
+- `COUNT` の変更はほとんどのユーザーを再割り当てする。全シャードをまとめて再起動すること。新旧の設定が混在する間は、
+  あるユーザーのワーカーが 2 プロセスにある / どこにもない状態が一時的に起こりうる。
+- DB プールはプロセスごと。シャード数ぶんの `INGEST_DB_MAX_CONNECTIONS + 2 × REFRESH_CONCURRENCY + 4` の合計を
+  DB の `max_connections` 内に収めること。
+- 起動ログに `shard_index` / `shard_count` を出し、`pulsoid_ingest_shard_index` / `pulsoid_ingest_shard_count` gauge にも出す。
 
 ## NATS サブジェクト
 
@@ -354,6 +380,7 @@ pulsoid-ingest に同居する (`backend/pulsoid-ingest/src/refresher/`)。以�
 | ws-gateway | `ws_disconnects_total` | counter | `endpoint`, `reason` = `client_close` / `shutdown` / `token_expired_4401` / `perm_revoked_4403` / `idle_timeout` / `write_timeout` / `error` |
 | ws-gateway | `ws_broadcast_lagged_total` / `ws_broadcast_lagged_messages_total` | counter | `channel` = `hr` / `perm` (発生回数 / 欠落件数) |
 | pulsoid-ingest | `pulsoid_workers_active` | gauge | — |
+| pulsoid-ingest | `pulsoid_ingest_shard_index` / `pulsoid_ingest_shard_count` | gauge | — (このプロセスの `INGEST_SHARD_INDEX` / `INGEST_SHARD_COUNT`) |
 | pulsoid-ingest | `pulsoid_ws_connected` | gauge | — (Pulsoid WS が接続中のワーカー数) |
 | pulsoid-ingest | `pulsoid_disconnects_total` | counter | `reason` = `server_close` / `read_error` / `stream_ended` / `idle_timeout` / `ping_failed` / `ping_timed_out` |
 | pulsoid-ingest | `pulsoid_connect_failures_total` | counter | — |

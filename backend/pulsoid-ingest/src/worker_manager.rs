@@ -7,6 +7,7 @@ use tokio::task::JoinHandle;
 use common::token_encryption::TokenEncryption;
 
 use crate::batch_writer::BatchSender;
+use crate::shard::{ShardConfig, in_shard};
 use crate::worker::run_worker;
 
 type ReconcileSnapshot = (HashMap<String, i32>, Vec<(String, JoinHandle<()>)>);
@@ -30,13 +31,28 @@ enum WorkerAction {
 /// Error states are terminal — recovery requires a revision bump
 /// (re-auth, new manual token, successful token refresh, etc.), which
 /// re-admits the row via the 'pending' path.
-const SPAWNABLE_CONNECTIONS_SQL: &str = "SELECT user_id, revision FROM pulsoid_connections \
-     WHERE connection_state IN ('pending', 'connected')";
+///
+/// Only this shard's users (see [`crate::shard`]): `$1` = shard count,
+/// `$2` = shard index. Another shard's user is simply not spawnable here, so
+/// every path below (startup, periodic reconcile, connection-change hints)
+/// ignores it without any Rust-side check.
+pub(crate) const SPAWNABLE_CONNECTIONS_SQL: &str = concat!(
+    "SELECT user_id, revision FROM pulsoid_connections \
+     WHERE connection_state IN ('pending', 'connected') \
+       AND ",
+    in_shard!("$1", "$2")
+);
 
 /// Single-user variant of SPAWNABLE_CONNECTIONS_SQL used by reconcile_user.
-const SPAWNABLE_USER_SQL: &str = "SELECT revision FROM pulsoid_connections \
+/// `$1` = user id, `$2` = shard count, `$3` = shard index. A hint for a user
+/// of another shard reads as "not spawnable" and is a no-op.
+pub(crate) const SPAWNABLE_USER_SQL: &str = concat!(
+    "SELECT revision FROM pulsoid_connections \
      WHERE user_id = $1 \
-       AND connection_state IN ('pending', 'connected')";
+       AND connection_state IN ('pending', 'connected') \
+       AND ",
+    in_shard!("$2", "$3")
+);
 
 struct WorkerState {
     handle: JoinHandle<()>,
@@ -49,6 +65,7 @@ pub struct WorkerManager {
     redis: redis::aio::ConnectionManager,
     batch: BatchSender,
     encryption: Arc<TokenEncryption>,
+    shard: ShardConfig,
     state: Mutex<HashMap<String, WorkerState>>,
 }
 
@@ -59,6 +76,7 @@ impl WorkerManager {
         redis: redis::aio::ConnectionManager,
         batch: BatchSender,
         encryption: Arc<TokenEncryption>,
+        shard: ShardConfig,
     ) -> Arc<Self> {
         Arc::new(Self {
             db,
@@ -66,12 +84,15 @@ impl WorkerManager {
             redis,
             batch,
             encryption,
+            shard,
             state: Mutex::new(HashMap::new()),
         })
     }
 
     pub async fn start_all_active(&self) {
         let rows: Vec<(String, i32)> = match sqlx::query_as(SPAWNABLE_CONNECTIONS_SQL)
+            .bind(self.shard.count())
+            .bind(self.shard.index())
             .fetch_all(&self.db)
             .await
         {
@@ -199,6 +220,8 @@ impl WorkerManager {
     ) -> Result<Option<i32>, sqlx::Error> {
         sqlx::query_as::<_, (i32,)>(SPAWNABLE_USER_SQL)
             .bind(user_id)
+            .bind(self.shard.count())
+            .bind(self.shard.index())
             .fetch_optional(&self.db)
             .await
             .map(|row| row.map(|(rev,)| rev))
@@ -208,6 +231,8 @@ impl WorkerManager {
     /// Detects new connections, removed connections, and revision changes.
     pub async fn reconcile(&self) {
         let db_rows: Vec<(String, i32)> = match sqlx::query_as(SPAWNABLE_CONNECTIONS_SQL)
+            .bind(self.shard.count())
+            .bind(self.shard.index())
             .fetch_all(&self.db)
             .await
         {

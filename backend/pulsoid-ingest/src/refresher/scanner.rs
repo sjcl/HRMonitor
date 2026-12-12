@@ -30,10 +30,32 @@ use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
 use super::refresh::{self, RefreshOutcome};
+use crate::shard::{ShardConfig, in_shard};
 
 type RefreshFuture<'a> = Pin<Box<dyn Future<Output = RefreshOutcome> + Send + 'a>>;
 
+/// Rows due for a refresh, most urgent first. `$1` = safety margin (seconds),
+/// `$2` / `$3` = shard count / index: each shard refreshes only the users it
+/// runs workers for (see [`crate::shard`]), so shards never contend for the
+/// same advisory lock.
+///
+/// ORDER BY token_expires_at ASC: most urgent rows are fed into the
+/// concurrent work queue first, so they start refreshing immediately even
+/// when the total candidate count exceeds `concurrency`.
+pub(crate) const CANDIDATES_SQL: &str = concat!(
+    "SELECT user_id, revision FROM pulsoid_connections
+     WHERE source = 'oauth'
+       AND connection_state != 'error'
+       AND token_expires_at IS NOT NULL
+       AND token_expires_at <= now() + make_interval(secs => $1)
+       AND ",
+    in_shard!("$2", "$3"),
+    "
+     ORDER BY token_expires_at ASC"
+);
+
 /// Run one scan pass. Returns `true` if interrupted by a shutdown signal.
+#[allow(clippy::too_many_arguments)]
 pub async fn scan_and_refresh_once(
     db: &PgPool,
     nats: &async_nats::Client,
@@ -41,23 +63,16 @@ pub async fn scan_and_refresh_once(
     oauth: &PulsoidOAuthConfig,
     shutdown: &CancellationToken,
     concurrency: usize,
+    shard: ShardConfig,
 ) -> bool {
     let started = Instant::now();
 
-    // ORDER BY token_expires_at ASC: most urgent rows are fed into the
-    // concurrent work queue first, so they start refreshing immediately
-    // even when the total candidate count exceeds `concurrency`.
-    let candidates: Vec<(String, i32)> = match sqlx::query_as(
-        "SELECT user_id, revision FROM pulsoid_connections
-         WHERE source = 'oauth'
-           AND connection_state != 'error'
-           AND token_expires_at IS NOT NULL
-           AND token_expires_at <= now() + make_interval(secs => $1)
-         ORDER BY token_expires_at ASC",
-    )
-    .bind(refresh::REFRESH_SAFETY_MARGIN_SECS as f64)
-    .fetch_all(db)
-    .await
+    let candidates: Vec<(String, i32)> = match sqlx::query_as(CANDIDATES_SQL)
+        .bind(refresh::REFRESH_SAFETY_MARGIN_SECS as f64)
+        .bind(shard.count())
+        .bind(shard.index())
+        .fetch_all(db)
+        .await
     {
         Ok(rows) => rows,
         Err(e) => {

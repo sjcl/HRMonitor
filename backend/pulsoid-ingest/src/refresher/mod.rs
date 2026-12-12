@@ -20,7 +20,7 @@
 //! round-trip and a DB connection for the contended duplicate.
 
 mod refresh;
-mod scanner;
+pub(crate) mod scanner;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,6 +54,7 @@ pub async fn run(
     oauth: PulsoidOAuthConfig,
     shutdown: CancellationToken,
     concurrency: usize,
+    shard: crate::shard::ShardConfig,
 ) {
     // Export the counter from the first scrape instead of only after the
     // first refresh, so dashboards and alerts see a 0 rather than no series.
@@ -90,9 +91,16 @@ pub async fn run(
         // `<= now() + 300s` cutoff unrefreshed until after they had already
         // expired.
         let loop_start = Instant::now();
-        let interrupted =
-            scanner::scan_and_refresh_once(&db, &nats, &encryption, &oauth, &shutdown, concurrency)
-                .await;
+        let interrupted = scanner::scan_and_refresh_once(
+            &db,
+            &nats,
+            &encryption,
+            &oauth,
+            &shutdown,
+            concurrency,
+            shard,
+        )
+        .await;
         if interrupted {
             break;
         }

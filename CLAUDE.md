@@ -84,13 +84,17 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   既存の再接続経路 (pending + backoff) へ合流する (terminal error にはしない)
 - 定期 DB reconciliation (60秒) で connection.changed ロストを補完
 - ユーザー:Pulsoidトークンは 1:1 (pulsoid_connections テーブル)
+- 水平シャード (`src/shard.rs`): `INGEST_SHARD_COUNT` (既定 1) / `INGEST_SHARD_INDEX` (既定 0、`0..COUNT`)、範囲外は起動時 panic。
+  担当判定は Postgres の `mod(abs(hashtext(user_id)::bigint), count) = index` **だけ** (`in_shard!` マクロで
+  `SPAWNABLE_CONNECTIONS_SQL` / `SPAWNABLE_USER_SQL` / refresher の候補 SELECT に埋め込む)。Rust 側でユーザー ID をハッシュしないこと。
+  `COUNT = 1` は導入前と完全一致。`COUNT` を変えるときは全シャードを同時に再起動
 
 ### Token Refresher (pulsoid-ingest `src/refresher/`)
 - 旧 `pulsoid-refresher` サービスを pulsoid-ingest に統合。同じ `PgPool` / NATS / `TokenEncryption` / `CancellationToken` 上で動く
 - 60 秒ごとに `pulsoid_connections` をスキャンし、`token_expires_at` が 300 秒以内に迫った OAuth 行を事前リフレッシュ
 - 終了時は実行中のリフレッシュを drain (ワーカー停止・BatchWriter flush と並行)。Compose の `stop_grace_period: 45s`
 - DB プールはワーカー用 5 本 + `2 × REFRESH_CONCURRENCY + 4` 本の合計
-- 単一インスタンス運用を推奨。Postgres advisory lock (`pg_try_advisory_xact_lock`) で cross-process dedup を担保するので redeploy 時の一瞬の二重起動は安全
+- シャードあたり単一インスタンス運用を推奨。Postgres advisory lock (`pg_try_advisory_xact_lock`) で cross-process dedup を担保するので redeploy 時の一瞬の二重起動は安全
 - リフレッシュ成功時は `revision` を bump し `pulsoid.connection.changed` を NATS で publish (同一プロセスでも NATS 経由。将来のシャード化で他ノードへ届くように)。自プロセスの subscriber が拾って worker を差し替える
 - リフレッシュ失敗時は既存の sticky-error invariant に従い `connection_state = 'error'` に遷移 (401 / `invalid_grant` のみ terminal)
 
@@ -140,7 +144,8 @@ cd backend && cargo run -p hrmonitor -- ws
 # ingest ロール (Pulsoid WS + token refresher + BatchWriter)
 cd backend && cargo run -p hrmonitor -- ingest
 # DATABASE_URL, REDIS_URL, NATS_URL, TOKEN_ENCRYPTION_KEY, PULSOID_CLIENT_ID, PULSOID_CLIENT_SECRET 環境変数
-# 任意: REFRESH_CONCURRENCY (既定 10), INGEST_DB_MAX_CONNECTIONS (既定 5)
+# 任意: REFRESH_CONCURRENCY (既定 10), INGEST_DB_MAX_CONNECTIONS (既定 5),
+#       INGEST_SHARD_COUNT (既定 1) / INGEST_SHARD_INDEX (既定 0、0..COUNT。範囲外は起動時 panic)
 
 # Migration
 cd backend && cargo run -p hrmonitor -- migrate

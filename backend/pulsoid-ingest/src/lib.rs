@@ -9,6 +9,7 @@
 mod batch_writer;
 mod models;
 mod refresher;
+mod shard;
 mod worker;
 mod worker_manager;
 
@@ -23,6 +24,7 @@ use common::nats_backoff::{INITIAL_BACKOFF, advance_backoff};
 use common::pulsoid_oauth::PulsoidOAuthConfig;
 use common::signal::spawn_critical_task;
 use common::token_encryption::TokenEncryption;
+use shard::ShardConfig;
 use worker_manager::WorkerManager;
 
 /// Default size of the worker + batch-writer share of the pool. Override
@@ -56,6 +58,19 @@ pub async fn run(shutdown: CancellationToken) {
         refresh_concurrency >= 1,
         "REFRESH_CONCURRENCY must be >= 1, got {refresh_concurrency}"
     );
+    // Which users this process owns (`INGEST_SHARD_COUNT` /
+    // `INGEST_SHARD_INDEX`). Panics on an out-of-range value, before any
+    // connection is opened.
+    let shard = ShardConfig::from_env();
+    tracing::info!(
+        shard_index = shard.index(),
+        shard_count = shard.count(),
+        "pulsoid-ingest shard"
+    );
+    // Label-free on purpose (label values stay fixed strings): with one
+    // ingest per process, the scrape target already says which shard it is.
+    metrics::gauge!("pulsoid_ingest_shard_index").set(shard.index() as f64);
+    metrics::gauge!("pulsoid_ingest_shard_count").set(shard.count() as f64);
 
     // One pool for the workers, the batch writer and the token refresher.
     //
@@ -69,9 +84,9 @@ pub async fn run(shutdown: CancellationToken) {
     // still held), and headroom. Sizing the pool for the sum keeps a burst
     // of refreshes from starving the history writer and vice versa.
     //
-    // This is a per-process limit. When running more than one instance,
-    // operators must keep the sum of all pool sizes within the DB's
-    // `max_connections`.
+    // This is a per-process limit. When running more than one instance
+    // (e.g. one per shard), operators must keep the sum of all pool sizes
+    // within the DB's `max_connections`.
     let ingest_connections =
         common::env::positive_u32_or("INGEST_DB_MAX_CONNECTIONS", DEFAULT_DB_MAX_CONNECTIONS);
     let pool_size = ingest_connections + (2 * refresh_concurrency + 4) as u32;
@@ -108,6 +123,7 @@ pub async fn run(shutdown: CancellationToken) {
         redis_conn,
         batch_sender,
         encryption.clone(),
+        shard,
     );
     worker_manager.start_all_active().await;
 
@@ -124,6 +140,7 @@ pub async fn run(shutdown: CancellationToken) {
             oauth,
             shutdown.clone(),
             refresh_concurrency,
+            shard,
         ),
     );
 
