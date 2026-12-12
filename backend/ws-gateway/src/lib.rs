@@ -269,12 +269,26 @@ fn load_max_connections_per_user() -> usize {
     }
 }
 
+/// How long a subscription lives, which decides how loudly a successful
+/// subscribe is logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubscriptionKind {
+    /// Held for the whole process (`perm.changed`): subscribing is rare and
+    /// worth an `info` line.
+    Resident,
+    /// Follows a watched user (`hr.received.<user_id>`): starts and stops as
+    /// pages open and close, so success is only `debug`. Failures and
+    /// unexpected ends still warn.
+    PerUser,
+}
+
 /// Subscribes to `subject` and hands every message that parses as `T` to
 /// `on_msg`, resubscribing with exponential backoff whenever the subscription
 /// fails or ends. Returns only on shutdown.
 async fn run_nats_subscriber<T, F>(
     nats: async_nats::Client,
     subject: String,
+    kind: SubscriptionKind,
     shutdown: CancellationToken,
     mut on_msg: F,
 ) where
@@ -290,7 +304,10 @@ async fn run_nats_subscriber<T, F>(
         };
         let mut sub = match sub_result {
             Ok(s) => {
-                tracing::info!("Subscribed to {subject}");
+                match kind {
+                    SubscriptionKind::Resident => tracing::info!("Subscribed to {subject}"),
+                    SubscriptionKind::PerUser => tracing::debug!("Subscribed to {subject}"),
+                }
                 s
             }
             Err(e) => {
@@ -353,19 +370,25 @@ async fn run_user_hr_subscriber(
             return;
         }
     };
-    run_nats_subscriber(nats, subject, cancel, move |update: HeartRateReceived| {
-        // The subject already names the user; a mismatching payload is a
-        // publisher bug and must not reach another user's viewers.
-        if update.user_id == user_id {
-            hr_hub.publish(update);
-        } else {
-            tracing::warn!(
-                subject_user_id = %user_id,
-                payload_user_id = %update.user_id,
-                "Dropped hr.received whose payload names another user"
-            );
-        }
-    })
+    run_nats_subscriber(
+        nats,
+        subject,
+        SubscriptionKind::PerUser,
+        cancel,
+        move |update: HeartRateReceived| {
+            // The subject already names the user; a mismatching payload is a
+            // publisher bug and must not reach another user's viewers.
+            if update.user_id == user_id {
+                hr_hub.publish(update);
+            } else {
+                tracing::warn!(
+                    subject_user_id = %user_id,
+                    payload_user_id = %update.user_id,
+                    "Dropped hr.received whose payload names another user"
+                );
+            }
+        },
+    )
     .await;
 }
 
@@ -507,6 +530,7 @@ pub async fn run(shutdown: CancellationToken) {
         run_nats_subscriber(
             nats.clone(),
             subjects::PERM_CHANGED.to_owned(),
+            SubscriptionKind::Resident,
             shutdown.clone(),
             move |event: PermissionChangeEvent| {
                 // Err only means no socket is listening right now.
