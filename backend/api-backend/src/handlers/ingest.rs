@@ -365,8 +365,8 @@ pub async fn ingest_heart_rates(
     match result {
         Ok(_) => {}
         Err(IngestError::Db(e)) => return Err(e.into()),
-        // History is stored; only the live value is behind. Reporting failure
-        // would make the client retry and duplicate the history, so this is
+        // History is stored; only the live value is behind. A retry would be
+        // harmless (history writes are idempotent) but pointless, so this is
         // still a success. The next request refreshes live state.
         Err(e @ IngestError::Redis(_)) => {
             tracing::warn!(user_id = %auth_user.id, token_id = %token_id, "{e}");
