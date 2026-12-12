@@ -127,7 +127,13 @@ export function useChartNav(w: TimeWindow, plotInset = PLOT_INSET_PX) {
       }
     },
     onPointerDown: (e: PointerEvent<HTMLElement>) => {
-      if (e.button !== 0 || drag.current) return;
+      // A press that never passed the threshold has no pointer capture, so
+      // its pointerup can land outside the plot and never reach us: let a
+      // new press replace such a stale, unconfirmed state.
+      if (e.button !== 0 || drag.current?.active) return;
+      // Leave links and buttons inside the plot (the empty state's action)
+      // to their click; a small wobble must not turn it into a drag.
+      if ((e.target as HTMLElement).closest("a, button")) return;
       drag.current = {
         pointerId: e.pointerId,
         x0: e.clientX,
@@ -154,6 +160,13 @@ export function useChartNav(w: TimeWindow, plotInset = PLOT_INSET_PX) {
       if (drag.current?.pointerId === e.pointerId) end(e.currentTarget, true);
     },
     onPointerCancel: (e: PointerEvent<HTMLElement>) => {
+      if (drag.current?.pointerId === e.pointerId) end(e.currentTarget, false);
+    },
+    // Capture lost mid-drag (Alt+Tab, an OS gesture, the element re-rendered
+    // away): drop the drag without moving, and clear the transform.
+    // pointerup also releases capture, but runs first and has already
+    // cleared `drag.current`, so a normal drop is not cancelled here.
+    onLostPointerCapture: (e: PointerEvent<HTMLElement>) => {
       if (drag.current?.pointerId === e.pointerId) end(e.currentTarget, false);
     },
     className: cn(
