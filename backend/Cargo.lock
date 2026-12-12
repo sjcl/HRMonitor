@@ -1271,6 +1271,7 @@ dependencies = [
  "common",
  "migration",
  "pulsoid-ingest",
+ "rustls",
  "tokio",
  "tokio-util",
  "tracing",
