@@ -99,7 +99,12 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - React Router 8 (ライブラリモード)。`ProtectedRoute` は UI 制御のみで、認可の強制は Rust 側
 - @tanstack/react-query 5 (ユーザーメタデータ取得)
 - recharts 3 (心拍グラフ)
-- Tailwind CSS 4 (`@tailwindcss/vite`)
+- Tailwind CSS 4 (`@tailwindcss/vite`)。デザイントークン (zinc-950 ベース、card / popover の 2 段サーフェス、`white/8` ボーダー、心拍ゾーン色) は `src/index.css` の `@theme`
+- UI プリミティブは shadcn/ui 流儀で `src/components/ui/` に手書き (Radix UI `radix-ui` + `cva` + `cn`)。アイコンは `lucide-react`、トーストは `sonner`
+- 確認は `useConfirm()` (AlertDialog、`window.confirm` は使わない)。コピーは `useCopy()` (トースト付き)
+- 心拍ゾーン (安静 <80 / 通常 <110 / 有酸素 <150 / 高強度) の判定は `lib/zones.ts` の `zoneFor` だけ。チャートの Y 軸は `chart-kit.tsx` の `computeYDomain` (自動 ±10 BPM / 固定 40–200)
+- UI 文言は日本語に統一 (`BPM` / `Live` / `10m` などの単位・バッジのみ英語)
+- ナビ: デスクトップは 1 段トップバー、モバイル (`md` 未満) は下部固定タブバー (`components/app-shell.tsx`)
 - Vitest + Testing Library, ESLint (typescript-eslint + react-hooks)
 - `src/lib/http.ts` が唯一の API クライアント。401 → single-flight リフレッシュ → 1 回だけ再試行。
   リフレッシュが 401 のときだけ `/login` へ、5xx / ネットワーク失敗は一時障害として再試行する

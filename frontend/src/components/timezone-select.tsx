@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { NativeSelect } from "@/components/ui/native-select";
 
 const timezones = typeof Intl !== "undefined" && Intl.supportedValuesOf
   ? Intl.supportedValuesOf("timeZone")
@@ -15,10 +16,12 @@ function groupByRegion(tzList: string[]) {
 }
 
 export function TimezoneSelect({
+  id,
   value,
   onChange,
   className,
 }: {
+  id?: string;
   value: string;
   onChange: (tz: string) => void;
   className?: string;
@@ -26,10 +29,11 @@ export function TimezoneSelect({
   const grouped = useMemo(() => groupByRegion(timezones), []);
 
   return (
-    <select
+    <NativeSelect
+      id={id}
       value={value}
       onChange={(e) => onChange(e.target.value)}
-      className={`bg-gray-800 border border-gray-700 rounded px-3 py-2 ${className ?? ""}`}
+      className={className}
     >
       {Object.entries(grouped).map(([region, tzs]) => (
         <optgroup key={region} label={region}>
@@ -40,7 +44,7 @@ export function TimezoneSelect({
           ))}
         </optgroup>
       ))}
-    </select>
+    </NativeSelect>
   );
 }
 

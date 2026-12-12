@@ -1,11 +1,9 @@
+import { useEffect } from "react";
 import { GroupsListView } from "../components/groups-list-view";
-import { SubNav } from "../components/sub-nav";
 
 export function GroupsPage() {
-  return (
-    <div>
-      <SubNav />
-      <GroupsListView />
-    </div>
-  );
+  useEffect(() => {
+    document.title = "共有グループ | HR Monitor";
+  }, []);
+  return <GroupsListView />;
 }

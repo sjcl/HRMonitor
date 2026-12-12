@@ -1,11 +1,6 @@
 import { useState, useEffect, useRef, useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  getGroupHeartRates,
-  getGroupMinuteStats,
-  type GroupMemberInfo,
-} from "@/lib/groups-api";
-import { type LatestHeartRate } from "@/lib/ws";
+import { Activity, Eye, EyeOff } from "lucide-react";
 import {
   LineChart,
   Line,
@@ -13,34 +8,57 @@ import {
   YAxis,
   CartesianGrid,
   Tooltip,
-  Legend,
   ResponsiveContainer,
 } from "recharts";
+import {
+  getGroupHeartRates,
+  getGroupMinuteStats,
+  type GroupMemberInfo,
+} from "@/lib/groups-api";
+import { type LatestHeartRate } from "@/lib/ws";
+import { cn } from "@/lib/utils";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { UserAvatar } from "@/components/user-avatar";
+import { EmptyState } from "@/components/page";
+import {
+  AXIS_PROPS,
+  AxisModeToggle,
+  ChartSkeleton,
+  GRID_PROPS,
+  PRESETS,
+  RangeSelect,
+  TooltipCard,
+  TooltipRow,
+  computeTicks,
+  computeYDomain,
+  makeTimeFormatter,
+  renderZoneBands,
+  type AxisMode,
+  type Preset,
+} from "@/components/charts/chart-kit";
 
-const PRESETS = [
-  { seconds: 600, label: "10m" },
-  { seconds: 1800, label: "30m" },
-  { seconds: 3600, label: "1h" },
-  { seconds: 10800, label: "3h" },
-  { seconds: 21600, label: "6h" },
-  { seconds: 43200, label: "12h" },
-  { seconds: 86400, label: "24h" },
-] as const;
-
-const USER_COLORS = [
-  "#EF4444", "#3B82F6", "#10B981", "#F59E0B", "#8B5CF6",
-  "#EC4899", "#06B6D4", "#F97316", "#84CC16", "#6366F1",
+/** Distinct, dark-background-friendly series colours. */
+export const MEMBER_COLORS = [
+  "#fb7185", "#60a5fa", "#34d399", "#fbbf24", "#a78bfa",
+  "#f472b6", "#22d3ee", "#fb923c", "#a3e635", "#818cf8",
 ];
 
 const BUCKET_SIZE = 5;
 
-function computeTicks(data: Array<{ timestamp: number }>, count = 6): number[] {
-  if (data.length === 0) return [];
-  const min = data[0].timestamp;
-  const max = data[data.length - 1].timestamp;
-  if (min === max) return [min];
-  const step = (max - min) / (count - 1);
-  return Array.from({ length: count }, (_, i) => min + step * i);
+/** Members drawn in the chart: those sharing, plus oneself. */
+export function chartMembers(members: GroupMemberInfo[], currentUserId: string) {
+  return members.filter((m) => m.sharing || m.user_id === currentUserId);
+}
+
+/** Stable colour per member, by position among the charted members. */
+export function useMemberColors(members: GroupMemberInfo[], currentUserId: string) {
+  return useMemo(() => {
+    const map = new Map<string, string>();
+    chartMembers(members, currentUserId).forEach((m, i) => {
+      map.set(m.user_id, MEMBER_COLORS[i % MEMBER_COLORS.length]);
+    });
+    return map;
+  }, [members, currentUserId]);
 }
 
 export function GroupHeartRateChart({
@@ -49,23 +67,27 @@ export function GroupHeartRateChart({
   currentUserId,
   liveHrData,
   wsReconnectCount,
+  highlighted,
+  onHighlight,
 }: {
   groupId: string;
   members: GroupMemberInfo[];
   currentUserId: string;
   liveHrData: Map<string, LatestHeartRate>;
   wsReconnectCount: number;
+  /** Member whose line is emphasised (others dimmed); shared with the tiles. */
+  highlighted: string | null;
+  onHighlight: (userId: string | null) => void;
 }) {
-  const [range, setRange] = useState<(typeof PRESETS)[number]>(PRESETS[2]);
+  const [range, setRange] = useState<Preset>(PRESETS[2]);
+  const [axisMode, setAxisMode] = useState<AxisMode>("auto");
+  const [hidden, setHidden] = useState<Set<string>>(() => new Set());
   const isRealtime = range.seconds <= 3600;
   const useMinuteStats = range.seconds >= 10800;
   const queryClient = useQueryClient();
 
-  // Members visible in chart: sharing OR self
-  const visibleMembers = useMemo(
-    () => members.filter((m) => m.sharing || m.user_id === currentUserId),
-    [members, currentUserId],
-  );
+  const visibleMembers = useMemo(() => chartMembers(members, currentUserId), [members, currentUserId]);
+  const memberColors = useMemberColors(members, currentUserId);
 
   const { data: rawResult, isPending: isPendingRaw } = useQuery({
     queryKey: ["group-heart-rates", groupId, range.label],
@@ -96,17 +118,15 @@ export function GroupHeartRateChart({
     if (wsReconnectCount !== prevReconnectCount.current) {
       prevReconnectCount.current = wsReconnectCount;
       if (isRealtime) {
-        queryClient.invalidateQueries({
-          queryKey: ["group-heart-rates", groupId, range.label],
-        });
+        queryClient.invalidateQueries({ queryKey: ["group-heart-rates", groupId, range.label] });
       }
     }
   }, [wsReconnectCount, isRealtime, queryClient, groupId, range.label]);
 
   // Per-user WS buffer for realtime mode
-  const [wsBuffer, setWsBuffer] = useState<
-    Map<string, Array<{ timestamp: number; bpm: number }>>
-  >(new Map());
+  const [wsBuffer, setWsBuffer] = useState<Map<string, Array<{ timestamp: number; bpm: number }>>>(
+    new Map(),
+  );
 
   useEffect(() => {
     setWsBuffer(new Map());
@@ -135,34 +155,15 @@ export function GroupHeartRateChart({
     });
   }, [liveHrData, isRealtime, range.seconds]);
 
-  const useShortFormat = range.seconds <= 10800;
-
-  const formatTimestamp = (tsMs: number): string => {
-    const d = new Date(tsMs);
-    return useShortFormat
-      ? d.toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-        })
-      : d.toLocaleString([], {
-          month: "short",
-          day: "numeric",
-          hour: "2-digit",
-          minute: "2-digit",
-        });
-  };
+  const formatTimestamp = useMemo(() => makeTimeFormatter(range.seconds), [range.seconds]);
 
   // Build chart data: bucket-based for raw, per-user lines for minute-stats
   const chartData = useMemo(() => {
     if (useMinuteStats) {
-      // Minute-stats mode: bucket by timestamp, one key per user
       const bucketMap = new Map<number, Record<string, unknown>>();
       for (const r of minuteRecords ?? []) {
         const ts = r.timestamp * 1000;
-        if (!bucketMap.has(ts)) {
-          bucketMap.set(ts, { timestamp: ts });
-        }
+        if (!bucketMap.has(ts)) bucketMap.set(ts, { timestamp: ts });
         bucketMap.get(ts)![r.user_id] = Math.round(r.avg_bpm * 10) / 10;
       }
       return [...bucketMap.values()].sort(
@@ -173,131 +174,193 @@ export function GroupHeartRateChart({
     // Raw mode: 5-second buckets, merge API + WS
     const now = Date.now() / 1000;
     const cutoff = isRealtime ? now - range.seconds : 0;
-
     const bucketMap = new Map<number, Record<string, unknown>>();
 
-    // API data
     const apiTimestamps = new Set<string>();
     for (const r of rawResult?.records ?? []) {
       if (r.timestamp < cutoff) continue;
       const bucket = Math.round(r.timestamp / BUCKET_SIZE) * BUCKET_SIZE;
       apiTimestamps.add(`${r.user_id}:${r.timestamp}`);
-      if (!bucketMap.has(bucket)) {
-        bucketMap.set(bucket, { _ts: bucket });
-      }
+      if (!bucketMap.has(bucket)) bucketMap.set(bucket, { _ts: bucket });
       bucketMap.get(bucket)![r.user_id] = r.bpm;
     }
 
-    // WS buffer (only add points not in API)
     for (const [userId, points] of wsBuffer) {
       for (const p of points) {
         if (p.timestamp < cutoff) continue;
         if (apiTimestamps.has(`${userId}:${p.timestamp}`)) continue;
         const bucket = Math.round(p.timestamp / BUCKET_SIZE) * BUCKET_SIZE;
-        if (!bucketMap.has(bucket)) {
-          bucketMap.set(bucket, { _ts: bucket });
-        }
+        if (!bucketMap.has(bucket)) bucketMap.set(bucket, { _ts: bucket });
         bucketMap.get(bucket)![userId] = p.bpm;
       }
     }
 
     return [...bucketMap.values()]
       .sort((a, b) => (a._ts as number) - (b._ts as number))
-      .map((row) => ({
-        ...row,
-        timestamp: (row._ts as number) * 1000,
-      }));
+      .map((row) => ({ ...row, timestamp: (row._ts as number) * 1000 }));
   }, [rawResult, wsBuffer, minuteRecords, isRealtime, range.seconds, useMinuteStats]);
 
-  const xTicks = useMemo(
-    () => computeTicks(chartData as Array<{ timestamp: number }>),
-    [chartData],
-  );
+  const xTicks = useMemo(() => computeTicks(chartData as Array<{ timestamp: number }>), [chartData]);
 
-  // Stable color assignment based on visible members order
-  const memberColors = useMemo(() => {
-    const map = new Map<string, { color: string; name: string }>();
-    visibleMembers.forEach((m, i) => {
-      map.set(m.user_id, {
-        color: USER_COLORS[i % USER_COLORS.length],
-        name: m.display_name,
-      });
+  const shownMembers = visibleMembers.filter((m) => !hidden.has(m.user_id));
+
+  const yDomain = useMemo(() => {
+    const values: number[] = [];
+    for (const row of chartData as Record<string, unknown>[]) {
+      for (const m of visibleMembers) {
+        if (hidden.has(m.user_id)) continue;
+        const v = row[m.user_id];
+        if (typeof v === "number") values.push(v);
+      }
+    }
+    return computeYDomain(values, axisMode);
+  }, [chartData, axisMode, visibleMembers, hidden]);
+
+  const toggleHidden = (userId: string) =>
+    setHidden((prev) => {
+      const next = new Set(prev);
+      if (next.has(userId)) next.delete(userId);
+      else next.add(userId);
+      return next;
     });
-    return map;
-  }, [visibleMembers]);
 
   return (
-    <div className="border border-gray-800 rounded-lg p-4 mb-6">
-      <div className="flex flex-wrap items-center justify-end gap-2 mb-3">
-        {PRESETS.map((p) => (
-          <button
-            key={p.label}
-            onClick={() => setRange(p)}
-            className={`px-3 py-1 rounded text-sm ${
-              range.label === p.label
-                ? "bg-gray-600 text-white"
-                : "bg-gray-800 text-gray-400 hover:bg-gray-700"
-            }`}
-          >
-            {p.label}
-          </button>
-        ))}
-      </div>
-
-      {!useMinuteStats && rawResult?.truncated && (
-        <p className="mb-2 text-xs text-amber-400" role="status">
-          データ量が上限に達したため、期間の古い側の一部を省略して表示しています。
-        </p>
-      )}
-
-      {isPending ? (
-        <div className="p-8 text-center text-gray-500">Loading...</div>
-      ) : chartData.length === 0 ? (
-        <div className="p-8 text-center text-gray-500">
-          No heart rate data in the last {range.label}
+    <Card>
+      <CardHeader className="items-center">
+        <div>
+          <CardTitle>ライブ比較</CardTitle>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            {useMinuteStats ? "1 分ごとの平均" : isRealtime ? "リアルタイム更新" : "1 分ごとに更新"}
+          </p>
         </div>
-      ) : (
-        <ResponsiveContainer width="100%" height={300}>
-          <LineChart data={chartData as Record<string, unknown>[]}>
-            <CartesianGrid strokeDasharray="3 3" stroke="#374151" />
-            <XAxis
-              dataKey="timestamp"
-              type="number"
-              domain={["dataMin", "dataMax"]}
-              ticks={xTicks}
-              tickFormatter={formatTimestamp}
-              stroke="#9CA3AF"
-              fontSize={12}
-            />
-            <YAxis domain={[40, 200]} stroke="#9CA3AF" fontSize={12} />
-            <Tooltip
-              labelFormatter={(value) => formatTimestamp(value as number)}
-              contentStyle={{
-                backgroundColor: "#1F2937",
-                border: "1px solid #374151",
-                borderRadius: "8px",
-              }}
-            />
-            <Legend />
+        <div className="flex flex-wrap items-center gap-2">
+          <AxisModeToggle value={axisMode} onChange={setAxisMode} />
+          <RangeSelect value={range} onChange={setRange} />
+        </div>
+      </CardHeader>
+
+      <CardContent className="px-2 pt-4 pb-3 sm:px-4">
+        {/* Member legend: click to emphasise, eye to hide. */}
+        {visibleMembers.length > 0 && (
+          <div className="mb-3 flex flex-wrap gap-1.5 px-2 sm:px-0" role="group" aria-label="表示するメンバー">
             {visibleMembers.map((m) => {
-              const info = memberColors.get(m.user_id);
+              const color = memberColors.get(m.user_id) ?? "#a1a1aa";
+              const isHidden = hidden.has(m.user_id);
+              const isHighlighted = highlighted === m.user_id;
               return (
-                <Line
+                <div
                   key={m.user_id}
-                  type="monotone"
-                  dataKey={m.user_id}
-                  name={info?.name ?? m.user_id}
-                  stroke={info?.color ?? "#9CA3AF"}
-                  strokeWidth={2}
-                  dot={false}
-                  isAnimationActive={false}
-                  connectNulls={false}
-                />
+                  className={cn(
+                    "inline-flex items-center rounded-full border text-xs transition-colors",
+                    isHighlighted ? "border-white/25 bg-white/10" : "bg-white/[0.02]",
+                    isHidden && "opacity-50",
+                  )}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onHighlight(isHighlighted ? null : m.user_id)}
+                    aria-pressed={isHighlighted}
+                    disabled={isHidden}
+                    title="クリックで強調表示"
+                    className="inline-flex items-center gap-1.5 rounded-l-full py-1 pr-1.5 pl-1 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <UserAvatar src={m.avatar_url} name={m.display_name} size="xs" />
+                    <span className="size-2 rounded-full" style={{ backgroundColor: color }} aria-hidden="true" />
+                    <span className={cn("max-w-[8rem] truncate", isHidden && "line-through")}>
+                      {m.display_name}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!isHidden && isHighlighted) onHighlight(null);
+                      toggleHidden(m.user_id);
+                    }}
+                    aria-label={isHidden ? `${m.display_name} を表示` : `${m.display_name} を非表示`}
+                    className="rounded-r-full py-1 pr-2 pl-1 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {isHidden ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+                  </button>
+                </div>
               );
             })}
-          </LineChart>
-        </ResponsiveContainer>
-      )}
-    </div>
+          </div>
+        )}
+
+        {!useMinuteStats && rawResult?.truncated && (
+          <p className="mb-2 px-2 text-xs text-amber-300" role="status">
+            データ量が上限に達したため、期間の古い側の一部を省略して表示しています。
+          </p>
+        )}
+
+        {isPending ? (
+          <ChartSkeleton />
+        ) : chartData.length === 0 ? (
+          <EmptyState
+            icon={<Activity />}
+            title={`過去 ${range.label} の心拍データはありません`}
+            description="共有中のメンバーのデータが届くと、ここに表示されます。"
+            className="h-[300px]"
+          />
+        ) : (
+          <ResponsiveContainer width="100%" height={300}>
+            <LineChart data={chartData as Record<string, unknown>[]} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
+              <CartesianGrid {...GRID_PROPS} />
+              {renderZoneBands(yDomain)}
+              <XAxis
+                dataKey="timestamp"
+                type="number"
+                domain={["dataMin", "dataMax"]}
+                ticks={xTicks}
+                tickFormatter={formatTimestamp}
+                {...AXIS_PROPS}
+                minTickGap={24}
+              />
+              <YAxis domain={yDomain} allowDataOverflow {...AXIS_PROPS} width={44} />
+              <Tooltip
+                cursor={{ stroke: "rgb(255 255 255 / 0.2)", strokeDasharray: "3 3" }}
+                content={({ active, payload, label }) => {
+                  if (!active || !payload?.length) return null;
+                  const rows = payload
+                    .filter((p) => typeof p.value === "number")
+                    .sort((a, b) => (b.value as number) - (a.value as number));
+                  return (
+                    <TooltipCard title={formatTimestamp(label as number)}>
+                      {rows.map((p) => (
+                        <TooltipRow
+                          key={String(p.dataKey)}
+                          color={p.color}
+                          label={p.name}
+                          value={`${p.value} BPM`}
+                          strong={highlighted === p.dataKey}
+                        />
+                      ))}
+                    </TooltipCard>
+                  );
+                }}
+              />
+              {shownMembers.map((m) => {
+                const dim = highlighted !== null && highlighted !== m.user_id;
+                return (
+                  <Line
+                    key={m.user_id}
+                    type="monotone"
+                    dataKey={m.user_id}
+                    name={m.display_name}
+                    stroke={memberColors.get(m.user_id) ?? "#a1a1aa"}
+                    strokeWidth={highlighted === m.user_id ? 2.75 : 1.75}
+                    strokeOpacity={dim ? 0.18 : 1}
+                    dot={false}
+                    activeDot={dim ? false : { r: 3.5, strokeWidth: 0 }}
+                    isAnimationActive={false}
+                    connectNulls={false}
+                  />
+                );
+              })}
+            </LineChart>
+          </ResponsiveContainer>
+        )}
+      </CardContent>
+    </Card>
   );
 }

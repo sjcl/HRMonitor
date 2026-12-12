@@ -1,5 +1,8 @@
 import { Navigate, Outlet, Route, Routes } from "react-router";
-import { Navbar } from "./components/navbar";
+import { Loader2, WifiOff } from "lucide-react";
+import { AppShell } from "./components/app-shell";
+import { Logo } from "./components/brand";
+import { Button } from "./components/ui/button";
 import { useCurrentUser } from "./lib/auth";
 import { redirectToLogin } from "./lib/http";
 import { LoginPage } from "./pages/login";
@@ -30,8 +33,9 @@ export function ProtectedRoute() {
 
   if (isPending) {
     return (
-      <div className="p-8 text-center text-gray-500" role="status">
-        読み込み中...
+      <div className="flex min-h-dvh flex-col items-center justify-center gap-4" role="status">
+        <Logo compact className="animate-pulse" />
+        <span className="sr-only">読み込み中...</span>
       </div>
     );
   }
@@ -43,20 +47,22 @@ export function ProtectedRoute() {
     // what is actually happening — claiming "retrying..." between polls is how
     // this screen used to look stuck.
     return (
-      <div className="space-y-3 p-8 text-center text-gray-500" role="alert">
-        <p>
+      <div
+        className="flex min-h-dvh flex-col items-center justify-center gap-4 px-6 text-center"
+        role="alert"
+      >
+        <div className="flex size-11 items-center justify-center rounded-full border border-amber-400/20 bg-amber-400/10 text-amber-300">
+          <WifiOff className="size-5" aria-hidden="true" />
+        </div>
+        <p className="text-sm text-muted-foreground">
           {isFetching
             ? "サーバーに接続できません。再試行しています..."
             : "サーバーに接続できません。"}
         </p>
-        <button
-          type="button"
-          onClick={() => void refetch()}
-          disabled={isFetching}
-          className="rounded bg-gray-800 px-4 py-2 text-sm text-gray-300 hover:bg-gray-700 disabled:opacity-50"
-        >
+        <Button variant="outline" onClick={() => void refetch()} disabled={isFetching}>
+          {isFetching && <Loader2 className="animate-spin" aria-hidden="true" />}
           再試行
-        </button>
+        </Button>
       </div>
     );
   }
@@ -64,19 +70,16 @@ export function ProtectedRoute() {
   if (user === null) return null;
 
   return (
-    <>
-      <Navbar user={user} />
-      <main className="mx-auto max-w-5xl px-4 py-6">
-        <Outlet />
-      </main>
-    </>
+    <AppShell user={user}>
+      <Outlet />
+    </AppShell>
   );
 }
 
 /** Shell for routes rendered without the authenticated chrome. */
 function PublicLayout() {
   return (
-    <main className="mx-auto max-w-5xl px-4 py-6">
+    <main>
       <Outlet />
     </main>
   );

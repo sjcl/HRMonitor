@@ -1,21 +1,145 @@
 @import "tailwindcss";
+@import "tw-animate-css";
+@import "@fontsource-variable/inter";
 
-/* Document-level dark surface.
+/*
+ * Design tokens — "Dark Biometric Telemetry".
  *
- * Components carry their own bg-gray-800/900 cards, but nothing paints the
- * page behind them — that used to live on the Next.js root layout's <body>
- * and was dropped in the Vite migration. Set it here rather than on
- * index.html so the single CSS entry stays the one place the base palette
- * is defined. html is painted too, so overscroll does not flash white. */
+ * Dark only. A zinc-950 page, two surface steps above it (card, elevated) and
+ * hairline white/8 borders, so that the only saturated colour on screen is
+ * the biometric data itself. Heart-rate zones have their own tokens so the
+ * hero card, chart bands, member tiles and badges all agree (lib/zones.ts is
+ * the single place that maps BPM to a zone).
+ *
+ * The names follow shadcn/ui (background, card, popover, primary, muted,
+ * accent, destructive, border, input, ring) so the ui/ primitives read the
+ * same as upstream.
+ */
+@theme {
+  --font-sans:
+    "Inter Variable", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP",
+    "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+  --font-mono:
+    ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
+
+  --color-background: #09090b;
+  --color-foreground: #fafafa;
+
+  /* Surface 1: cards. Surface 2: popovers, menus, dialogs, tooltips. */
+  --color-card: #111113;
+  --color-card-foreground: #fafafa;
+  --color-popover: #18181b;
+  --color-popover-foreground: #fafafa;
+
+  --color-primary: #fafafa;
+  --color-primary-foreground: #09090b;
+  --color-secondary: rgb(255 255 255 / 0.06);
+  --color-secondary-foreground: #e4e4e7;
+  --color-muted: rgb(255 255 255 / 0.04);
+  --color-muted-foreground: #a1a1aa;
+  --color-subtle-foreground: #71717a;
+  --color-accent: rgb(255 255 255 / 0.08);
+  --color-accent-foreground: #fafafa;
+  --color-destructive: #ef4444;
+  --color-destructive-foreground: #fafafa;
+  --color-success: #34d399;
+  --color-warning: #fbbf24;
+
+  --color-border: rgb(255 255 255 / 0.08);
+  --color-input: rgb(255 255 255 / 0.1);
+  --color-ring: rgb(251 113 133 / 0.55);
+
+  /* Brand accent (logo, active nav indicator, live pulse). */
+  --color-brand: #f43f5e;
+
+  /* Heart-rate zones. */
+  --color-zone-rest: #34d399;
+  --color-zone-normal: #fb7185;
+  --color-zone-aerobic: #fbbf24;
+  --color-zone-peak: #ef4444;
+
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+
+  --animate-heartbeat: heartbeat 1.2s ease-in-out infinite;
+  --animate-ping-slow: ping-slow 2s cubic-bezier(0, 0, 0.2, 1) infinite;
+
+  @keyframes heartbeat {
+    0%,
+    100% {
+      transform: scale(1);
+    }
+    15% {
+      transform: scale(1.12);
+    }
+    30% {
+      transform: scale(1);
+    }
+    45% {
+      transform: scale(1.06);
+    }
+  }
+
+  @keyframes ping-slow {
+    75%,
+    100% {
+      transform: scale(2.2);
+      opacity: 0;
+    }
+  }
+}
+
+/* Used by EcgLine via an arbitrary animate-[...] class, so it lives outside
+ * @theme (which only emits keyframes referenced by an --animate-* token). */
+@keyframes ecg-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
 @layer base {
+  * {
+    border-color: var(--color-border);
+  }
+
   html {
     color-scheme: dark;
-    background-color: var(--color-gray-950);
+    background-color: var(--color-background);
+    -webkit-tap-highlight-color: transparent;
   }
 
   body {
     min-height: 100vh;
-    background-color: var(--color-gray-950);
-    color: var(--color-gray-100);
+    min-height: 100dvh;
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background-color: rgb(244 63 94 / 0.35);
+  }
+
+  /* Recharts draws a focus outline around the whole SVG on click. */
+  .recharts-wrapper,
+  .recharts-surface,
+  .recharts-wrapper *:focus {
+    outline: none;
+  }
+}
+
+/* Decorative motion is opt-out for anyone who asked the OS for less of it. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

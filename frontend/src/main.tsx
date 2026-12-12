@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { App } from "./App";
+import { ConfirmDialogProvider } from "./components/confirm-dialog";
+import { Toaster } from "./components/ui/sonner";
 import { TransientError } from "./lib/http";
 import "./index.css";
 
@@ -23,9 +25,12 @@ if (!container) throw new Error("#root is missing from index.html");
 createRoot(container).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <App />
-      </BrowserRouter>
+      <ConfirmDialogProvider>
+        <BrowserRouter>
+          <App />
+        </BrowserRouter>
+        <Toaster />
+      </ConfirmDialogProvider>
     </QueryClientProvider>
   </StrictMode>,
 );

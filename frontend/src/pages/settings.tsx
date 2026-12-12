@@ -1,29 +1,143 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useLocation, useSearchParams } from "react-router";
+import { useState, useEffect, type ReactNode } from "react";
+import { toast } from "sonner";
+import { Eye, EyeOff, KeyRound, Loader2, Radio, UserRound } from "lucide-react";
 import { getSelfUser, updateUser, type HeartRateVisibility } from "../lib/api";
 import { CURRENT_USER_KEY, useCurrentUser } from "../lib/auth";
 import { PulsoidToken } from "../components/pulsoid-token";
 import { IngestTokens } from "../components/ingest-tokens";
 import { TimezoneSelect } from "../components/timezone-select";
-import { useSearchParams } from "react-router";
-import { useState, useEffect } from "react";
+import { PageHeader } from "../components/page";
+import { UserAvatar } from "../components/user-avatar";
+import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "../components/ui/card";
+import { Button } from "../components/ui/button";
+import { Input } from "../components/ui/input";
+import { Label } from "../components/ui/label";
+import { RadioCard, RadioGroup } from "../components/ui/radio-group";
+import { Skeleton } from "../components/ui/skeleton";
+
+const SECTIONS = [
+  { id: "profile", label: "プロフィール・公開範囲", icon: UserRound },
+  { id: "pulsoid", label: "Pulsoid 連携", icon: Radio },
+  { id: "ingest-tokens", label: "Ingest API トークン", icon: KeyRound },
+] as const;
 
 export function SettingsPage() {
   const { data: currentUser } = useCurrentUser();
   const userId = currentUser?.id;
-  const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
   const oauthResult = searchParams.get("pulsoid");
+  const { hash } = useLocation();
 
+  useEffect(() => {
+    document.title = "設定 | HR Monitor";
+  }, []);
+
+  // React Router does not scroll to #fragments; links like
+  // /settings#ingest-tokens (from the onboarding card) rely on this.
+  useEffect(() => {
+    if (!hash) return;
+    const el = document.getElementById(hash.slice(1));
+    if (el) requestAnimationFrame(() => el.scrollIntoView({ behavior: "smooth", block: "start" }));
+  }, [hash]);
+
+  if (!userId) return null;
+
+  return (
+    <div>
+      <PageHeader title="設定" description="プロフィールと心拍データの送信元を管理します" />
+      <div className="grid gap-8 lg:grid-cols-[13rem_1fr]">
+        <nav aria-label="設定の項目" className="hidden lg:block">
+          <ul className="sticky top-20 space-y-0.5">
+            {SECTIONS.map((s) => (
+              <li key={s.id}>
+                <a
+                  href={`#${s.id}`}
+                  className="flex items-center gap-2 rounded-md px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-white/[0.04] hover:text-foreground"
+                >
+                  <s.icon className="size-4" aria-hidden="true" />
+                  {s.label}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </nav>
+
+        <div className="min-w-0 space-y-6">
+          <ProfileSection />
+
+          <SettingsCard
+            id="pulsoid"
+            icon={<Radio />}
+            title="Pulsoid 連携"
+            description="Pulsoid アプリで計測中の心拍数をリアルタイムに受信します。"
+          >
+            <PulsoidToken oauthResult={oauthResult} />
+          </SettingsCard>
+
+          <SettingsCard
+            id="ingest-tokens"
+            icon={<KeyRound />}
+            title="Ingest API トークン"
+            description={
+              <>
+                自前のクライアントから <code className="text-zinc-300">POST /api/ingest/heart-rates</code>{" "}
+                に心拍数を送信するためのトークンです。
+                <code className="text-zinc-300">Authorization: Bearer &lt;token&gt;</code> ヘッダで送信してください。
+              </>
+            }
+          >
+            <IngestTokens />
+          </SettingsCard>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SettingsCard({
+  id,
+  icon,
+  title,
+  description,
+  children,
+  footer,
+}: {
+  id: string;
+  icon: ReactNode;
+  title: string;
+  description?: ReactNode;
+  children: ReactNode;
+  footer?: ReactNode;
+}) {
+  return (
+    <Card id={id} className="scroll-mt-20">
+      <CardHeader className="justify-start gap-3">
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border bg-white/[0.03] text-muted-foreground [&_svg]:size-4">
+          {icon}
+        </span>
+        <div className="min-w-0 flex-1">
+          <CardTitle>{title}</CardTitle>
+          {description && <CardDescription>{description}</CardDescription>}
+        </div>
+      </CardHeader>
+      <CardContent>{children}</CardContent>
+      {footer && <CardFooter className="justify-end">{footer}</CardFooter>}
+    </Card>
+  );
+}
+
+function ProfileSection() {
+  const queryClient = useQueryClient();
   const { data: user } = useQuery({
     queryKey: ["self-user"],
     queryFn: () => getSelfUser(),
-    enabled: !!userId,
   });
 
   const [editName, setEditName] = useState("");
   const [editTimezone, setEditTimezone] = useState("");
-  const [editVisibility, setEditVisibility] =
-    useState<HeartRateVisibility>("group_default");
+  const [editVisibility, setEditVisibility] = useState<HeartRateVisibility>("group_default");
 
   useEffect(() => {
     if (user) {
@@ -42,93 +156,119 @@ export function SettingsPage() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["self-user"] });
       queryClient.invalidateQueries({ queryKey: ["users"] });
-      // The navbar reads the display name from this query.
+      // The top bar reads the display name from this query.
       queryClient.invalidateQueries({ queryKey: CURRENT_USER_KEY });
+      toast.success("プロフィールを保存しました");
     },
+    onError: (e) => toast.error("保存できませんでした", { description: e.message }),
   });
 
   const hasChanges =
-    user &&
+    !!user &&
     (editName !== user.display_name ||
       editTimezone !== user.timezone ||
       editVisibility !== user.heart_rate_visibility);
+  const nameInvalid = !editName.trim() || [...editName.trim()].length > 50;
 
-  if (!userId) return null;
+  const save = () =>
+    updateMutation.mutate({
+      display_name: editName.trim(),
+      timezone: editTimezone,
+      heart_rate_visibility: editVisibility,
+    });
 
   return (
-    <div>
-      <h1 className="text-2xl font-bold mb-6">Settings</h1>
-
-      <section className="mb-8">
-        <h2 className="text-lg font-semibold mb-3">Profile</h2>
-        <div className="flex flex-col gap-3 max-w-md">
-          <div>
-            <label className="block text-sm text-gray-400 mb-1">Name</label>
-            <input
-              type="text"
-              value={editName}
-              onChange={(e) => setEditName(e.target.value)}
-              maxLength={50}
-              className="bg-gray-800 border border-gray-700 rounded px-3 py-2 w-full"
-            />
-          </div>
-          <div>
-            <label className="block text-sm text-gray-400 mb-1">Timezone</label>
-            <TimezoneSelect
-              value={editTimezone}
-              onChange={setEditTimezone}
-              className="w-full"
-            />
-          </div>
-          <div>
-            <label className="block text-sm text-gray-400 mb-1">
-              心拍データの公開範囲
-            </label>
-            <select
-              value={editVisibility}
-              onChange={(e) =>
-                setEditVisibility(e.target.value as HeartRateVisibility)
-              }
-              className="bg-gray-800 border border-gray-700 rounded px-3 py-2 w-full"
-            >
-              <option value="group_default">グループごとの設定に準拠</option>
-              <option value="private">グループごとの設定にかかわらず非公開</option>
-            </select>
-            <p className="text-xs text-gray-500 mt-1">
-              「グループごとの設定に準拠」を選択すると、所属するグループごとの共有設定に従います。「非公開」を選択すると、グループの設定にかかわらず自分だけが閲覧できます。
-            </p>
-          </div>
+    <SettingsCard
+      id="profile"
+      icon={<UserRound />}
+      title="プロフィール・公開範囲"
+      description="表示名・タイムゾーンと、心拍データを誰に見せるかを設定します。"
+      footer={
+        <>
           {hasChanges && (
-            <button
-              onClick={() =>
-                updateMutation.mutate({
-                  display_name: editName.trim(),
-                  timezone: editTimezone,
-                  heart_rate_visibility: editVisibility,
-                })
-              }
-              disabled={
-                updateMutation.isPending ||
-                !editName.trim() ||
-                [...editName.trim()].length > 50
-              }
-              className="bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded text-sm disabled:opacity-50 self-start"
+            <Button
+              variant="ghost"
+              onClick={() => {
+                if (!user) return;
+                setEditName(user.display_name);
+                setEditTimezone(user.timezone);
+                setEditVisibility(user.heart_rate_visibility);
+              }}
             >
-              {updateMutation.isPending ? "Saving..." : "Save"}
-            </button>
+              元に戻す
+            </Button>
           )}
+          <Button onClick={save} disabled={!hasChanges || updateMutation.isPending || nameInvalid}>
+            {updateMutation.isPending && <Loader2 className="animate-spin" aria-hidden="true" />}
+            {updateMutation.isPending ? "保存中..." : "保存"}
+          </Button>
+        </>
+      }
+    >
+      {!user ? (
+        <div className="space-y-4">
+          <Skeleton className="h-9 w-full" />
+          <Skeleton className="h-9 w-full" />
+          <Skeleton className="h-28 w-full" />
         </div>
-      </section>
+      ) : (
+        <form
+          className="grid gap-5"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (hasChanges && !nameInvalid) save();
+          }}
+        >
+          <div className="grid gap-5 sm:grid-cols-2">
+            <div className="grid gap-2">
+              <Label htmlFor="profile-name">表示名</Label>
+              <div className="flex items-center gap-2">
+                <UserAvatar src={user.avatar_url} name={editName || user.display_name} size="md" />
+                <Input
+                  id="profile-name"
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  maxLength={50}
+                  aria-invalid={nameInvalid || undefined}
+                />
+              </div>
+            </div>
+            <div className="grid gap-2">
+              <Label htmlFor="profile-timezone">タイムゾーン</Label>
+              <TimezoneSelect id="profile-timezone" value={editTimezone} onChange={setEditTimezone} />
+            </div>
+          </div>
 
-      <section className="mb-8">
-        <h2 className="text-lg font-semibold mb-3">Pulsoid</h2>
-        <PulsoidToken oauthResult={oauthResult} />
-      </section>
-
-      <section className="mb-8">
-        <h2 className="text-lg font-semibold mb-3">Ingest tokens</h2>
-        <IngestTokens />
-      </section>
-    </div>
+          <fieldset className="grid gap-2">
+            <legend className="mb-2 text-sm font-medium text-secondary-foreground">心拍データの公開範囲</legend>
+            <RadioGroup
+              value={editVisibility}
+              onValueChange={(v) => setEditVisibility(v as HeartRateVisibility)}
+              className="sm:grid-cols-2"
+              aria-label="心拍データの公開範囲"
+            >
+              <RadioCard value="group_default">
+                <span className="flex items-center gap-1.5 text-sm font-medium">
+                  <Eye className="size-4 text-muted-foreground" aria-hidden="true" />
+                  グループごとの設定に従う
+                </span>
+                <span className="mt-1 block text-xs text-muted-foreground">
+                  所属するグループごとの共有設定に従って公開します。
+                </span>
+              </RadioCard>
+              <RadioCard value="private">
+                <span className="flex items-center gap-1.5 text-sm font-medium">
+                  <EyeOff className="size-4 text-muted-foreground" aria-hidden="true" />
+                  非公開
+                </span>
+                <span className="mt-1 block text-xs text-muted-foreground">
+                  グループの設定にかかわらず、自分だけが閲覧できます。
+                </span>
+              </RadioCard>
+            </RadioGroup>
+          </fieldset>
+        </form>
+      )}
+    </SettingsCard>
   );
 }

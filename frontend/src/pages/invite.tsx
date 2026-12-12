@@ -1,9 +1,35 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { useQuery, useMutation } from "@tanstack/react-query";
+import { CircleAlert, Clock, Loader2, Users } from "lucide-react";
 import { useCurrentUser } from "../lib/auth";
 import { getInviteInfo, acceptInvite } from "../lib/groups-api";
 import { ApiError } from "../lib/api";
+import { CenterCard, EcgLine, Logo } from "../components/brand";
+import { Button } from "../components/ui/button";
+import { Switch } from "../components/ui/switch";
+
+function InviteShell({ children }: { children: ReactNode }) {
+  return (
+    <CenterCard>
+      <div className="mb-6 flex justify-center">
+        <Logo />
+      </div>
+      {children}
+    </CenterCard>
+  );
+}
+
+function Loading({ label }: { label: string }) {
+  return (
+    <InviteShell>
+      <div className="flex flex-col items-center gap-3 py-6" role="status">
+        <Loader2 className="size-6 animate-spin text-muted-foreground" aria-hidden="true" />
+        <p className="text-sm text-muted-foreground">{label}</p>
+      </div>
+    </InviteShell>
+  );
+}
 
 export function InvitePage() {
   const { token = "" } = useParams<{ token: string }>();
@@ -32,39 +58,28 @@ export function InvitePage() {
     },
   });
 
-  if (isLoading) {
-    return (
-      <div className="flex items-center justify-center min-h-[60vh]">
-        <p className="text-gray-400">読み込み中...</p>
-      </div>
-    );
-  }
+  if (isLoading) return <Loading label="読み込み中..." />;
 
   // Not logged in: show login prompt
   if (!isLoggedIn) {
     return (
-      <div className="flex flex-col items-center justify-center min-h-[60vh] gap-6">
-        <h1 className="text-2xl font-bold">グループへの招待</h1>
-        <p className="text-gray-400">
-          グループに参加するにはログインが必要です。
-        </p>
-        <a
-          href={`/login?return_to=${encodeURIComponent(`/invite/${token}`)}`}
-          className="bg-[#5865F2] hover:bg-[#4752C4] px-6 py-3 rounded-lg text-white font-medium transition-colors"
-        >
-          ログインして参加する
-        </a>
-      </div>
+      <InviteShell>
+        <div className="text-center">
+          <IconBubble>
+            <Users />
+          </IconBubble>
+          <h1 className="mt-4 text-xl font-semibold">グループへの招待</h1>
+          <p className="mt-1.5 text-sm text-muted-foreground">グループに参加するにはログインが必要です。</p>
+          <EcgLine className="mt-5" />
+          <Button size="lg" asChild className="mt-5 w-full bg-[#5865F2] text-white hover:bg-[#4752C4]">
+            <a href={`/login?return_to=${encodeURIComponent(`/invite/${token}`)}`}>ログインして参加する</a>
+          </Button>
+        </div>
+      </InviteShell>
     );
   }
 
-  if (inviteLoading) {
-    return (
-      <div className="flex items-center justify-center min-h-[60vh]">
-        <p className="text-gray-400">招待情報を読み込み中...</p>
-      </div>
-    );
-  }
+  if (inviteLoading) return <Loading label="招待情報を読み込み中..." />;
 
   // API error
   if (error) {
@@ -78,10 +93,18 @@ export function InvitePage() {
             ? "この招待リンクはあなた宛てではありません。"
             : "招待情報の取得に失敗しました。";
     return (
-      <div className="flex flex-col items-center justify-center min-h-[60vh] gap-4">
-        <h1 className="text-2xl font-bold">招待エラー</h1>
-        <p className="text-gray-400">{message}</p>
-      </div>
+      <InviteShell>
+        <div className="text-center">
+          <IconBubble tone="error">
+            <CircleAlert />
+          </IconBubble>
+          <h1 className="mt-4 text-xl font-semibold">招待エラー</h1>
+          <p className="mt-1.5 text-sm text-muted-foreground">{message}</p>
+          <Button variant="outline" asChild className="mt-6 w-full">
+            <Link to="/me">マイ心拍へ</Link>
+          </Button>
+        </div>
+      </InviteShell>
     );
   }
 
@@ -92,16 +115,18 @@ export function InvitePage() {
   // Already a member
   if (invite.already_member) {
     return (
-      <div className="flex flex-col items-center justify-center min-h-[60vh] gap-4">
-        <h1 className="text-2xl font-bold">{displayName}</h1>
-        <p className="text-gray-400">既にこのグループに参加しています。</p>
-        <Link
-          to={`/groups/${invite.group_id}`}
-          className="bg-blue-600 hover:bg-blue-700 px-6 py-3 rounded-lg font-medium transition-colors"
-        >
-          グループを開く
-        </Link>
-      </div>
+      <InviteShell>
+        <div className="text-center">
+          <IconBubble>
+            <Users />
+          </IconBubble>
+          <h1 className="mt-4 text-xl font-semibold">{displayName}</h1>
+          <p className="mt-1.5 text-sm text-muted-foreground">既にこのグループに参加しています。</p>
+          <Button asChild className="mt-6 w-full">
+            <Link to={`/groups/${invite.group_id}`}>グループを開く</Link>
+          </Button>
+        </div>
+      </InviteShell>
     );
   }
 
@@ -119,44 +144,47 @@ export function InvitePage() {
 
   // Valid invite: show confirmation
   return (
-    <div className="flex flex-col items-center justify-center min-h-[60vh] gap-6">
-      <h1 className="text-2xl font-bold">{displayName}</h1>
-      <p className="text-gray-400">
-        {invite.inviter_name}さんからの招待です。
-      </p>
-      <p className="text-sm text-gray-500">
-        有効期限: {new Date(invite.expires_at * 1000).toLocaleString()}
-      </p>
-
-      <div className="flex items-center gap-3">
-        <span className="text-sm text-gray-400">心拍データを共有する</span>
-        <button
-          type="button"
-          onClick={() => setSharing(!sharing)}
-          aria-pressed={sharing}
-          className={`w-12 h-7 rounded-full transition-colors relative ${
-            sharing ? "bg-blue-600" : "bg-gray-600"
-          }`}
-        >
-          <span
-            className={`absolute top-1 w-5 h-5 rounded-full bg-white transition-transform ${
-              sharing ? "left-6" : "left-1"
-            }`}
-          />
-        </button>
+    <InviteShell>
+      <div className="text-center">
+        <IconBubble>
+          <Users />
+        </IconBubble>
+        <p className="mt-4 text-sm text-muted-foreground">{invite.inviter_name}さんからの招待</p>
+        <h1 className="mt-1 text-xl font-semibold break-words">{displayName}</h1>
+        <p className="mt-2 inline-flex items-center gap-1.5 text-xs text-subtle-foreground tabular-nums">
+          <Clock className="size-3.5" aria-hidden="true" />
+          有効期限: {new Date(invite.expires_at * 1000).toLocaleString("ja-JP")}
+        </p>
       </div>
 
-      {acceptErrorText && (
-        <p className="text-red-400 text-sm">{acceptErrorText}</p>
-      )}
+      <label className="mt-6 flex cursor-pointer items-center justify-between gap-4 rounded-lg border bg-white/[0.02] p-4">
+        <span>
+          <span className="block text-sm font-medium">心拍データを共有する</span>
+          <span className="mt-0.5 block text-xs text-muted-foreground">参加後もグループ設定から変更できます。</span>
+        </span>
+        <Switch checked={sharing} onCheckedChange={setSharing} aria-label="心拍データを共有する" />
+      </label>
 
-      <button
-        onClick={() => acceptMutation.mutate()}
-        disabled={acceptMutation.isPending}
-        className="bg-blue-600 hover:bg-blue-700 px-6 py-3 rounded-lg font-medium transition-colors disabled:opacity-50"
-      >
+      {acceptErrorText && <p className="mt-4 text-center text-sm text-red-400">{acceptErrorText}</p>}
+
+      <Button size="lg" className="mt-6 w-full" onClick={() => acceptMutation.mutate()} disabled={acceptMutation.isPending}>
+        {acceptMutation.isPending && <Loader2 className="animate-spin" aria-hidden="true" />}
         {acceptMutation.isPending ? "参加中..." : "グループに参加する"}
-      </button>
+      </Button>
+    </InviteShell>
+  );
+}
+
+function IconBubble({ children, tone = "default" }: { children: ReactNode; tone?: "default" | "error" }) {
+  return (
+    <div
+      className={
+        tone === "error"
+          ? "mx-auto flex size-12 items-center justify-center rounded-full border border-red-400/20 bg-red-400/10 text-red-300 [&_svg]:size-5"
+          : "mx-auto flex size-12 items-center justify-center rounded-full border border-rose-400/20 bg-rose-400/10 text-rose-300 [&_svg]:size-5"
+      }
+    >
+      {children}
     </div>
   );
 }
