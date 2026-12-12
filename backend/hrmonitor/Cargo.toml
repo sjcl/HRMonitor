@@ -1,0 +1,31 @@
+[package]
+name = "hrmonitor"
+version = "0.1.0"
+edition = "2024"
+
+# Each role is an optional dependency behind a feature of the same name. The
+# default build has every role, which is what `hrmonitor all` needs and what
+# the Docker image ships. A narrower build keeps a role's code out of the
+# binary entirely, e.g.
+#
+#     cargo build --release -p hrmonitor --no-default-features --features ws
+#
+# produces a WebSocket-only binary in which `common` is compiled without
+# `jwt-issue`, so no JWT signing code exists in it (the compile-time
+# guarantee ws-gateway had as its own binary).
+[features]
+default = ["api", "ws", "ingest", "migrate"]
+api = ["dep:api-backend"]
+ws = ["dep:ws-gateway"]
+ingest = ["dep:pulsoid-ingest"]
+migrate = ["dep:migration"]
+
+[dependencies]
+common = { path = "../common", features = ["signal", "telemetry"] }
+api-backend = { path = "../api-backend", optional = true }
+ws-gateway = { path = "../ws-gateway", optional = true }
+pulsoid-ingest = { path = "../pulsoid-ingest", optional = true }
+migration = { path = "../migration", optional = true }
+tokio = { version = "1.51.1", features = ["full"] }
+tokio-util = "0.7.18"
+tracing = "0.1.44"

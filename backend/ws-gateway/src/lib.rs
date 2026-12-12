@@ -1,3 +1,9 @@
+//! WebSocket fan-out (`hrmonitor ws`, or part of `hrmonitor all`).
+//!
+//! A library only: the `hrmonitor` binary owns process-wide setup (logging,
+//! the metrics recorder, the `:9090` admin listener, signal handling) and
+//! calls [`run`].
+
 mod hub;
 mod telemetry;
 mod ws;
@@ -18,7 +24,7 @@ use common::messages::{HeartRateReceived, PermissionChangeEvent, subjects};
 use common::nats_backoff::{INITIAL_BACKOFF, advance_backoff};
 use common::origin::OriginContext;
 use common::redis_keys::{latest_bpm_key, latest_bpm_ttl_secs, serialize_latest_bpm};
-use common::signal::{shutdown_signal, spawn_critical_task};
+use common::signal::spawn_critical_task;
 use common::time::unix_now_secs;
 
 use crate::hub::{ConnectionLimiter, HrHub};
@@ -43,8 +49,10 @@ pub struct WsState {
     pub conn_limiter: Arc<ConnectionLimiter>,
     pub auth_config: AuthConfig,
     /// Verify-only. ws-gateway enables `common`'s `jwt` feature but not
-    /// `jwt-issue`, so no signing key or code that reads one exists in this
-    /// binary at all.
+    /// `jwt-issue`, so this crate cannot read a signing key. A `hrmonitor`
+    /// binary built with only the `ws` feature contains no signing code at
+    /// all; the default all-roles build does, but `hrmonitor ws` never calls
+    /// it.
     pub jwt_verifier: JwtVerifier,
     /// Canonical browser origin (`scheme://host[:port]`) allowed to open
     /// WebSocket connections. Derived from `PUBLIC_ORIGIN` at startup.
@@ -325,11 +333,15 @@ async fn run_nats_subscriber<T, F>(
     }
 }
 
-#[tokio::main]
-async fn main() {
-    common::telemetry::init_tracing("ws_gateway=info");
-    let metrics_handle = common::telemetry::install_metrics_recorder();
+/// Default size of ws-gateway's own pool. Override with
+/// `WS_DB_MAX_CONNECTIONS`.
+pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
 
+/// Serve WebSockets on `:3002` until `shutdown` is cancelled.
+///
+/// Never reads `JWT_PRIVATE_KEY`: only `JWT_PUBLIC_KEYS` (via
+/// `JwtVerifier::from_env`).
+pub async fn run(shutdown: CancellationToken) {
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://hrmonitor:hrmonitor@localhost:5432/hrmonitor".into());
 
@@ -338,7 +350,10 @@ async fn main() {
     let nats_url = std::env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".into());
 
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(common::env::positive_u32_or(
+            "WS_DB_MAX_CONNECTIONS",
+            DEFAULT_DB_MAX_CONNECTIONS,
+        ))
         .connect(&database_url)
         .await
         .expect("Failed to initialize database");
@@ -347,14 +362,6 @@ async fn main() {
     // starting, and the manager reconnects on its own afterwards. The only
     // failure left is a malformed URL.
     let redis_conn = common::redis_conn::connect_lazy(&redis_url).expect("Invalid REDIS_URL");
-
-    let shutdown = CancellationToken::new();
-
-    // Internal-only `/metrics` + `/healthz` on :9090. The public `/healthz` on
-    // :3002 stays as it is for the existing Compose healthcheck.
-    let admin =
-        common::telemetry::serve_admin(metrics_handle, shutdown.clone().cancelled_owned()).await;
-    let admin_task = tokio::spawn(admin);
 
     // Warm latest_bpm cache in the background so axum::serve can start
     // accepting WS upgrades immediately. `SET NX EX` preserves any fresher
@@ -416,17 +423,6 @@ async fn main() {
         max_connections_per_user,
         "Auth config and WS origin allowlist loaded"
     );
-
-    // Detached task: flips the shutdown token when SIGTERM/SIGINT arrives.
-    // Dropped with the tokio runtime at end of main.
-    let _signal_task = tokio::spawn({
-        let token = shutdown.clone();
-        async move {
-            shutdown_signal().await;
-            tracing::info!("Received shutdown signal");
-            token.cancel();
-        }
-    });
 
     let state = Arc::new(WsState {
         db: pool.clone(),
@@ -541,11 +537,5 @@ async fn main() {
         Err(_) => tracing::warn!("NATS flush timed out after 1s on shutdown"),
     }
 
-    // `shutdown` is already cancelled here, so the admin listener is draining.
-    let _ = admin_task.await;
-
     tracing::info!("ws-gateway shut down gracefully");
 }
-
-#[cfg(test)]
-mod tests {}

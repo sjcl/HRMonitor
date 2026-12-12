@@ -6,19 +6,36 @@ Pulsoid WebSocket から心拍数データを収集し、TimescaleDB に保存�
 
 ```
 backend/
+  hrmonitor/          単一バイナリ。サブコマンド all / api / ws / ingest / migrate / gen-keys / gen-jwt-key でロールを選ぶ。
+                      ログ初期化・Prometheus recorder・:9090 管理リスナー・シグナル受信はここだけが行う
+  Dockerfile          全ロール共通イメージ (cargo build -p hrmonitor 1 回、スタブ不要)
   common/             共有 crate (NATS メッセージ型, TokenEncryption, PulsoidOAuthConfig / DiscordOAuthConfig,
                       jwt feature で Claims/JwtVerifier/JwtSigner, web feature で auth/access/error/origin,
                       redis-conn feature で redis_conn (ConnectionManager 構築 — 再接続/タイムアウト設定の一元管理),
                       ingest feature で ingest (心拍書き込みパイプライン: DB → latest_bpm CAS → hr.received),
-                      telemetry feature で telemetry (ログ初期化 LOG_FORMAT=json|pretty, Prometheus recorder, :9090 管理リスナー))
-  api-backend/        Rust (axum + sqlx + Redis + NATS) HTTP API + 認証 — ポート 3001
-  ws-gateway/         Rust (axum ws) WebSocket 配信専用 — ポート 3002
-  pulsoid-ingest/     Pulsoid WS ingest サービス (NATS) + OAuth token 定期リフレッシュ (src/refresher/)
-  migration/          DB マイグレーション runner
+                      telemetry feature で telemetry (ログ初期化 LOG_FORMAT=json|pretty, Prometheus recorder, :9090 管理リスナー),
+                      env (正の整数の環境変数読み取り))
+  api-backend/        [lib] api ロール。Rust (axum + sqlx + Redis + NATS) HTTP API + 認証 — ポート 3001
+  ws-gateway/         [lib] ws ロール。Rust (axum ws) WebSocket 配信専用 — ポート 3002
+  pulsoid-ingest/     [lib] ingest ロール。Pulsoid WS ingest (NATS) + OAuth token 定期リフレッシュ (src/refresher/)
+  migration/          [lib] migrate。DB マイグレーション (migrations/ は crate 相対で sqlx::migrate! が埋め込む)
 frontend/           Vite + React SPA (React Router + TanStack Query + Recharts) — ビルド成果物のみ
-nginx/              nginx (SPA ビルド + 配信 + リバースプロキシ) — ポート 80
+nginx/              nginx (SPA ビルド + 配信 + リバースプロキシ) — ポート 80。上流は templates/upstreams.conf.template
+                    (API_UPSTREAM / WS_UPSTREAM、既定 hrmonitor:3001 / hrmonitor:3002) を公式イメージの envsubst が展開
 docs/               仕様書 (API, アーキテクチャ, スキーマ, エージェントプロンプト)
 ```
+
+## 単一バイナリ hrmonitor
+
+- 各ロール crate は `pub async fn run(shutdown: CancellationToken)` を公開するライブラリ (migration は `run()`)。
+  ロールはログ初期化・メトリクス recorder・管理リスナー・シグナル処理をしない (二重初期化になるため)
+- `hrmonitor all` は api / ws / ingest を `spawn_critical_task` で並列起動し、共通の `CancellationToken` を cancel →
+  全ロールのドレインを待つ → 最後に管理リスナー停止。ロールの起動 panic や早期 return はプロセスごと exit 1
+- ロール間通信は同一プロセスでも NATS のまま。`all` と分割デプロイ (`api` / `ws` / `ingest` を別コンテナ) は同じコードパス
+- DB プールはロールごとに独立: api 5 (`API_DB_MAX_CONNECTIONS`)、ws 10 (`WS_DB_MAX_CONNECTIONS`)、
+  ingest 5 (`INGEST_DB_MAX_CONNECTIONS`) + `2 × REFRESH_CONCURRENCY + 4`
+- Cargo feature `api` / `ws` / `ingest` / `migrate` (既定は全部)。`--no-default-features --features ws` の ws 専用ビルドは
+  `common/jwt-issue` を含まない (CI が `cargo tree` で検査)。既定ビルドの `hrmonitor ws` は実行時に秘密鍵を読まないだけ
 
 ## 技術スタック
 
@@ -51,7 +68,9 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - 起動時に DB から `latest_bpm:*` を `SET NX EX` で warm-up (pulsoid-ingest 書き込みを上書きしない)
 - `/api/ws/me`, `/api/ws/users/{id}`, `/api/ws/groups/{id}` を配信
 - `PUBLIC_ORIGIN` 由来の Origin allowlist (`common::origin`) と `require_auth` (Cookie → JWT ローカル検証) を api-backend と共有
-- `common` の feature は `jwt` のみ有効。`jwt-issue` を付けないので、**秘密鍵を読むコードがこのバイナリには存在しない**
+- `common` の feature は `jwt` のみ有効。`jwt-issue` を付けないので crate として秘密鍵を読めない。
+  `hrmonitor ws` は `JWT_PRIVATE_KEY` 未設定で起動する。**バイナリに署名コードが無いことの保証**は ws 専用ビルド
+  (`cargo build -p hrmonitor --no-default-features --features ws`) でのみ成り立つ (既定ビルドは api ロールを含むため)
 - アクセストークンの `exp` に達したら close code `4401` で切断する (SPA がリフレッシュして再接続)
 
 ### Pulsoid Ingest (pulsoid-ingest)
@@ -94,26 +113,33 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 ## 開発コマンド
 
 ```bash
-# Backend (api-backend)
-cd backend && cargo run -p api-backend
-# DATABASE_URL, REDIS_URL, NATS_URL, PUBLIC_ORIGIN, JWT_*, REFRESH_*, DISCORD_* 環境変数
-# 鍵生成: cargo run -p api-backend -- gen-keys
-# 鍵ローテーション: cargo run -p api-backend -- gen-jwt-key --kid k2
+# 全ロール (api :3001 + ws :3002 + ingest, :9090 /metrics /healthz)
+cd backend && cargo run -p hrmonitor -- all
+# 下の api / ws / ingest の環境変数の和集合
 
-# WS Gateway
-cd backend && cargo run -p ws-gateway
-# DATABASE_URL, REDIS_URL, NATS_URL, PUBLIC_ORIGIN, JWT_ISSUER, JWT_AUDIENCE, JWT_PUBLIC_KEYS 環境変数
-# 任意: WS_MAX_CONNECTIONS_PER_USER (既定 10、正の整数以外は起動時 panic)
+# api ロール (HTTP API + 認証 + 自前クライアント ingest)
+cd backend && cargo run -p hrmonitor -- api
+# DATABASE_URL, REDIS_URL, NATS_URL, PUBLIC_ORIGIN, JWT_*, REFRESH_*, DISCORD_*, PULSOID_*, TOKEN_ENCRYPTION_KEY 環境変数
+# 任意: API_DB_MAX_CONNECTIONS (既定 5)
+# 鍵生成: cargo run -p hrmonitor -- gen-keys
+# 鍵ローテーション: cargo run -p hrmonitor -- gen-jwt-key --kid k2
+
+# ws ロール
+cd backend && cargo run -p hrmonitor -- ws
+# DATABASE_URL, REDIS_URL, NATS_URL, PUBLIC_ORIGIN, JWT_ISSUER, JWT_AUDIENCE, JWT_PUBLIC_KEYS 環境変数 (JWT_PRIVATE_KEY は不要)
+# 任意: WS_MAX_CONNECTIONS_PER_USER (既定 10、正の整数以外は起動時 panic), WS_DB_MAX_CONNECTIONS (既定 10)
 # PUBLIC_ORIGIN は Origin ヘッダ検証と Cookie 属性の決定に使用。未設定なら起動時 panic (fail-closed)
 
-# Pulsoid Ingest (token refresher を含む)
-cd backend && cargo run -p pulsoid-ingest
+# ingest ロール (Pulsoid WS + token refresher + BatchWriter)
+cd backend && cargo run -p hrmonitor -- ingest
 # DATABASE_URL, REDIS_URL, NATS_URL, TOKEN_ENCRYPTION_KEY, PULSOID_CLIENT_ID, PULSOID_CLIENT_SECRET 環境変数
-# 任意: REFRESH_CONCURRENCY (既定 10)
+# 任意: REFRESH_CONCURRENCY (既定 10), INGEST_DB_MAX_CONNECTIONS (既定 5)
 
 # Migration
-cd backend && cargo run -p migration
+cd backend && cargo run -p hrmonitor -- migrate
 # DATABASE_URL 環境変数
+
+# 管理リスナーの bind 先 (同一ホストで複数ロールを別プロセス起動するとき): ADMIN_ADDR=0.0.0.0:9091
 
 # Frontend (Vite dev server。/api は :3001、/api/ws は :3002 へプロキシ)
 cd frontend && npm run dev
@@ -137,8 +163,8 @@ docker compose up --build
 
 ## アーキテクチャ要点
 
-- 可観測性: 3 サービスとも `common::telemetry` でログ初期化 (`LOG_FORMAT=json` で JSON)。`/metrics` と `/healthz` は
-  **内部専用の `:9090`** (Compose は `expose` のみ、nginx はルーティングしない)。api-backend は `X-Request-Id`
+- 可観測性: `hrmonitor` が 1 回だけ `common::telemetry` でログ初期化 (`LOG_FORMAT=json` で JSON)。`/metrics` と `/healthz` は
+  **内部専用の `:9090`** でプロセスに 1 つ (`all` では全ロールのメトリクスが 1 エンドポイントに出る。Compose は `expose` のみ、nginx はルーティングしない)。api-backend は `X-Request-Id`
   (nginx が `$request_id` を付与、無ければ UUID) を span に載せ全ログに付与し、レスポンスにも返す。
   メトリクスのラベル値は固定文字列のみ (ユーザー ID・生パス禁止。route は `MatchedPath`)。一覧は docs/architecture.md「可観測性」
 
@@ -156,7 +182,7 @@ docker compose up --build
   - **認可** (グループ所属・心拍公開範囲) は従来どおりリクエストごとに DB を参照する
   - users (1:N) accounts のリレーション。`accounts (provider, provider_account_id)` で既存ユーザーを引き当てる
   - `sessions` テーブルは未使用のまま残置 (削除は別 PR)
-- Backend, ws-gateway は Docker 内部ネットワーク限定 (expose のみ、ports なし)
+- `hrmonitor` コンテナ (3001 / 3002 / 9090) は Docker 内部ネットワーク限定 (expose のみ、ports なし)
 - nginx が唯一のパブリックエントリポイント (SPA ビルド + 配信 + リバースプロキシ)
   - `add_header` は継承されないため、セキュリティヘッダは `nginx/security-headers.conf` を各 location で include する
 - cloudflared トンネルで nginx を公開
@@ -173,10 +199,11 @@ docker compose up --build
 - 心拍更新フロー: Pulsoid WS / ingest API → `common::ingest` (Redis latest_bpm を「キャッシュより古くなければ」更新 → 更新時のみ NATS publish。
   DB 保存は ingest API では同期、pulsoid-ingest では BatchWriter で最大 5 秒遅延) → ws-gateway broadcast → 購読クライアントにpush
 - 日別統計 (`daily-stats`) は `heart_rate_1m` から計算 (生データと完全一致)。集約のリフレッシュ窓は 25 時間 (ingest API の 24h バックフィルを取りこぼさない)
-- DB マイグレーション: 専用 migration crate (docker-compose で service_completed_successfully 依存)
+- DB マイグレーション: migration crate を `hrmonitor migrate` で実行。Compose の `migration` サービスは `hrmonitor` と同じイメージ
+  (`pull_policy: never`、自前のビルド無し) で、`hrmonitor` は service_completed_successfully で依存
 - 共通 web コード (error / auth / access / origin) は `common` crate の `web` feature 配下。`AppError` / `AuthConfig` / `require_auth` / `AuthContext` / `UserIdParam` / `ensure_can_view_user` / `ensure_active_member` / `OriginContext` を api-backend と ws-gateway が共有利用
-- `common` の feature 分割: `jwt` (検証のみ) と `jwt-issue` (署名)。ws-gateway は前者だけを有効にするため、
-  秘密鍵を扱うコードがバイナリに含まれない (規約ではなくコンパイル時の保証)
+- `common` の feature 分割: `jwt` (検証のみ) と `jwt-issue` (署名)。ws-gateway crate は前者だけを有効にするため、
+  ws 専用ビルドの `hrmonitor` には秘密鍵を扱うコードが含まれない (規約ではなくコンパイル時の保証。CI で検査)
 
 ## 実装状況
 
@@ -189,7 +216,8 @@ docker compose up --build
 - [x] Frontend: 自分のページ (/me) — WS でリアルタイム BPM
 - [x] Frontend: ユーザー詳細ページ (/users/[id]) — グラフ、トークン管理、WS
 - [x] nginx: リバースプロキシ (HTTP API, WebSocket) + 静的ファイル配信
-- [x] Docker: Dockerfile (api-backend/ws-gateway/pulsoid-ingest/migration/nginx), docker-compose.yml, cloudflared, redis (AOF), nats
+- [x] Docker: Dockerfile (backend 1 本 + nginx), docker-compose.yml, cloudflared, redis (AOF), nats
+- [x] 単一バイナリ `hrmonitor` (all / api / ws / ingest / migrate / gen-keys / gen-jwt-key)、ロール crate のライブラリ化、nginx 上流の環境変数化
 - [x] Auth: Discord OAuth (PKCE + nonce 束縛) を Rust に集約
 - [x] Auth: Ed25519 JWT 発行・ローカル検証 (JWK Set 配布、起動時に鍵の整合性を検証)
 - [x] Auth: Redis リフレッシュセッション (回転 / grace / 再利用検知 / レスポンス消失からの復旧)

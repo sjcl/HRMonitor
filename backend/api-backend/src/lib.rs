@@ -1,7 +1,10 @@
-//! HRMonitor HTTP API.
+//! HRMonitor HTTP API (`hrmonitor api`, or part of `hrmonitor all`).
 //!
-//! Exposed as a library as well as a binary so that integration tests can drive
-//! the session-rotation logic against a real Redis without duplicating it.
+//! A library only: the `hrmonitor` binary owns process-wide setup (logging,
+//! the metrics recorder, the `:9090` admin listener, signal handling) and the
+//! `gen-keys` / `gen-jwt-key` subcommands, and calls [`run`]. Integration
+//! tests drive the session-rotation logic against a real Redis through the
+//! same library.
 
 pub mod cache_control;
 pub mod cookies;
@@ -13,7 +16,7 @@ pub mod sessions;
 pub mod telemetry;
 pub mod validation;
 
-use common::signal::{shutdown_signal, spawn_critical_task};
+use common::signal::spawn_critical_task;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
@@ -116,41 +119,11 @@ where
         .with_state(state)
 }
 
-pub async fn run() {
-    // `gen-keys` / `gen-jwt-key` run before any logging or I/O setup so the
-    // output is paste-ready.
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("gen-keys") => return keygen::gen_keys(),
-        Some("gen-jwt-key") => {
-            let kid = args
-                .iter()
-                .position(|a| a == "--kid")
-                .and_then(|i| args.get(i + 1))
-                .cloned()
-                .unwrap_or_else(|| {
-                    eprintln!("usage: api-backend gen-jwt-key --kid <kid>");
-                    std::process::exit(2);
-                });
-            return keygen::gen_jwt_key(&kid);
-        }
-        _ => {}
-    }
-
-    // No `tower_http` here: access logs are nginx's job, and TraceLayer's own
-    // per-request events are DEBUG anyway. The request span that carries
-    // `request_id` is created in `api_backend::telemetry`, so `api_backend=info`
-    // (also what Compose sets in RUST_LOG) is enough for correlation.
-    common::telemetry::init_tracing("api_backend=info");
-    let metrics_handle = common::telemetry::install_metrics_recorder();
-
-    // One token for both listeners: the public API and the internal admin
-    // listener (`/metrics`, `/healthz` on :9090, never routed by nginx).
-    let shutdown = CancellationToken::new();
-    let admin =
-        common::telemetry::serve_admin(metrics_handle, shutdown.clone().cancelled_owned()).await;
-    let admin_task = tokio::spawn(admin);
-
+/// Serve the HTTP API on `:3001` until `shutdown` is cancelled, then drain
+/// in-flight requests and flush NATS.
+///
+/// Reads the signing key (`JWT_PRIVATE_KEY`); `ws_gateway::run` never does.
+pub async fn run(shutdown: CancellationToken) {
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://hrmonitor:hrmonitor@localhost:5432/hrmonitor".into());
 
@@ -395,19 +368,8 @@ pub async fn run() {
     tracing::info!("Server listening on 0.0.0.0:3001");
 
     let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown({
-            let shutdown = shutdown.clone();
-            async move {
-                shutdown_signal().await;
-                tracing::info!("Received shutdown signal");
-                shutdown.cancel();
-            }
-        })
+        .with_graceful_shutdown(shutdown.cancelled_owned())
         .await;
-
-    // Ends the admin listener too; a scrape mid-shutdown just misses.
-    shutdown.cancel();
-    let _ = admin_task.await;
 
     if let Err(e) = serve_result {
         tracing::error!("Server error: {e}");

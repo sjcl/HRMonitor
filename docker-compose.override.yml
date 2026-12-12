@@ -6,12 +6,8 @@ services:
       - "3000:80"
 
   # Plain HTTP on localhost cannot carry __Host- cookies, which require Secure.
-  # Both services refuse this flag unless PUBLIC_ORIGIN is a loopback address,
-  # so it cannot silently weaken a real deployment.
-  backend:
-    environment:
-      - AUTH_INSECURE_DEV_COOKIES=1
-
-  ws-gateway:
+  # The api and ws roles refuse this flag unless PUBLIC_ORIGIN is a loopback
+  # address, so it cannot silently weaken a real deployment.
+  hrmonitor:
     environment:
       - AUTH_INSECURE_DEV_COOKIES=1

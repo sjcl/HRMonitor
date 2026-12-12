@@ -21,6 +21,12 @@ FROM nginx:alpine
 RUN rm /etc/nginx/conf.d/default.conf
 COPY nginx/nginx.conf /etc/nginx/nginx.conf
 COPY nginx/security-headers.conf /etc/nginx/security-headers.conf
+# Upstream addresses, rendered at start into /etc/nginx/conf.d/ by the image's
+# envsubst entrypoint step. The defaults target the single `hrmonitor all`
+# container; set API_UPSTREAM / WS_UPSTREAM to route to split role containers.
+COPY nginx/templates /etc/nginx/templates
+ENV API_UPSTREAM=hrmonitor:3001 \
+    WS_UPSTREAM=hrmonitor:3002
 COPY --from=builder /app/dist /usr/share/nginx/html
 
 HEALTHCHECK --interval=10s --timeout=3s --retries=3 \

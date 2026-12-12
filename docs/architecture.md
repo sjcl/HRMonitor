@@ -15,13 +15,18 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
         ┌──────────────────────┼──────────────────────┐
         ▼                      ▼                      ▼
   /assets/*, /*         /api/auth/*, /api/*      /api/ws/*
-  静的 SPA (dist)       api-backend :3001        ws-gateway :3002
-                               │                      │
-                               ├── TimescaleDB ───────┤
-                               ├── Redis ─────────────┤
-                               └── NATS ──────────────┘
-
-  pulsoid-ingest ──── Pulsoid WebSocket + Pulsoid OAuth token refresh
+  静的 SPA (dist)       API_UPSTREAM             WS_UPSTREAM
+                        (既定 hrmonitor:3001)    (既定 hrmonitor:3002)
+                      ┌────────┴──────────────────────┴───────┐
+                      │ hrmonitor all (1 プロセス)             │
+                      │   api ロール  (api-backend)    :3001   │
+                      │   ws ロール   (ws-gateway)     :3002   │
+                      │   ingest ロール (pulsoid-ingest)       │──── Pulsoid WebSocket / OAuth
+                      │   :9090 /metrics /healthz (全ロール共通)│
+                      └────────┬──────────────────────────────┘
+                               ├── TimescaleDB
+                               ├── Redis
+                               └── NATS (ロール間通信はプロセス内でも NATS 経由)
 ```
 
 ## サービス
@@ -29,15 +34,46 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
 | サービス | 役割 |
 |---|---|
 | `nginx` | SPA のビルドと配信、リバースプロキシ、セキュリティヘッダ |
-| `api-backend` | REST API、Discord OAuth、JWT 発行、リフレッシュセッション管理 |
-| `ws-gateway` | WebSocket 配信専用。HTTP API の再起動で接続が切れないよう分離 |
-| `pulsoid-ingest` | ユーザーごとに Pulsoid WS ワーカーを張り、心拍を DB / Redis / NATS へ。同一プロセスで Pulsoid OAuth トークンを期限前にリフレッシュ (`src/refresher/`) |
-| `migration` | 起動時に一度だけ DB マイグレーションを実行 |
+| `hrmonitor` | バックエンド全ロール (`hrmonitor all`)。下表のロールを 1 プロセスで並列起動 |
+| `migration` | `hrmonitor` と同じイメージで `hrmonitor migrate` を一度だけ実行 |
 | `timescaledb` | 心拍時系列 (hypertable) とユーザー / グループ |
 | `redis` | 最新心拍キャッシュ + リフレッシュセッション (AOF 有効) |
 | `nats` | サービス間メッセージング (Core NATS、JetStream 不使用) |
 
 `nginx` 以外はすべて Docker 内部ネットワークのみ (`expose` のみで `ports` なし)。本番に Node.js プロセスは存在しない — SPA は nginx イメージのビルド段階で生成される。
+
+### ロールと単一バイナリ
+
+バックエンドは単一バイナリ `hrmonitor` (`backend/hrmonitor`) で、サブコマンドで起動するロールを選ぶ。
+各ロールの実装は従来どおり別 crate (ライブラリ) で、モジュール境界は変わらない。
+
+| コマンド | ロール crate | 内容 | ポート |
+|---|---|---|---|
+| `hrmonitor all` | 下 3 つ | api + ws + ingest を 1 プロセスで並列起動 | 3001, 3002, 9090 |
+| `hrmonitor api` | `api-backend` | REST API、Discord OAuth、JWT 発行、リフレッシュセッション、自前クライアント ingest | 3001, 9090 |
+| `hrmonitor ws` | `ws-gateway` | WebSocket 配信専用。`JWT_PRIVATE_KEY` を読まない | 3002, 9090 |
+| `hrmonitor ingest` | `pulsoid-ingest` | Pulsoid WS ワーカー + トークンリフレッシャー + BatchWriter | 9090 |
+| `hrmonitor migrate` | `migration` | マイグレーションを適用して終了 | — |
+| `hrmonitor gen-keys` / `gen-jwt-key --kid <kid>` | `api-backend` | 鍵の生成 (標準出力のみ、リスナーを開かない) | — |
+
+- **プロセス共通の初期化は `hrmonitor` だけが行う**: ログ初期化、Prometheus recorder、`:9090` 管理リスナー、
+  SIGTERM/SIGINT の受信。各ロールは `run(shutdown: CancellationToken)` を公開し、トークンが cancel されたら
+  自分のドレインを終えて return する。`all` でも管理リスナーとトークンはプロセスに 1 つだけ。
+- **ロール間は同一プロセスでも NATS 経由**。`all` と、`api` / `ws` / `ingest` を別コンテナで立てた構成は
+  同じコードパスを通る。分割時は nginx の `API_UPSTREAM` / `WS_UPSTREAM` を向け直すだけで、nginx の設定ファイルは変えない
+  (`nginx/templates/upstreams.conf.template` を公式イメージの envsubst が起動時に展開する)。
+- **終了**: シグナルで共通トークンを cancel → 全ロールのドレイン完了を待つ → 最後に管理リスナーを止める
+  (ドレイン中の scrape にも応答する)。api / ws は数秒以内、ingest は実行中のトークンリフレッシュを待つため最大 ~30 秒。
+  Compose の `stop_grace_period: 45s` はこのため。ingest は先にワーカーを生み得るタスク (NATS 購読・定期 reconcile) を止めてから
+  ワーカーを止める (`all` では他ロールのドレイン中もプロセスが生きているため)。
+- **障害時**: ロールが起動時に panic した (環境変数の欠落など) 場合、またはトークン cancel 前に return した場合はプロセス全体を
+  exit 1 で落とす (`spawn_critical_task`)。`all` が一部のロール欠けのまま動き続けることはない。
+- **DB プールはロールごとに独立**: api 5 (`API_DB_MAX_CONNECTIONS`)、ws 10 (`WS_DB_MAX_CONNECTIONS`)、
+  ingest 5 (`INGEST_DB_MAX_CONNECTIONS`) + リフレッシュ用 `2 × REFRESH_CONCURRENCY + 4`。`all` の既定合計は 44 本で、
+  PostgreSQL 既定の `max_connections` (100) に収まる。互いにプールを食い合わない。
+- **Cargo feature**: `hrmonitor` は `api` / `ws` / `ingest` / `migrate` の feature を持ち、既定は全部入り (Docker イメージもこれ)。
+  `--no-default-features --features ws` でビルドすると `api-backend` がリンクされず `common` も `jwt-issue` 無しでコンパイルされるので、
+  署名コードがバイナリに存在しない (下記「鍵の分離」)。CI がこれを検査する。
 
 ## 認証アーキテクチャ
 
@@ -66,8 +102,12 @@ Cookie は本番で `Secure; HttpOnly; SameSite=Lax; Path=/`、`Domain` なし�
 
 `JWT_PUBLIC_KEYS` は標準の JWK Set (`kty=OKP`, `crv=Ed25519`, `alg=EdDSA`, `use=sig`)。起動時に検証し、`kid` の重複・空文字・秘密要素 `d` の混入をすべて拒否する。
 
-- 秘密鍵 (`JWT_PRIVATE_KEY`) は api-backend のみが持つ。
-- ws-gateway は `common` の `jwt` feature だけを有効にするため、**署名側のコードがバイナリに存在しない**。
+- 秘密鍵 (`JWT_PRIVATE_KEY`) を読むのは api ロールのみ。`hrmonitor ws` は秘密鍵が未設定でも起動する。
+- ws-gateway crate は `common` の `jwt` feature だけを有効にするため、crate として署名コードに依存できない。
+  - 既定の `hrmonitor` バイナリ (全ロール入り) には api ロール経由で署名コードが含まれるので、ws 分離デプロイでの保証は
+    「`hrmonitor ws` は秘密鍵を読まない + 環境変数に渡さない」という実行時の分離になる。
+  - コンパイル時の保証が欲しい場合は `cargo build -p hrmonitor --no-default-features --features ws` で ws 専用バイナリを作る。
+    このバイナリには**署名側のコードが存在しない** (CI で `cargo tree` により検査)。
 - api-backend は起動時に、秘密鍵から導出した公開鍵が `JWT_ACTIVE_KID` の JWK と一致することを確認する。
 
 `kid` はメモリ上の `HashMap` のキーとしてのみ使い、ファイルパス・URL・DB クエリには使わない。
@@ -260,7 +300,7 @@ pulsoid-ingest に同居する (`backend/pulsoid-ingest/src/refresher/`)。以�
   `WorkerManager` を直接呼ぶこともできるが、将来 ingest を複数ノードにシャードしても担当ノードへ届くよう NATS を残している。
 - 失敗時は sticky-error invariant に従い、401 / `invalid_grant` のみ `connection_state = 'error'` (terminal)。
 - ワーカー側の「期限に近いトークンでは接続しない」閾値 (60 秒) はリフレッシュ窓 (300 秒) より小さいことをコンパイル時に検証する。
-- DB プールはワーカー / BatchWriter 用 5 本 + リフレッシュ用 `2 × REFRESH_CONCURRENCY + 4` 本を 1 つのプールで共有。
+- DB プールはワーカー / BatchWriter 用 5 本 (`INGEST_DB_MAX_CONNECTIONS`) + リフレッシュ用 `2 × REFRESH_CONCURRENCY + 4` 本を 1 つのプールで共有。
 - 終了時 (SIGTERM) は新規候補の投入を止め、実行中のリフレッシュを最後まで待つ (Tx B で `pending` にした行を放置しないため)。
   ワーカー停止 + BatchWriter の flush と並行して待つ。Compose の `stop_grace_period: 45s` はこのため。
 
@@ -285,7 +325,8 @@ pulsoid-ingest に同居する (`backend/pulsoid-ingest/src/refresher/`)。以�
 
 ### ログ
 
-- 3 サービス (api-backend / ws-gateway / pulsoid-ingest) は `common::telemetry::init_tracing` で初期化する。
+- ログは `hrmonitor` が起動時に 1 回だけ `common::telemetry::init_tracing` で初期化する (ロールは初期化しない)。
+  `RUST_LOG` 未設定時の既定フィルタは `hrmonitor` と起動したロールの crate (`api_backend` / `ws_gateway` / `pulsoid_ingest`) を `info`。
   `LOG_FORMAT=json` で 1 行 1 JSON (本番のログ収集向け)、未指定または `pretty` で従来の人間向け表示。それ以外の値は起動時 panic。
   フィルタは従来どおり `RUST_LOG` が優先。
 - api-backend はリクエストごとに `http` span (`request_id`, `method`, `route`) を張り、その中のログすべてに `request_id` が付く。
@@ -295,12 +336,13 @@ pulsoid-ingest に同居する (`backend/pulsoid-ingest/src/refresher/`)。以�
 
 ### メトリクス (`/metrics`)
 
-- 各サービスは**内部専用の管理リスナー `:9090`** で `/metrics` (Prometheus text) と `/healthz` を提供する。
+- `hrmonitor` は**内部専用の管理リスナー `:9090`** で `/metrics` (Prometheus text) と `/healthz` を提供する。
+  プロセスに 1 つだけで、`all` では全ロールのメトリクスが 1 つの `/metrics` に出る (下表の「ロール」列は出力元の目安)。
   Compose では `expose` のみ (`ports` なし)、nginx はこのポートにルーティングしないので、公開経路から到達する手段はない。
-  3 サービスとも同じポート・同じパスなので scrape 設定も 1 種類で済む。`ADMIN_ADDR` で bind 先を変更可 (開発時に同一ホストで複数起動する場合)。
+  どのモードでも同じポート・同じパスなので scrape 設定も 1 種類で済む。`ADMIN_ADDR` で bind 先を変更可 (開発時に同一ホストで複数起動する場合)。
 - ラベル値はすべて固定文字列。ユーザー ID・生パス・エラーメッセージはラベルにしない (カーディナリティと情報漏洩の両対策)。
 
-| サービス | メトリクス | 型 | ラベル |
+| ロール | メトリクス | 型 | ラベル |
 |---|---|---|---|
 | api-backend | `http_requests_total` | counter | `method`, `route` (`MatchedPath`、未マッチは `unmatched`), `status` |
 | api-backend | `http_request_duration_seconds` | histogram | `method`, `route` |
@@ -328,8 +370,8 @@ pulsoid-ingest に同居する (`backend/pulsoid-ingest/src/refresher/`)。以�
 
 ### Healthcheck
 
-- api-backend / ws-gateway は従来どおり公開ポートの `/healthz`。pulsoid-ingest には HTTP リスナーが無かったので、
-  `:9090/healthz` を Compose の `healthcheck` に使う。いずれも liveness のみ (依存先の再接続中に unhealthy にしてもリスタートを招くだけ)。
+- Compose の `healthcheck` はどのモードでも `:9090/healthz` (ingest ロールには公開ポートが無いため、全モードで揃えた)。
+  api / ws ロールの `:3001` / `:3002` の `/healthz` も残している。いずれも liveness のみ (依存先の再接続中に unhealthy にしてもリスタートを招くだけ)。
 
 ## キャッシュとセキュリティヘッダ (nginx)
 

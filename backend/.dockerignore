@@ -1,0 +1,4 @@
+# Build context for backend/Dockerfile. Host build output is large and must
+# never leak into the builder stage.
+target
+**/target

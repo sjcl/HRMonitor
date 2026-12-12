@@ -2,6 +2,7 @@
 members = [
     "api-backend",
     "common",
+    "hrmonitor",
     "migration",
     "pulsoid-ingest",
     "ws-gateway"

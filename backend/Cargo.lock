@@ -1264,6 +1264,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "hrmonitor"
+version = "0.1.0"
+dependencies = [
+ "api-backend",
+ "common",
+ "migration",
+ "pulsoid-ingest",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "ws-gateway",
+]
+
+[[package]]
 name = "http"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
