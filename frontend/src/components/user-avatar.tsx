@@ -1,37 +1,77 @@
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { cn } from "@/lib/utils";
+
 const sizeClasses = {
-  sm: "w-6 h-6 text-xs",
-  md: "w-8 h-8 text-sm",
-  lg: "w-10 h-10 text-base",
-  xl: "w-9 h-9 text-sm",
+  xs: "size-5 text-[10px]",
+  sm: "size-6 text-xs",
+  md: "size-8 text-sm",
+  lg: "size-10 text-base",
+  xl: "size-9 text-sm",
+  "2xl": "size-14 text-xl",
 } as const;
 
+export type AvatarSize = keyof typeof sizeClasses;
+
+/**
+ * Discord avatar with an initial as fallback. Radix shows the fallback until
+ * the image loads and keeps it if the image fails (an expired CDN URL), so a
+ * broken-image icon never shows.
+ */
 export function UserAvatar({
   src,
   name,
   size = "sm",
+  className,
 }: {
   src: string | null | undefined;
   name: string;
-  size?: "sm" | "md" | "lg" | "xl";
+  size?: AvatarSize;
+  className?: string;
 }) {
-  const cls = sizeClasses[size];
-
-  if (src) {
-    return (
-      <img
-        src={src}
-        alt={name}
-        className={`${cls} rounded-full object-cover flex-shrink-0`}
-      />
-    );
-  }
-
   const initial = name.charAt(0).toUpperCase() || "?";
   return (
-    <span
-      className={`${cls} rounded-full bg-gray-700 flex items-center justify-center flex-shrink-0 font-medium text-gray-300`}
-    >
-      {initial}
-    </span>
+    <Avatar className={cn(sizeClasses[size], className)}>
+      {src && <AvatarImage src={src} alt={name} />}
+      <AvatarFallback delayMs={src ? 300 : 0}>{initial}</AvatarFallback>
+    </Avatar>
+  );
+}
+
+/** Overlapping avatars, "+N" when there are more than `max`. */
+export function AvatarStack({
+  people,
+  total,
+  max = 4,
+  size = "md",
+}: {
+  people: Array<{ user_id: string; display_name: string; avatar_url: string | null }>;
+  total?: number;
+  max?: number;
+  size?: AvatarSize;
+}) {
+  const shown = people.slice(0, max);
+  const rest = (total ?? people.length) - shown.length;
+  return (
+    <div className="flex items-center -space-x-2">
+      {shown.map((p) => (
+        <UserAvatar
+          key={p.user_id}
+          src={p.avatar_url}
+          name={p.display_name}
+          size={size}
+          className="ring-2 ring-card"
+        />
+      ))}
+      {rest > 0 && (
+        <span
+          className={cn(
+            sizeClasses[size],
+            "relative flex shrink-0 items-center justify-center rounded-full bg-zinc-800 font-medium text-zinc-300 tabular-nums ring-2 ring-card",
+          )}
+        >
+          +{rest}
+        </span>
+      )}
+    </div>
   );
 }

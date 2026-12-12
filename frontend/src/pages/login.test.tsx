@@ -55,7 +55,7 @@ describe("LoginPage", () => {
 
     renderAt("/login");
 
-    expect(await screen.findByRole("button", { name: /Sign in with Discord/ })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /Discord でログイン/ })).toBeInTheDocument();
     expect(assign).not.toHaveBeenCalled();
   });
 

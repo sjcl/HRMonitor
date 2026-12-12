@@ -1,15 +1,35 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useState, type ReactNode } from "react";
+import { Link, useNavigate } from "react-router";
+import { toast } from "sonner";
+import { Check, Copy, Crown, Loader2, Plus, User, Users, ArrowLeft } from "lucide-react";
 import {
   getGroups,
   createGroup,
   createInvite,
   updateMyMembership,
   formatGroupDisplayName,
+  type GroupListItem,
 } from "@/lib/groups-api";
-import { useState, useEffect, useCallback } from "react";
-import { Link } from "react-router";
-import { useNavigate } from "react-router";
-import { UserAvatar } from "@/components/user-avatar";
+import { useCopy } from "@/hooks/use-copy";
+import { cn } from "@/lib/utils";
+import { AvatarStack, UserAvatar } from "@/components/user-avatar";
+import { EmptyState, PageHeader } from "@/components/page";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 
 type ModalStep = null | "choose" | "group" | "personal-pending" | "personal-result";
 
@@ -21,37 +41,28 @@ export function GroupsListView() {
   const [newPolicy, setNewPolicy] = useState("group");
   const [inviteUrl, setInviteUrl] = useState("");
   const [createdGroupId, setCreatedGroupId] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { state: copyState, copy, reset: resetCopy } = useCopy();
 
   const { data: groups, isLoading } = useQuery({
     queryKey: ["groups"],
     queryFn: getGroups,
   });
 
-  const closeModal = useCallback(() => {
+  const closeModal = () => {
     const groupId = createdGroupId;
     setModalStep(null);
     setNewName("");
     setNewPolicy("group");
     setInviteUrl("");
-    setCopied(false);
+    resetCopy();
     setError(null);
     setCreatedGroupId(null);
     if (groupId) {
       queryClient.invalidateQueries({ queryKey: ["groups"] });
       navigate(`/groups/${groupId}`);
     }
-  }, [createdGroupId, queryClient, navigate]);
-
-  useEffect(() => {
-    if (!modalStep) return;
-    const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeModal();
-    };
-    document.addEventListener("keydown", handleEsc);
-    return () => document.removeEventListener("keydown", handleEsc);
-  }, [modalStep, closeModal]);
+  };
 
   const handlePersonal = async () => {
     setModalStep("personal-pending");
@@ -59,10 +70,7 @@ export function GroupsListView() {
     try {
       const group = await createGroup({});
       try {
-        const invite = await createInvite(group.id, {
-          max_uses: 1,
-          expires_in_hours: 24,
-        });
+        const invite = await createInvite(group.id, { max_uses: 1, expires_in_hours: 24 });
         setInviteUrl(`${window.location.origin}/invite/${invite.token}`);
         setCreatedGroupId(group.id);
         setModalStep("personal-result");
@@ -80,15 +88,13 @@ export function GroupsListView() {
 
   const createGroupMutation = useMutation({
     mutationFn: () =>
-      createGroup({
-        name: newName.trim() || undefined,
-        invite_policy: newPolicy,
-      }),
+      createGroup({ name: newName.trim() || undefined, invite_policy: newPolicy }),
     onSuccess: (group) => {
       queryClient.invalidateQueries({ queryKey: ["groups"] });
       setModalStep(null);
       setNewName("");
       setNewPolicy("group");
+      toast.success("グループを作成しました");
       navigate(`/groups/${group.id}`);
     },
   });
@@ -96,308 +102,301 @@ export function GroupsListView() {
   const sharingMutation = useMutation({
     mutationFn: ({ groupId, sharing }: { groupId: string; sharing: boolean }) =>
       updateMyMembership(groupId, sharing),
-    onSuccess: () => {
+    onSuccess: (_d, { sharing }) => {
       queryClient.invalidateQueries({ queryKey: ["groups"] });
+      toast.success(sharing ? "心拍データの共有を開始しました" : "心拍データの共有を停止しました");
     },
+    onError: () => toast.error("共有設定を変更できませんでした"),
   });
 
-  const handleCopy = async () => {
-    await navigator.clipboard.writeText(inviteUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
+  const sections = groups
+    ? [
+        { label: "個人", items: groups.filter((g) => g.member_count === 2) },
+        { label: "グループ", items: groups.filter((g) => g.member_count >= 3) },
+        { label: "空のグループ", items: groups.filter((g) => g.member_count === 1) },
+      ].filter((s) => s.items.length > 0)
+    : [];
 
   return (
-    <div className="mb-8">
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-lg font-semibold">共有一覧</h2>
-        <button
-          onClick={() => setModalStep("choose")}
-          className="bg-blue-600 hover:bg-blue-700 px-3 py-1.5 rounded text-sm"
-        >
-          新しい共有
-        </button>
-      </div>
+    <div>
+      <PageHeader
+        title="共有グループ"
+        description="心拍データを共有している相手とグループ"
+        actions={
+          <Button onClick={() => setModalStep("choose")}>
+            <Plus aria-hidden="true" />
+            新しい共有
+          </Button>
+        }
+      />
 
-      {/* Modal overlay */}
-      {modalStep && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) closeModal();
-          }}
-        >
-          <div className="bg-gray-900 border border-gray-700 rounded-xl p-6 w-full max-w-md mx-4 shadow-2xl">
-            {/* Step: Choose */}
-            {modalStep === "choose" && (
-              <>
-                <h3 className="text-lg font-semibold text-center mb-6">
-                  誰と共有しますか？
-                </h3>
-                {error && (
-                  <p className="text-red-400 text-sm text-center mb-4">{error}</p>
-                )}
-                <div className="grid grid-cols-2 gap-4">
-                  <button
-                    onClick={handlePersonal}
-                    className="flex flex-col items-center gap-3 p-6 bg-gray-800 hover:bg-gray-750 border border-gray-700 hover:border-blue-500 rounded-xl transition-colors"
-                  >
-                    <svg
-                      className="w-12 h-12 text-blue-400"
-                      fill="none"
-                      viewBox="0 0 24 24"
-                      stroke="currentColor"
-                      strokeWidth={1.5}
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        d="M15.75 6a3.75 3.75 0 1 1-7.5 0 3.75 3.75 0 0 1 7.5 0ZM4.501 20.118a7.5 7.5 0 0 1 14.998 0A17.933 17.933 0 0 1 12 21.75c-2.676 0-5.216-.584-7.499-1.632Z"
-                      />
-                    </svg>
-                    <span className="font-medium text-base">個人</span>
-                    <span className="text-xs text-gray-400 text-center">
-                      特定の1人と共有
-                    </span>
-                  </button>
-                  <button
-                    onClick={() => setModalStep("group")}
-                    className="flex flex-col items-center gap-3 p-6 bg-gray-800 hover:bg-gray-750 border border-gray-700 hover:border-blue-500 rounded-xl transition-colors"
-                  >
-                    <svg
-                      className="w-12 h-12 text-blue-400"
-                      fill="none"
-                      viewBox="0 0 24 24"
-                      stroke="currentColor"
-                      strokeWidth={1.5}
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        d="M18 18.72a9.094 9.094 0 0 0 3.741-.479 3 3 0 0 0-4.682-2.72m.94 3.198.001.031c0 .225-.012.447-.037.666A11.944 11.944 0 0 1 12 21c-2.17 0-4.207-.576-5.963-1.584A6.062 6.062 0 0 1 6 18.719m12 0a5.971 5.971 0 0 0-.941-3.197m0 0A5.995 5.995 0 0 0 12 12.75a5.995 5.995 0 0 0-5.058 2.772m0 0a3 3 0 0 0-4.681 2.72 8.986 8.986 0 0 0 3.74.477m.94-3.197a5.971 5.971 0 0 0-.94 3.197M15 6.75a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm6 3a2.25 2.25 0 1 1-4.5 0 2.25 2.25 0 0 1 4.5 0Zm-13.5 0a2.25 2.25 0 1 1-4.5 0 2.25 2.25 0 0 1 4.5 0Z"
-                      />
-                    </svg>
-                    <span className="font-medium text-base">グループ</span>
-                    <span className="text-xs text-gray-400 text-center">
-                      複数人で共有
-                    </span>
-                  </button>
-                </div>
-                <p className="text-xs text-gray-500 text-center mt-4">
-                  後からでも変更できます
-                </p>
-              </>
-            )}
-
-            {/* Step: Personal pending */}
-            {modalStep === "personal-pending" && (
-              <div className="flex flex-col items-center gap-4 py-8">
-                <div className="w-8 h-8 border-2 border-blue-400 border-t-transparent rounded-full animate-spin" />
-                <p className="text-gray-400 text-sm">作成中...</p>
+      <Dialog open={modalStep !== null} onOpenChange={(open) => !open && closeModal()}>
+        <DialogContent>
+          {modalStep === "choose" && (
+            <>
+              <DialogHeader>
+                <DialogTitle>誰と共有しますか？</DialogTitle>
+                <DialogDescription>後からでも変更できます。</DialogDescription>
+              </DialogHeader>
+              {error && <p className="text-sm text-red-400">{error}</p>}
+              <div className="grid grid-cols-2 gap-3">
+                <ChoiceButton
+                  icon={<User />}
+                  title="個人"
+                  description="特定の 1 人と共有"
+                  onClick={handlePersonal}
+                />
+                <ChoiceButton
+                  icon={<Users />}
+                  title="グループ"
+                  description="複数人で共有"
+                  onClick={() => setModalStep("group")}
+                />
               </div>
-            )}
+            </>
+          )}
 
-            {/* Step: Personal result */}
-            {modalStep === "personal-result" && (
-              <>
-                <h3 className="text-lg font-semibold text-center mb-2">
-                  招待リンクを共有してください
-                </h3>
-                <p className="text-sm text-gray-400 text-center mb-4">
-                  このリンクは1回のみ使用可能で、24時間後に期限切れになります。
-                </p>
-                <div className="bg-gray-800 border border-gray-700 rounded-lg p-3 flex items-center gap-2">
-                  <input
-                    type="text"
-                    readOnly
-                    value={inviteUrl}
-                    className="bg-transparent flex-1 text-sm text-gray-200 outline-none min-w-0"
-                  />
-                  <button
-                    onClick={handleCopy}
-                    className="bg-blue-600 hover:bg-blue-700 px-3 py-1.5 rounded text-sm flex-shrink-0"
-                  >
-                    {copied ? "コピー済み" : "コピー"}
-                  </button>
-                </div>
-                <button
-                  onClick={closeModal}
-                  className="mt-4 w-full bg-gray-700 hover:bg-gray-600 py-2 rounded text-sm"
+          {modalStep === "personal-pending" && (
+            <div className="flex flex-col items-center gap-3 py-10" role="status">
+              <DialogTitle className="sr-only">作成中</DialogTitle>
+              <Loader2 className="size-7 animate-spin text-muted-foreground" aria-hidden="true" />
+              <p className="text-sm text-muted-foreground">作成中...</p>
+            </div>
+          )}
+
+          {modalStep === "personal-result" && (
+            <>
+              <DialogHeader>
+                <DialogTitle>招待リンクを共有してください</DialogTitle>
+                <DialogDescription>
+                  このリンクは 1 回のみ使用でき、24 時間後に期限切れになります。
+                </DialogDescription>
+              </DialogHeader>
+              <div className="flex items-center gap-2 rounded-lg border bg-white/[0.03] p-1.5 pl-3">
+                <input
+                  type="text"
+                  readOnly
+                  value={inviteUrl}
+                  aria-label="招待リンク"
+                  onFocus={(e) => e.currentTarget.select()}
+                  className="min-w-0 flex-1 bg-transparent font-mono text-xs text-secondary-foreground outline-none"
+                />
+                <Button size="sm" onClick={() => copy(inviteUrl, "招待リンクをコピーしました")}>
+                  {copyState === "copied" ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+                  {copyState === "copied" ? "コピー済み" : "コピー"}
+                </Button>
+              </div>
+              <DialogFooter>
+                <Button variant="secondary" onClick={closeModal}>
+                  グループを開く
+                </Button>
+              </DialogFooter>
+            </>
+          )}
+
+          {modalStep === "group" && (
+            <form
+              className="grid gap-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                createGroupMutation.mutate();
+              }}
+            >
+              <DialogHeader>
+                <DialogTitle>グループを作成</DialogTitle>
+                <DialogDescription>作成後に招待リンクを発行してメンバーを招待できます。</DialogDescription>
+              </DialogHeader>
+              <div className="grid gap-2">
+                <Label htmlFor="new-group-name">グループ名（任意）</Label>
+                <Input
+                  id="new-group-name"
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  maxLength={50}
+                  placeholder="未設定の場合、メンバー名が表示されます"
+                />
+              </div>
+              <div className="grid gap-2">
+                <Label htmlFor="new-group-policy">招待できる人</Label>
+                <NativeSelect
+                  id="new-group-policy"
+                  value={newPolicy}
+                  onChange={(e) => setNewPolicy(e.target.value)}
                 >
-                  閉じる
-                </button>
-              </>
-            )}
+                  <option value="group">オーナーのみ</option>
+                  <option value="group+">メンバー全員</option>
+                </NativeSelect>
+              </div>
+              {createGroupMutation.isError && (
+                <p className="text-sm text-red-400">作成に失敗しました。もう一度お試しください。</p>
+              )}
+              <DialogFooter>
+                <Button variant="ghost" onClick={() => setModalStep("choose")}>
+                  <ArrowLeft aria-hidden="true" />
+                  戻る
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={createGroupMutation.isPending || [...newName.trim()].length > 50}
+                >
+                  {createGroupMutation.isPending && <Loader2 className="animate-spin" aria-hidden="true" />}
+                  作成
+                </Button>
+              </DialogFooter>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
 
-            {/* Step: Group form */}
-            {modalStep === "group" && (
-              <>
-                <h3 className="text-lg font-semibold mb-4">グループを作成</h3>
-                <div className="flex flex-col gap-3">
-                  <div>
-                    <label className="block text-sm text-gray-400 mb-1">
-                      グループ名（任意）
-                    </label>
-                    <input
-                      type="text"
-                      value={newName}
-                      onChange={(e) => setNewName(e.target.value)}
-                      maxLength={50}
-                      placeholder="未設定の場合、メンバー名が表示されます"
-                      className="bg-gray-800 border border-gray-700 rounded px-3 py-2 w-full text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-sm text-gray-400 mb-1">
-                      招待ポリシー
-                    </label>
-                    <select
-                      value={newPolicy}
-                      onChange={(e) => setNewPolicy(e.target.value)}
-                      className="bg-gray-800 border border-gray-700 rounded px-3 py-2 w-full text-sm"
-                    >
-                      <option value="group">オーナーのみ招待可能</option>
-                      <option value="group+">メンバー全員が招待可能</option>
-                    </select>
-                  </div>
-                  <div className="flex gap-2 mt-1">
-                    <button
-                      onClick={() => createGroupMutation.mutate()}
-                      disabled={
-                        createGroupMutation.isPending ||
-                        [...newName.trim()].length > 50
-                      }
-                      className="bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded text-sm disabled:opacity-50 flex-1"
-                    >
-                      {createGroupMutation.isPending ? "作成中..." : "作成"}
-                    </button>
-                    <button
-                      onClick={() => setModalStep("choose")}
-                      className="bg-gray-700 hover:bg-gray-600 px-4 py-2 rounded text-sm"
-                    >
-                      戻る
-                    </button>
-                  </div>
-                </div>
-              </>
-            )}
-          </div>
+      {isLoading && (
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {Array.from({ length: 3 }, (_, i) => (
+            <Card key={i} className="p-5">
+              <div className="flex items-center gap-3">
+                <Skeleton className="size-9 rounded-full" />
+                <Skeleton className="h-4 w-32" />
+              </div>
+              <Skeleton className="mt-6 h-5 w-full" />
+            </Card>
+          ))}
         </div>
       )}
 
-      {isLoading && <p className="text-gray-400">読み込み中...</p>}
-
       {groups && groups.length === 0 && (
-        <p className="text-gray-400">
-          共有がありません。共有を追加するか、招待リンクから参加してください。
-        </p>
+        <Card>
+          <EmptyState
+            icon={<Users />}
+            title="まだ共有がありません"
+            description="「新しい共有」から招待リンクを作るか、受け取った招待リンクから参加してください。"
+            action={
+              <Button variant="outline" onClick={() => setModalStep("choose")}>
+                <Plus aria-hidden="true" />
+                新しい共有
+              </Button>
+            }
+            className="py-16"
+          />
+        </Card>
       )}
 
-      {groups && groups.length > 0 && (() => {
-        const emptyGroups = groups.filter(g => g.member_count === 1);
-        const personalGroups = groups.filter(g => g.member_count === 2);
-        const groupGroups = groups.filter(g => g.member_count >= 3);
-
-        const renderCard = (group: typeof groups[number]) => (
-          <Link
-            key={group.id}
-            to={`/groups/${group.id}`}
-            className="bg-gray-900 border border-gray-700 rounded-lg p-4 hover:border-gray-500 transition-colors block"
-          >
-            <div className="flex items-center gap-4">
-              <div className="relative w-9 h-9 flex-shrink-0">
-                {group.member_previews.length === 0 ? (
-                  <UserAvatar
-                    src={undefined}
-                    name="?"
-                    size="xl"
-                  />
-                ) : group.member_previews.length === 1 ? (
-                  <UserAvatar
-                    src={group.member_previews[0].avatar_url}
-                    name={group.member_previews[0].display_name}
-                    size="xl"
-                  />
-                ) : (
-                  <>
-                    <div className="absolute top-0 left-0 ring-2 ring-gray-900 rounded-full">
-                      <UserAvatar
-                        src={group.member_previews[0].avatar_url}
-                        name={group.member_previews[0].display_name}
-                        size="sm"
-                      />
-                    </div>
-                    <div className="absolute bottom-0 right-0 ring-2 ring-gray-900 rounded-full">
-                      <UserAvatar
-                        src={group.member_previews[1].avatar_url}
-                        name={group.member_previews[1].display_name}
-                        size="sm"
-                      />
-                    </div>
-                  </>
-                )}
-              </div>
-              <div className="flex-1 min-w-0">
-                <h3 className="font-medium truncate">
-                  {formatGroupDisplayName(group.display_name, group.name, group.member_count)}
-                </h3>
-                {group.member_count !== 2 && (
-                  <p className="text-sm text-gray-400 mt-1">
-                    {group.member_count}人のメンバー ・{" "}
-                    {group.my_role === "owner" ? "オーナー" : "メンバー"} ・{" "}
-                    {group.invite_policy === "group+"
-                      ? "全員招待可"
-                      : "オーナーのみ招待可"}
-                  </p>
-                )}
-              </div>
-              <div className="flex items-center gap-3 flex-shrink-0">
-                <label
-                  className="flex items-center gap-2 text-sm"
-                  onClick={(e) => e.preventDefault()}
-                >
-                  <span className="text-gray-400">共有</span>
-                  <button
-                    onClick={(e) => {
-                      e.preventDefault();
-                      sharingMutation.mutate({
-                        groupId: group.id,
-                        sharing: !group.my_sharing,
-                      });
-                    }}
-                    className={`w-10 h-6 rounded-full transition-colors relative ${
-                      group.my_sharing ? "bg-blue-600" : "bg-gray-600"
-                    }`}
-                  >
-                    <span
-                      className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-transform ${
-                        group.my_sharing ? "left-5" : "left-1"
-                      }`}
-                    />
-                  </button>
-                </label>
-              </div>
-            </div>
-          </Link>
-        );
-
-        const sections = [
-          { label: "個人", items: personalGroups },
-          { label: "グループ", items: groupGroups },
-          { label: "空のグループ", items: emptyGroups },
-        ];
-
-        return sections
-          .filter(s => s.items.length > 0)
-          .map(s => (
-            <div key={s.label} className="mb-6">
-              <h3 className="text-sm font-medium text-gray-400 mb-2">{s.label}</h3>
-              <div className="flex flex-col gap-3">
-                {s.items.map(renderCard)}
-              </div>
-            </div>
-          ));
-      })()}
+      {sections.map((s) => (
+        <section key={s.label} className="mb-8">
+          <h2 className="mb-3 flex items-center gap-2 text-sm font-medium text-muted-foreground">
+            {s.label}
+            <span className="rounded-full bg-white/[0.06] px-1.5 text-xs tabular-nums">{s.items.length}</span>
+          </h2>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {s.items.map((group) => (
+              <GroupCard
+                key={group.id}
+                group={group}
+                onToggleSharing={(sharing) => sharingMutation.mutate({ groupId: group.id, sharing })}
+                toggling={sharingMutation.isPending && sharingMutation.variables?.groupId === group.id}
+              />
+            ))}
+          </div>
+        </section>
+      ))}
     </div>
+  );
+}
+
+function ChoiceButton({
+  icon,
+  title,
+  description,
+  onClick,
+}: {
+  icon: ReactNode;
+  title: string;
+  description: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="group flex flex-col items-center gap-2 rounded-xl border bg-white/[0.02] p-5 text-center transition-colors outline-none hover:border-rose-400/40 hover:bg-rose-400/[0.04] focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <span className="flex size-11 items-center justify-center rounded-full bg-white/[0.05] text-muted-foreground transition-colors group-hover:text-rose-300 [&_svg]:size-5">
+        {icon}
+      </span>
+      <span className="font-medium">{title}</span>
+      <span className="text-xs text-muted-foreground">{description}</span>
+    </button>
+  );
+}
+
+function GroupCard({
+  group,
+  onToggleSharing,
+  toggling,
+}: {
+  group: GroupListItem;
+  onToggleSharing: (sharing: boolean) => void;
+  toggling: boolean;
+}) {
+  const title = formatGroupDisplayName(group.display_name, group.name, group.member_count);
+  const switchId = `share-${group.id}`;
+  return (
+    // The whole card is clickable through the title link's ::after overlay;
+    // the switch sits above it so it is not a control nested in a link.
+    <Card className="group relative flex flex-col gap-4 p-4 transition-colors hover:border-white/15 hover:bg-white/[0.02] has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-ring">
+      <div className="flex items-center gap-3">
+        {group.member_previews.length <= 1 ? (
+          <UserAvatar
+            src={group.member_previews[0]?.avatar_url}
+            name={group.member_previews[0]?.display_name ?? "?"}
+            size="xl"
+          />
+        ) : (
+          <AvatarStack people={group.member_previews} total={group.member_count} max={3} />
+        )}
+        <div className="min-w-0 flex-1">
+          <Link
+            to={`/groups/${group.id}`}
+            className="block truncate font-medium outline-none after:absolute after:inset-0 after:rounded-xl"
+          >
+            {title}
+          </Link>
+          <p className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+            <span className="tabular-nums">{group.member_count}人</span>
+            {group.my_role === "owner" && group.member_count !== 2 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="inline-flex items-center gap-1 text-amber-300/90">
+                  <Crown className="size-3" aria-hidden="true" />
+                  オーナー
+                </span>
+              </>
+            )}
+            {group.member_count >= 3 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{group.invite_policy === "group+" ? "全員招待可" : "オーナーのみ招待可"}</span>
+              </>
+            )}
+          </p>
+        </div>
+      </div>
+      <div className="relative z-10 flex items-center justify-between rounded-lg border bg-white/[0.02] px-3 py-2">
+        <label htmlFor={switchId} className="flex cursor-pointer items-center gap-2 text-sm">
+          <span
+            aria-hidden="true"
+            className={cn("size-1.5 rounded-full", group.my_sharing ? "bg-emerald-400" : "bg-zinc-600")}
+          />
+          <span className={group.my_sharing ? "text-foreground" : "text-muted-foreground"}>
+            {group.my_sharing ? "自分の心拍を共有中" : "自分の心拍は非共有"}
+          </span>
+        </label>
+        <Switch
+          id={switchId}
+          checked={group.my_sharing}
+          disabled={toggling}
+          onCheckedChange={onToggleSharing}
+          aria-label={`${title} で心拍データを共有する`}
+        />
+      </div>
+    </Card>
   );
 }

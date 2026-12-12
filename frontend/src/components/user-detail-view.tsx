@@ -1,13 +1,19 @@
+import { Link } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ApiError, getHeartRateProfile } from "@/lib/api";
+import { AlertTriangle, Lock, Settings } from "lucide-react";
+import { ApiError, getHeartRateProfile, getPulsoidToken, listIngestTokens } from "@/lib/api";
+import { useCurrentUser } from "@/lib/auth";
+import { useUserHeartRateWs } from "@/lib/ws";
+import { useInView } from "@/hooks/use-in-view";
 import { HeartRateChart } from "@/components/heart-rate-chart";
 import { DailyStats } from "@/components/daily-stats";
-import { useUserHeartRateWs, type LatestHeartRate } from "@/lib/ws";
-import { WsStatusBadge } from "@/components/ws-status-badge";
-import { formatStaleAge, isStale } from "@/lib/freshness";
-import { useNow } from "@/hooks/use-now";
-import { UserAvatar } from "@/components/user-avatar";
-import { useInView } from "@/hooks/use-in-view";
+import { LiveHeroCard, LiveHeroSkeleton } from "@/components/live-hero-card";
+import { SetupCard } from "@/components/setup-card";
+import { INGEST_TOKENS_KEY } from "@/components/ingest-tokens";
+import { EmptyState } from "@/components/page";
+import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 
 export function UserDetailView({ userId }: { userId: string }) {
   const { data: user, status, error } = useQuery({
@@ -15,6 +21,8 @@ export function UserDetailView({ userId }: { userId: string }) {
     queryFn: () => getHeartRateProfile(userId),
     retry: false,
   });
+  const { data: currentUser } = useCurrentUser();
+  const isSelf = currentUser?.id === userId;
 
   const { ref: dailyStatsRef, inView: dailyStatsInView } = useInView();
 
@@ -32,81 +40,83 @@ export function UserDetailView({ userId }: { userId: string }) {
     onRevoked: () => queryClient.invalidateQueries({ queryKey: ["heart-rate-profile", userId] }),
   });
 
+  // Data-source status, for the onboarding card on one's own page. Same keys
+  // as the settings page, so the two stay in sync.
+  const { data: pulsoid, isSuccess: pulsoidLoaded } = useQuery({
+    queryKey: ["pulsoid-token"],
+    queryFn: () => getPulsoidToken(),
+    enabled: isSelf,
+    refetchOnWindowFocus: false,
+  });
+  const { data: ingestTokens, isSuccess: tokensLoaded, dataUpdatedAt } = useQuery({
+    queryKey: INGEST_TOKENS_KEY,
+    queryFn: listIngestTokens,
+    enabled: isSelf,
+  });
+  const nowSecs = Math.floor(dataUpdatedAt / 1000);
+  const hasActiveToken = (ingestTokens ?? []).some(
+    (t) => t.expires_at === null || t.expires_at > nowSecs,
+  );
+  const needsSetup =
+    isSelf && pulsoidLoaded && tokensLoaded && pulsoid === null && !hasActiveToken && !latestHr;
+
   if (status === "error") {
     const forbidden = error instanceof ApiError && error.status === 403;
     return (
-      <div>
-        <h1 className="text-2xl font-bold mb-4">
-          {forbidden ? "非公開" : "エラー"}
-        </h1>
-        <p className="text-gray-400">
-          {forbidden
-            ? "このユーザーの心拍データは公開されていません。"
-            : error instanceof Error
-              ? error.message
-              : "ユーザー情報を取得できませんでした。"}
-        </p>
+      <Card>
+        <EmptyState
+          icon={forbidden ? <Lock /> : <AlertTriangle />}
+          tone={forbidden ? "default" : "error"}
+          title={forbidden ? "非公開" : "エラー"}
+          description={
+            forbidden
+              ? "このユーザーの心拍データは公開されていません。"
+              : error instanceof Error
+                ? error.message
+                : "ユーザー情報を取得できませんでした。"
+          }
+          className="py-16"
+        />
+      </Card>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="space-y-4">
+        <LiveHeroSkeleton />
+        <Card className="p-5">
+          <Skeleton className="h-[300px] w-full" />
+        </Card>
       </div>
     );
   }
 
   return (
-    <div>
-      <div className="flex items-center gap-4 mb-6">
-        <UserAvatar src={user?.avatar_url} name={user?.display_name ?? ""} size="lg" />
-        <h1 className="text-2xl font-bold">{user?.display_name ?? "Loading..."}</h1>
-        {latestHr && <LatestReading hr={latestHr} timeZone={user?.timezone} />}
-        {authorized && (
-          <span className="ml-auto">
-            <WsStatusBadge status={wsStatus} />
-          </span>
-        )}
-      </div>
+    <div className="space-y-4">
+      <LiveHeroCard userId={userId} profile={user} latestHr={latestHr} wsStatus={wsStatus} />
 
-      {authorized && (
-        <section className="mb-8">
-          <h2 className="text-lg font-semibold mb-3">Heart Rate</h2>
-          <HeartRateChart userId={userId} latestHr={latestHr} wsReconnectCount={reconnectCount} />
-        </section>
-      )}
+      {needsSetup && <SetupCard />}
 
-      {user && (
-        <section className="mb-8" ref={dailyStatsRef}>
-          <h2 className="text-lg font-semibold mb-3">Daily Statistics</h2>
-          {dailyStatsInView && (
-            <DailyStats userId={userId} timezone={user.timezone} key={user.timezone} />
-          )}
-        </section>
-      )}
+      <HeartRateChart
+        userId={userId}
+        latestHr={latestHr}
+        wsReconnectCount={reconnectCount}
+        emptyAction={
+          isSelf && !needsSetup ? (
+            <Button variant="outline" size="sm" asChild>
+              <Link to="/settings">
+                <Settings aria-hidden="true" />
+                データ送信元の設定
+              </Link>
+            </Button>
+          ) : undefined
+        }
+      />
+
+      <section ref={dailyStatsRef} className="min-h-[200px]">
+        {dailyStatsInView && <DailyStats userId={userId} timezone={user.timezone} key={user.timezone} />}
+      </section>
     </div>
-  );
-}
-
-/**
- * The header's current-BPM readout. Once the reading is
- * 30 s (`STALE_AFTER_SECS`) old it is toned down and labelled with its age, so
- * a value the sensor stopped sending a while ago is not read as live.
- */
-function LatestReading({ hr, timeZone }: { hr: LatestHeartRate; timeZone?: string }) {
-  const now = useNow();
-  const stale = isStale(hr.recorded_at, now);
-  return (
-    <>
-      <span
-        className={`text-3xl font-mono font-bold ${stale ? "text-gray-400" : "text-red-400"}`}
-      >
-        {hr.bpm} BPM
-      </span>
-      <span className="text-sm text-gray-400">
-        {stale
-          ? formatStaleAge(hr.recorded_at, now, timeZone)
-          : new Date(hr.recorded_at * 1000).toLocaleTimeString("ja-JP", {
-              timeZone,
-              hour: "2-digit",
-              minute: "2-digit",
-              second: "2-digit",
-            })}
-      </span>
-    </>
   );
 }

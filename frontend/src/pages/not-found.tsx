@@ -1,13 +1,17 @@
 import { Link } from "react-router";
+import { CenterCard, EcgLine } from "../components/brand";
+import { Button } from "../components/ui/button";
 
 export function NotFoundPage() {
   return (
-    <div className="mx-auto flex min-h-[60vh] max-w-5xl flex-col items-center justify-center gap-4 px-4">
-      <h1 className="text-3xl font-bold">404</h1>
-      <p className="text-gray-400">ページが見つかりません。</p>
-      <Link to="/me" className="text-sm text-blue-400 hover:underline">
-        ホームへ戻る
-      </Link>
-    </div>
+    <CenterCard className="text-center">
+      <p className="text-5xl font-semibold tracking-tighter text-zinc-500 tabular-nums">404</p>
+      <EcgLine className="mt-4 opacity-40 grayscale" />
+      <h1 className="mt-4 text-lg font-semibold">ページが見つかりません</h1>
+      <p className="mt-1 text-sm text-muted-foreground">URL が間違っているか、ページが移動した可能性があります。</p>
+      <Button asChild className="mt-6 w-full">
+        <Link to="/me">マイ心拍へ戻る</Link>
+      </Button>
+    </CenterCard>
   );
 }
