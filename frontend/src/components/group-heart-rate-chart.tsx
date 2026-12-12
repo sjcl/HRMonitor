@@ -17,7 +17,7 @@ import {
 } from "@/lib/groups-api";
 import { type LatestHeartRate } from "@/lib/ws";
 import { useTimeWindow } from "@/hooks/use-time-window";
-import { TimeNav, timeNavKeyProps } from "@/components/charts/time-nav";
+import { TimeNav, useChartNav } from "@/components/charts/time-nav";
 import { cn } from "@/lib/utils";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { UserAvatar } from "@/components/user-avatar";
@@ -90,6 +90,7 @@ export function GroupHeartRateChart({
   }, [liveHrData]);
   const timeWindow = useTimeWindow(latestRecordedAt);
   const { range, setRange, windowEnd, isLive, isRealtime, start, end } = timeWindow;
+  const { containerProps: chartNavProps, panRef: chartPanRef } = useChartNav(timeWindow);
   const [axisMode, setAxisMode] = useState<AxisMode>("auto");
   const [hidden, setHidden] = useState<Set<string>>(() => new Set());
   const useMinuteStats = range.seconds >= 10800;
@@ -326,86 +327,84 @@ export function GroupHeartRateChart({
           </p>
         )}
 
-        <div
-          {...timeNavKeyProps(timeWindow)}
-          className={cn(timeNavKeyProps(timeWindow).className, "relative")}
-          aria-busy={isPlaceholder}
-        >
+        <div {...chartNavProps} aria-busy={isPlaceholder}>
           {isPlaceholder && <ChartLoadingBadge />}
-          {isPending || (isPlaceholder && chartData.length === 0) ? (
-            <ChartSkeleton />
-          ) : chartData.length === 0 ? (
-            <EmptyState
-              icon={<Activity />}
-              title={isLive ? `過去 ${range.label} の心拍データはありません` : "この時間帯の心拍データはありません"}
-              description={
-                isLive ? "共有中のメンバーのデータが届くと、ここに表示されます。" : "← / → で表示する時間を移動できます。"
-              }
-              className="h-[300px]"
-            />
-          ) : (
-            <ResponsiveContainer
-              width="100%"
-              height={300}
-              className={cn("transition-opacity", isPlaceholder && "opacity-50")}
-            >
-              <LineChart data={chartData as Record<string, unknown>[]} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
-                <CartesianGrid {...GRID_PROPS} />
-                {renderZoneBands(yDomain)}
-                <XAxis
-                  dataKey="timestamp"
-                  type="number"
-                  domain={[startMs, endMs]}
-                  allowDataOverflow
-                  ticks={xTicks}
-                  tickFormatter={formatTimestamp}
-                  {...AXIS_PROPS}
-                  minTickGap={24}
-                />
-                <YAxis domain={yDomain} allowDataOverflow {...AXIS_PROPS} width={44} />
-                <Tooltip
-                  cursor={{ stroke: "rgb(255 255 255 / 0.2)", strokeDasharray: "3 3" }}
-                  content={({ active, payload, label }) => {
-                    if (!active || !payload?.length) return null;
-                    const rows = payload
-                      .filter((p) => typeof p.value === "number")
-                      .sort((a, b) => (b.value as number) - (a.value as number));
+          <div ref={chartPanRef}>
+            {isPending || (isPlaceholder && chartData.length === 0) ? (
+              <ChartSkeleton />
+            ) : chartData.length === 0 ? (
+              <EmptyState
+                icon={<Activity />}
+                title={isLive ? `過去 ${range.label} の心拍データはありません` : "この時間帯の心拍データはありません"}
+                description={
+                  isLive ? "共有中のメンバーのデータが届くと、ここに表示されます。" : "← / → またはドラッグで表示する時間を移動できます。"
+                }
+                className="h-[300px]"
+              />
+            ) : (
+              <ResponsiveContainer
+                width="100%"
+                height={300}
+                className={cn("transition-opacity", isPlaceholder && "opacity-50")}
+              >
+                <LineChart data={chartData as Record<string, unknown>[]} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
+                  <CartesianGrid {...GRID_PROPS} />
+                  {renderZoneBands(yDomain)}
+                  <XAxis
+                    dataKey="timestamp"
+                    type="number"
+                    domain={[startMs, endMs]}
+                    allowDataOverflow
+                    ticks={xTicks}
+                    tickFormatter={formatTimestamp}
+                    {...AXIS_PROPS}
+                    minTickGap={24}
+                  />
+                  <YAxis domain={yDomain} allowDataOverflow {...AXIS_PROPS} width={44} />
+                  <Tooltip
+                    cursor={{ stroke: "rgb(255 255 255 / 0.2)", strokeDasharray: "3 3" }}
+                    content={({ active, payload, label }) => {
+                      if (!active || !payload?.length) return null;
+                      const rows = payload
+                        .filter((p) => typeof p.value === "number")
+                        .sort((a, b) => (b.value as number) - (a.value as number));
+                      return (
+                        <TooltipCard title={formatTimestamp(label as number)}>
+                          {rows.map((p) => (
+                            <TooltipRow
+                              key={String(p.dataKey)}
+                              color={p.color}
+                              label={p.name}
+                              value={`${p.value} BPM`}
+                              strong={highlighted === p.dataKey}
+                            />
+                          ))}
+                        </TooltipCard>
+                      );
+                    }}
+                  />
+                  {shownMembers.map((m) => {
+                    const dim = highlighted !== null && highlighted !== m.user_id;
                     return (
-                      <TooltipCard title={formatTimestamp(label as number)}>
-                        {rows.map((p) => (
-                          <TooltipRow
-                            key={String(p.dataKey)}
-                            color={p.color}
-                            label={p.name}
-                            value={`${p.value} BPM`}
-                            strong={highlighted === p.dataKey}
-                          />
-                        ))}
-                      </TooltipCard>
+                      <Line
+                        key={m.user_id}
+                        type="monotone"
+                        dataKey={m.user_id}
+                        name={m.display_name}
+                        stroke={memberColors.get(m.user_id) ?? "#a1a1aa"}
+                        strokeWidth={highlighted === m.user_id ? 2.75 : 1.75}
+                        strokeOpacity={dim ? 0.18 : 1}
+                        dot={false}
+                        activeDot={dim ? false : { r: 3.5, strokeWidth: 0 }}
+                        isAnimationActive={false}
+                        connectNulls={false}
+                      />
                     );
-                  }}
-                />
-                {shownMembers.map((m) => {
-                  const dim = highlighted !== null && highlighted !== m.user_id;
-                  return (
-                    <Line
-                      key={m.user_id}
-                      type="monotone"
-                      dataKey={m.user_id}
-                      name={m.display_name}
-                      stroke={memberColors.get(m.user_id) ?? "#a1a1aa"}
-                      strokeWidth={highlighted === m.user_id ? 2.75 : 1.75}
-                      strokeOpacity={dim ? 0.18 : 1}
-                      dot={false}
-                      activeDot={dim ? false : { r: 3.5, strokeWidth: 0 }}
-                      isAnimationActive={false}
-                      connectNulls={false}
-                    />
-                  );
-                })}
-              </LineChart>
-            </ResponsiveContainer>
-          )}
+                  })}
+                </LineChart>
+              </ResponsiveContainer>
+            )}
+          </div>
         </div>
       </CardContent>
     </Card>

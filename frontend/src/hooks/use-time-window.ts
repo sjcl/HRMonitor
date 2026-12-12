@@ -12,10 +12,25 @@ export function liveSnapSeconds(seconds: number): number {
 }
 
 /**
- * Next right edge after moving a window: `null` (= live) once it reaches now,
- * or lands within `liveSnapSeconds` of it when moving forward.
- * Pure, so the shift / zoom rules can be tested without rendering.
+ * Right edge after moving a window by `delta` seconds (negative = past):
+ * `null` (= live) once it reaches now, or lands within `liveSnapSeconds` of it
+ * when moving forward. Pure, so the shift / drag / zoom rules can be tested
+ * without rendering.
  */
+export function panWindowEnd(
+  current: number | null,
+  delta: number,
+  seconds: number,
+  now: number,
+): number | null {
+  const base = current ?? now;
+  const next = Math.floor(base + delta);
+  if (next >= now) return null;
+  if (delta > 0 && now - next <= liveSnapSeconds(seconds)) return null;
+  return next;
+}
+
+/** `panWindowEnd` by a fraction of the window (the ← / → buttons and keys). */
 export function nextWindowEnd(
   current: number | null,
   seconds: number,
@@ -23,11 +38,7 @@ export function nextWindowEnd(
   fraction: number,
   now: number,
 ): number | null {
-  const base = current ?? now;
-  const next = Math.floor(base + direction * fraction * seconds);
-  if (next >= now) return null;
-  if (direction === 1 && now - next <= liveSnapSeconds(seconds)) return null;
-  return next;
+  return panWindowEnd(current, direction * fraction * seconds, seconds, now);
 }
 
 /**
@@ -77,6 +88,13 @@ export function useTimeWindow(latestRecordedAt?: number, initial: Preset = PRESE
     [range.seconds],
   );
 
+  /** Move by any number of seconds (negative = past); used by drag panning. */
+  const shiftBy = useCallback(
+    (delta: number) =>
+      setWindowEnd((cur) => panWindowEnd(cur, delta, range.seconds, Math.floor(Date.now() / 1000))),
+    [range.seconds],
+  );
+
   const goLive = useCallback(() => setWindowEnd(null), []);
 
   const setRange = useCallback(
@@ -89,7 +107,7 @@ export function useTimeWindow(latestRecordedAt?: number, initial: Preset = PRESE
     [range.seconds],
   );
 
-  return { range, setRange, windowEnd, isLive, isRealtime, start, end, shift, goLive };
+  return { range, setRange, windowEnd, isLive, isRealtime, start, end, shift, shiftBy, goLive };
 }
 
 export type TimeWindow = ReturnType<typeof useTimeWindow>;

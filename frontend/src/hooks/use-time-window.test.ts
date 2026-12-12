@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { nextWindowEnd, zoomWindowEnd } from "./use-time-window";
+import { nextWindowEnd, panWindowEnd, zoomWindowEnd } from "./use-time-window";
 
 const NOW = 100_000;
 
@@ -54,5 +54,17 @@ describe("zoomWindowEnd", () => {
 
   it("returns to live when widening would cross now", () => {
     expect(zoomWindowEnd(NOW - 600, 1800, 21_600, NOW)).toBeNull();
+  });
+});
+
+describe("panWindowEnd", () => {
+  it("moves by an arbitrary number of seconds", () => {
+    expect(panWindowEnd(50_000, -123.7, 3600, NOW)).toBe(49_876);
+    expect(panWindowEnd(null, -900, 3600, NOW)).toBe(NOW - 900);
+  });
+
+  it("snaps a forward drag that ends just short of now to live", () => {
+    expect(panWindowEnd(NOW - 900, 880, 3600, NOW)).toBeNull();
+    expect(panWindowEnd(NOW - 900, 800, 3600, NOW)).toBe(NOW - 100);
   });
 });

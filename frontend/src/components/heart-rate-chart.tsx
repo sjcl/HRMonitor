@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useId, type ReactNode } from "react";
 import { useTimeWindow } from "@/hooks/use-time-window";
-import { TimeNav, timeNavKeyProps } from "@/components/charts/time-nav";
+import { TimeNav, useChartNav } from "@/components/charts/time-nav";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity } from "lucide-react";
 import {
@@ -55,6 +55,7 @@ export function HeartRateChart({
 }) {
   const timeWindow = useTimeWindow(latestHr?.recorded_at);
   const { range, setRange, windowEnd, isLive, isRealtime, start, end } = timeWindow;
+  const { containerProps: chartNavProps, panRef: chartPanRef } = useChartNav(timeWindow);
   const [axisMode, setAxisMode] = useState<AxisMode>("auto");
   const useMinuteStats = range.seconds >= 10800;
   // Part of every query key: "live" is one cache entry that the WebSocket
@@ -191,101 +192,99 @@ export function HeartRateChart({
         <TimeNav window={timeWindow} className="basis-full" />
       </CardHeader>
       <CardContent className="px-2 pt-3 pb-3 sm:px-4">
-        <div
-          {...timeNavKeyProps(timeWindow)}
-          className={cn(timeNavKeyProps(timeWindow).className, "relative")}
-          aria-busy={isPlaceholder}
-        >
+        <div {...chartNavProps} aria-busy={isPlaceholder}>
           {isPlaceholder && <ChartLoadingBadge />}
-          {isPending || (isPlaceholder && chartData.length === 0) ? (
-            <ChartSkeleton />
-          ) : chartData.length === 0 ? (
-            <EmptyState
-              icon={<Activity />}
-              title={isLive ? `過去 ${range.label} の心拍データはありません` : "この時間帯の心拍データはありません"}
-              description={isLive ? "データが届くと、ここに波形が表示されます。" : "← / → で表示する時間を移動できます。"}
-              action={isLive ? emptyAction : undefined}
-              className="h-[300px]"
-            />
-          ) : (
-            <ResponsiveContainer
-              width="100%"
-              height={300}
-              className={cn("transition-opacity", isPlaceholder && "opacity-50")}
-            >
-              <ComposedChart data={chartData as Record<string, unknown>[]} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
-                <AreaGradient id={gradientId} color={LINE} />
-                <CartesianGrid {...GRID_PROPS} />
-                {renderZoneBands(yDomain)}
-                <XAxis
-                  dataKey="timestamp"
-                  type="number"
-                  domain={[startMs, endMs]}
-                  allowDataOverflow
-                  ticks={xTicks}
-                  tickFormatter={formatTimestamp}
-                  {...AXIS_PROPS}
-                  minTickGap={24}
-                />
-                <YAxis domain={yDomain} allowDataOverflow {...AXIS_PROPS} width={44} />
-                <Tooltip
-                  cursor={{ stroke: "rgb(255 255 255 / 0.2)", strokeDasharray: "3 3" }}
-                  content={({ active, payload }) => {
-                    if (!active || !payload?.length) return null;
-                    const d = payload[0]?.payload as Record<string, number> | undefined;
-                    if (!d) return null;
-                    return useMinuteStats ? (
-                      <TooltipCard title={formatTimestamp(d.timestamp)}>
-                        <TooltipRow color={LINE} label="平均" value={`${d.avg_bpm} BPM`} strong />
-                        <TooltipRow label="最小" value={`${d.min_bpm} BPM`} />
-                        <TooltipRow label="最大" value={`${d.max_bpm} BPM`} />
-                        <ZoneRow bpm={d.avg_bpm} />
-                      </TooltipCard>
-                    ) : (
-                      <TooltipCard title={formatTimestamp(d.timestamp)}>
-                        <TooltipRow color={LINE} label="心拍数" value={`${d.bpm} BPM`} strong />
-                        <ZoneRow bpm={d.bpm} />
-                      </TooltipCard>
-                    );
-                  }}
-                />
-                {useMinuteStats ? (
-                  <>
+          <div ref={chartPanRef}>
+            {isPending || (isPlaceholder && chartData.length === 0) ? (
+              <ChartSkeleton />
+            ) : chartData.length === 0 ? (
+              <EmptyState
+                icon={<Activity />}
+                title={isLive ? `過去 ${range.label} の心拍データはありません` : "この時間帯の心拍データはありません"}
+                description={isLive ? "データが届くと、ここに波形が表示されます。" : "← / → またはドラッグで表示する時間を移動できます。"}
+                action={isLive ? emptyAction : undefined}
+                className="h-[300px]"
+              />
+            ) : (
+              <ResponsiveContainer
+                width="100%"
+                height={300}
+                className={cn("transition-opacity", isPlaceholder && "opacity-50")}
+              >
+                <ComposedChart data={chartData as Record<string, unknown>[]} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
+                  <AreaGradient id={gradientId} color={LINE} />
+                  <CartesianGrid {...GRID_PROPS} />
+                  {renderZoneBands(yDomain)}
+                  <XAxis
+                    dataKey="timestamp"
+                    type="number"
+                    domain={[startMs, endMs]}
+                    allowDataOverflow
+                    ticks={xTicks}
+                    tickFormatter={formatTimestamp}
+                    {...AXIS_PROPS}
+                    minTickGap={24}
+                  />
+                  <YAxis domain={yDomain} allowDataOverflow {...AXIS_PROPS} width={44} />
+                  <Tooltip
+                    cursor={{ stroke: "rgb(255 255 255 / 0.2)", strokeDasharray: "3 3" }}
+                    content={({ active, payload }) => {
+                      if (!active || !payload?.length) return null;
+                      const d = payload[0]?.payload as Record<string, number> | undefined;
+                      if (!d) return null;
+                      return useMinuteStats ? (
+                        <TooltipCard title={formatTimestamp(d.timestamp)}>
+                          <TooltipRow color={LINE} label="平均" value={`${d.avg_bpm} BPM`} strong />
+                          <TooltipRow label="最小" value={`${d.min_bpm} BPM`} />
+                          <TooltipRow label="最大" value={`${d.max_bpm} BPM`} />
+                          <ZoneRow bpm={d.avg_bpm} />
+                        </TooltipCard>
+                      ) : (
+                        <TooltipCard title={formatTimestamp(d.timestamp)}>
+                          <TooltipRow color={LINE} label="心拍数" value={`${d.bpm} BPM`} strong />
+                          <ZoneRow bpm={d.bpm} />
+                        </TooltipCard>
+                      );
+                    }}
+                  />
+                  {useMinuteStats ? (
+                    <>
+                      <Area
+                        type="monotone"
+                        dataKey="bpmRange"
+                        fill={LINE}
+                        fillOpacity={0.18}
+                        stroke="none"
+                        isAnimationActive={false}
+                        tooltipType="none"
+                      />
+                      <Line
+                        type="monotone"
+                        dataKey="avg_bpm"
+                        stroke={LINE}
+                        strokeWidth={2}
+                        dot={false}
+                        activeDot={{ r: 4, strokeWidth: 0 }}
+                        isAnimationActive={false}
+                      />
+                    </>
+                  ) : (
                     <Area
                       type="monotone"
-                      dataKey="bpmRange"
-                      fill={LINE}
-                      fillOpacity={0.18}
-                      stroke="none"
-                      isAnimationActive={false}
-                      tooltipType="none"
-                    />
-                    <Line
-                      type="monotone"
-                      dataKey="avg_bpm"
+                      dataKey="bpm"
                       stroke={LINE}
                       strokeWidth={2}
+                      fill={`url(#${gradientId})`}
+                      baseValue={yDomain[0]}
                       dot={false}
-                      activeDot={{ r: 4, strokeWidth: 0 }}
+                      activeDot={{ r: 4, strokeWidth: 0, fill: LINE }}
                       isAnimationActive={false}
                     />
-                  </>
-                ) : (
-                  <Area
-                    type="monotone"
-                    dataKey="bpm"
-                    stroke={LINE}
-                    strokeWidth={2}
-                    fill={`url(#${gradientId})`}
-                    baseValue={yDomain[0]}
-                    dot={false}
-                    activeDot={{ r: 4, strokeWidth: 0, fill: LINE }}
-                    isAnimationActive={false}
-                  />
-                )}
-              </ComposedChart>
-            </ResponsiveContainer>
-          )}
+                  )}
+                </ComposedChart>
+              </ResponsiveContainer>
+            )}
+          </div>
         </div>
       </CardContent>
     </Card>

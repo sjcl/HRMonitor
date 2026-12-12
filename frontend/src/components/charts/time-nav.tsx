@@ -1,4 +1,4 @@
-import type { KeyboardEvent } from "react";
+import { useRef, type KeyboardEvent, type PointerEvent } from "react";
 import { ChevronLeft, ChevronRight, Radio } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { formatWindowLabel } from "@/components/charts/chart-kit";
@@ -50,16 +50,73 @@ export function TimeNav({ window: w, className }: { window: TimeWindow; classNam
   );
 }
 
+/** Pixels the pointer must travel before a press becomes a drag (a plain
+ *  click or a tiny wobble keeps Recharts' tooltip behaviour). */
+export const DRAG_THRESHOLD_PX = 5;
+
 /**
- * Props for the plot container: focusable, ← / → move the window (Shift for
- * a whole window). Keys only — no drag — so Recharts' hover tooltip is
- * left alone.
+ * Horizontal space the plot itself takes inside the chart container: the
+ * Y axis (44 px) and the chart margins (left -12, right 8) are not part of
+ * the time axis, so a drag across them maps to no time.
  */
-export function timeNavKeyProps(w: TimeWindow) {
-  return {
+export const PLOT_INSET_PX = 40;
+
+/**
+ * Seconds a drag of `dx` pixels moves the window. Dragging the trace to the
+ * right reveals the past, as on a map: positive `dx` → negative delta.
+ */
+export function dragDeltaSeconds(dx: number, plotWidth: number, seconds: number): number {
+  if (plotWidth <= 0) return 0;
+  return (-dx / plotWidth) * seconds;
+}
+
+/**
+ * Clamp a drag so the window's right edge cannot pass now: `forwardSeconds`
+ * is how far the window can still move forward (0 while live).
+ */
+export function clampDragPx(dx: number, forwardSeconds: number, plotWidth: number, seconds: number): number {
+  const maxLeft = forwardSeconds > 0 ? (forwardSeconds / seconds) * plotWidth : 0;
+  return dx < -maxLeft ? 0 - maxLeft : dx;
+}
+
+type DragState = {
+  pointerId: number;
+  x0: number;
+  dx: number;
+  active: boolean;
+  plotWidth: number;
+  forwardSeconds: number;
+};
+
+/**
+ * Props for the plot container plus a ref for the element that slides.
+ *
+ * - Focusable; ← / → move the window (Shift for a whole window).
+ * - Horizontal drag pans: the plot slides with the pointer (a CSS transform,
+ *   no React re-render per move) and, on release, the window moves by the
+ *   matching time. The query's `placeholderData` keeps the old trace on
+ *   screen at its new position while the new window loads, so the drop
+ *   is seamless. `touch-action: pan-y` leaves vertical page scrolling to
+ *   the browser on touch screens.
+ */
+export function useChartNav(w: TimeWindow, plotInset = PLOT_INSET_PX) {
+  const panRef = useRef<HTMLDivElement>(null);
+  const drag = useRef<DragState | null>(null);
+
+  const end = (el: HTMLElement, commit: boolean) => {
+    const d = drag.current;
+    drag.current = null;
+    if (panRef.current) panRef.current.style.transform = "";
+    delete el.dataset.dragging;
+    if (!d?.active || !commit) return;
+    const delta = dragDeltaSeconds(d.dx, d.plotWidth, w.range.seconds);
+    if (Math.abs(delta) >= 1) w.shiftBy(delta);
+  };
+
+  const containerProps = {
     tabIndex: 0,
     role: "group",
-    "aria-label": "心拍グラフ。左右の矢印キーで表示する時間を移動",
+    "aria-label": "心拍グラフ。左右の矢印キーまたはドラッグで表示する時間を移動",
     onKeyDown: (e: KeyboardEvent) => {
       if (e.key === "ArrowLeft") {
         e.preventDefault();
@@ -69,7 +126,43 @@ export function timeNavKeyProps(w: TimeWindow) {
         w.shift(1, e.shiftKey ? 1 : 0.5);
       }
     },
-    className:
-      "rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
+    onPointerDown: (e: PointerEvent<HTMLElement>) => {
+      if (e.button !== 0 || drag.current) return;
+      drag.current = {
+        pointerId: e.pointerId,
+        x0: e.clientX,
+        dx: 0,
+        active: false,
+        plotWidth: e.currentTarget.clientWidth - plotInset,
+        forwardSeconds: w.isLive ? 0 : Date.now() / 1000 - w.end,
+      };
+    },
+    onPointerMove: (e: PointerEvent<HTMLElement>) => {
+      const d = drag.current;
+      if (!d || e.pointerId !== d.pointerId || d.plotWidth <= 0) return;
+      const raw = e.clientX - d.x0;
+      if (!d.active) {
+        if (Math.abs(raw) < DRAG_THRESHOLD_PX) return;
+        d.active = true;
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        e.currentTarget.dataset.dragging = "";
+      }
+      d.dx = clampDragPx(raw, d.forwardSeconds, d.plotWidth, w.range.seconds);
+      if (panRef.current) panRef.current.style.transform = `translateX(${d.dx}px)`;
+    },
+    onPointerUp: (e: PointerEvent<HTMLElement>) => {
+      if (drag.current?.pointerId === e.pointerId) end(e.currentTarget, true);
+    },
+    onPointerCancel: (e: PointerEvent<HTMLElement>) => {
+      if (drag.current?.pointerId === e.pointerId) end(e.currentTarget, false);
+    },
+    className: cn(
+      "relative cursor-grab touch-pan-y overflow-hidden rounded-lg outline-none select-none",
+      "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card",
+      // Hide the hover tooltip while the trace is being dragged.
+      "data-[dragging]:cursor-grabbing [&[data-dragging]_.recharts-tooltip-wrapper]:invisible! [&[data-dragging]_.recharts-tooltip-cursor]:invisible [&[data-dragging]_.recharts-active-dot]:invisible",
+    ),
   };
+
+  return { containerProps, panRef };
 }
