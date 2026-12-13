@@ -6,5 +6,10 @@
 -- Only invalidated buckets are recomputed: with no duplicates this is a no-op
 -- (milliseconds). Compressed aggregate chunks are handled by TimescaleDB.
 -- Separate file because refresh_continuous_aggregate cannot run inside a
--- transaction block.
+-- transaction block. Keep this file to the single CALL: sqlx sends a
+-- no-transaction file as one query string, and Postgres runs several
+-- statements in one string as an implicit transaction, so adding e.g. a
+-- `SET` before the CALL makes it fail with exactly that error. No SET is
+-- needed anyway: the refresh is not subject to TimescaleDB's
+-- max_tuples_decompressed_per_dml_transaction (verified with the limit at 10).
 CALL refresh_continuous_aggregate('heart_rate_1m', NULL, now() - INTERVAL '1 minute');
