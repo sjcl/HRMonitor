@@ -43,7 +43,8 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - Rust (edition 2024), axum 0.8, tokio, sqlx (PostgreSQL), async-nats, redis
 - DB: TimescaleDB (PostgreSQL)、マイグレーションは専用 migration crate が実行
 - Redis: latest heart rate キャッシュ (`latest_bpm:{user_id}`) + リフレッシュセッション (`auth:session:v1:{sid}`)
-- heart_rate_records は TimescaleDB hypertable (recorded_at でパーティション、1 日 chunk)。7 日経過した chunk は
+- heart_rate_records は TimescaleDB hypertable (recorded_at でパーティション、1 日 chunk)。`(user_id, recorded_at)` は UNIQUE
+  (`idx_hr_user_time`) で、書き込みは `common::ingest` の冪等 upsert (バッチ内の同じ秒は最後の 1 件、同値の再送は no-op)。7 日経過した chunk は
   columnstore 圧縮 (segmentby `user_id`, orderby `recorded_at DESC`)。直近 1 週間は非圧縮のまま。
   連続集約 `heart_rate_1m` も同様に 7 日経過で圧縮 (segmentby `user_id`, orderby `bucket DESC`)
 - Redis 接続は `common::redis_conn` の `ConnectionManager` (自動再接続)。**Redis 再起動でサービスの再起動は不要**。
