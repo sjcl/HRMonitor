@@ -6,6 +6,13 @@
 //! for U updating users and C sockets. Here an update reaches exactly the
 //! sockets watching that user, and updates for nobody-watched users stop at a
 //! map lookup.
+//!
+//! The hub also tells the NATS side which users are watched: every time a
+//! user's channel is created (`0 → 1` watchers) or removed (`1 → 0`), the
+//! user id is sent to the optional watch notifier. The receiver
+//! ([`crate::hr_subscriptions`]) subscribes to `hr.received.<user_id>` only
+//! for watched users, so updates for everyone else never leave the NATS
+//! server.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -13,7 +20,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 
 use futures_util::Stream;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
@@ -32,6 +39,12 @@ type Channels = HashMap<String, broadcast::Sender<HeartRateReceived>>;
 pub struct HrHub {
     channels: RwLock<Channels>,
     capacity: usize,
+    /// Receives a user id after each change to whether that user is watched.
+    /// An edge notification only: the receiver must re-read the state with
+    /// [`HrHub::is_watched`], never infer it from the event. Sent while the
+    /// write lock is held, so the last event for a user always follows the
+    /// last change to it.
+    watch_notifier: Option<mpsc::UnboundedSender<String>>,
 }
 
 impl Default for HrHub {
@@ -45,6 +58,34 @@ impl HrHub {
         Self {
             channels: RwLock::new(HashMap::new()),
             capacity,
+            watch_notifier: None,
+        }
+    }
+
+    /// A hub that reports every watched / unwatched transition to `notifier`.
+    ///
+    /// Unbounded on purpose: the sends happen in [`UserSubscription`]'s
+    /// synchronous `Drop` and under the map's lock, where waiting is not an
+    /// option. Growth is bounded by socket churn, which the per-user
+    /// connection cap already limits, and the receiver only does a map lookup
+    /// per event.
+    pub fn with_watch_notifier(notifier: mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            watch_notifier: Some(notifier),
+            ..Self::default()
+        }
+    }
+
+    /// Whether at least one [`UserSubscription`] for `user_id` exists (or is
+    /// being dropped right now, in which case a notification follows).
+    pub fn is_watched(&self, user_id: &str) -> bool {
+        read(&self.channels).contains_key(user_id)
+    }
+
+    fn notify_watch_changed(&self, user_id: &str) {
+        if let Some(tx) = &self.watch_notifier {
+            // Err only if the receiver is gone (shutdown); nothing to tell.
+            let _ = tx.send(user_id.to_owned());
         }
     }
 
@@ -60,6 +101,7 @@ impl HrHub {
                     let (tx, rx) = broadcast::channel(self.capacity);
                     channels.insert(user_id.to_owned(), tx);
                     report_watched_users(&channels);
+                    self.notify_watch_changed(user_id);
                     rx
                 }
             }
@@ -99,6 +141,7 @@ impl HrHub {
         {
             channels.remove(user_id);
             report_watched_users(&channels);
+            self.notify_watch_changed(user_id);
         }
     }
 
@@ -343,6 +386,46 @@ mod tests {
         assert_eq!(hub.watched_users(), 1);
         drop(map);
         assert_eq!(hub.watched_users(), 0);
+    }
+
+    fn drain(rx: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(id) = rx.try_recv() {
+            out.push(id);
+        }
+        out
+    }
+
+    #[test]
+    fn watch_notifier_fires_on_first_subscribe_and_last_drop_only() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let hub = Arc::new(HrHub::with_watch_notifier(tx));
+
+        let s1 = hub.subscribe("a");
+        assert_eq!(drain(&mut rx), ["a"]);
+        assert!(hub.is_watched("a"));
+
+        let s2 = hub.subscribe("a");
+        drop(s1);
+        assert!(drain(&mut rx).is_empty(), "1 → 2 → 1 is not a transition");
+
+        drop(s2);
+        assert_eq!(drain(&mut rx), ["a"]);
+        assert!(!hub.is_watched("a"));
+        assert!(!hub.is_watched("never"));
+    }
+
+    #[test]
+    fn rapid_resubscribe_leaves_a_watched_state_to_reconcile_to() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let hub = Arc::new(HrHub::with_watch_notifier(tx));
+
+        // 0 → 1 → 0 → 1 before the receiver looks: three edges, and the
+        // level it reads for every one of them is the final "watched".
+        drop(hub.subscribe("a"));
+        let _s = hub.subscribe("a");
+        assert_eq!(drain(&mut rx), ["a", "a", "a"]);
+        assert!(hub.is_watched("a"));
     }
 
     #[test]

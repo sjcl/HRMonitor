@@ -1,11 +1,49 @@
 use serde::{Deserialize, Serialize};
 
 pub mod subjects {
-    pub const HR_RECEIVED: &str = "hr.received";
+    /// Prefix of the per-user heart-rate subjects. Never published or
+    /// subscribed to bare: use [`hr_received_for`].
+    pub const HR_RECEIVED_PREFIX: &str = "hr.received";
     pub const CONNECTION_CHANGED: &str = "pulsoid.connection.changed";
     /// api-backend → ws-gateway: something that decides who may watch whose
     /// heart rate has changed. A hint only — ws-gateway re-reads the DB.
     pub const PERM_CHANGED: &str = "perm.changed";
+
+    /// `hr.received.<user_id>`: one subject per user, so ws-gateway subscribes
+    /// only to the users some socket is watching and the NATS server drops
+    /// everyone else's updates instead of delivering them to be discarded.
+    ///
+    /// Errors if `user_id` is not a single valid subject token (see
+    /// [`is_valid_token`]): a `.` would publish into another user's subject
+    /// hierarchy and `*` / `>` would turn a subscription into a wildcard.
+    pub fn hr_received_for(user_id: &str) -> Result<String, InvalidSubjectToken> {
+        if !is_valid_token(user_id) {
+            return Err(InvalidSubjectToken);
+        }
+        Ok(format!("{HR_RECEIVED_PREFIX}.{user_id}"))
+    }
+
+    /// Whether `token` can stand as one NATS subject token: non-empty, no
+    /// `.` (separator), no `*` / `>` (wildcards), no whitespace or control
+    /// characters (the protocol splits on whitespace).
+    pub fn is_valid_token(token: &str) -> bool {
+        !token.is_empty()
+            && !token
+                .chars()
+                .any(|c| matches!(c, '.' | '*' | '>') || c.is_whitespace() || c.is_control())
+    }
+
+    /// A string that cannot be used as a NATS subject token.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct InvalidSubjectToken;
+
+    impl std::fmt::Display for InvalidSubjectToken {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("not a valid NATS subject token")
+        }
+    }
+
+    impl std::error::Error for InvalidSubjectToken {}
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -60,6 +98,40 @@ impl PermissionChangeEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hr_received_subject_is_per_user() {
+        assert_eq!(
+            subjects::hr_received_for("6f1c2a9e-1b2c-4d5e-8f90-123456789abc").unwrap(),
+            "hr.received.6f1c2a9e-1b2c-4d5e-8f90-123456789abc"
+        );
+    }
+
+    #[test]
+    fn hr_received_subject_rejects_tokens_that_would_escape_or_widen_it() {
+        for bad in [
+            "",
+            "a.b",
+            ".",
+            "*",
+            ">",
+            "a*",
+            "a>",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "a\rb",
+            "a\u{0}b",
+            "a\u{3000}b",
+        ] {
+            assert_eq!(
+                subjects::hr_received_for(bad),
+                Err(subjects::InvalidSubjectToken),
+                "{bad:?}"
+            );
+        }
+        assert!(subjects::is_valid_token("user_1-A"));
+    }
 
     #[test]
     fn permission_change_event_wire_format_is_tagged_by_kind() {
