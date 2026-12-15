@@ -273,12 +273,12 @@ async fn serve(roles: &[Role]) -> ExitCode {
 /// exactly that for the Pulsoid `wss://` connection (`reqwest` and `redis`
 /// also fall back to the default when one is set).
 ///
-/// `ring` because it is in the tree of every build that uses TLS, including
-/// the ws-only one, which has no `aws-lc-rs`. Installing fails only if a
-/// provider is already set, which leaves a usable default either way.
+/// `aws-lc-rs` because it offers post-quantum key exchange (X25519MLKEM768);
+/// rustls deprecated its `ring` provider for lacking it. Installing fails only
+/// if a provider is already set, which leaves a usable default either way.
 fn install_crypto_provider() {
     #[cfg(any(feature = "api", feature = "ws", feature = "ingest"))]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 #[cfg(test)]
@@ -291,9 +291,15 @@ mod tests {
         install_crypto_provider();
         // Called twice (e.g. by another test) must not panic either.
         install_crypto_provider();
-        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
-        // What tokio-tungstenite does for wss:// — panicked without a default.
-        let _ = rustls::ClientConfig::builder();
+        // tokio-tungstenite's wss:// path builds its ClientConfig from the
+        // process default and panicked when none was installed: check that
+        // one is set and usable with rustls' default protocol versions.
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("a process-default crypto provider")
+            .clone();
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("default provider supports the default protocol versions");
     }
 
     fn parse(args: &[&str]) -> Result<Command, String> {
