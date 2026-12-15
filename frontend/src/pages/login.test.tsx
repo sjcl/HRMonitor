@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { __resetRefreshStateForTests } from "../lib/http";
+import { __resetHttpStateForTests } from "../lib/http";
 import { LoginPage } from "./login";
 
 function res(status: number, body: unknown = {}, ok = status >= 200 && status < 300) {
@@ -12,7 +12,7 @@ function res(status: number, body: unknown = {}, ok = status >= 200 && status < 
 let assign: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
-  __resetRefreshStateForTests();
+  __resetHttpStateForTests();
   assign = vi.fn();
   Object.defineProperty(window, "location", {
     configurable: true,

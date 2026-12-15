@@ -1,39 +1,42 @@
 import { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
-import { ensureFreshToken, redirectToLogin } from "./http";
+import { checkSession, redirectToLogin } from "./http";
 
 /**
- * Close code the gateway sends when the access token backing this socket has
- * expired. Distinct from 1001 (server shutting down) so the client knows to
- * refresh before reconnecting rather than simply backing off.
+ * Close code the gateway sends when the session behind this socket ended:
+ * logged out here or on another device, or past its 30-day expiry. The
+ * reconnect path checks the session first, finds it gone, and goes to /login
+ * — so this never turns into a reconnect loop.
  */
-export const CLOSE_TOKEN_EXPIRED = 4401;
+export const CLOSE_SESSION_ENDED = 4401;
+
+/**
+ * Close code (1013 Try Again Later) the gateway sends when it could not
+ * verify the session for a while (session store unreachable). Says nothing
+ * about the session; reconnect with backoff.
+ */
+export const CLOSE_TRY_AGAIN_LATER = 1013;
 
 /**
  * Close code the gateway sends when the viewer lost permission to see this
  * user or group (visibility set to private, sharing turned off, left or
- * deleted group). Refreshing the token cannot bring access back, and the
- * upgrade would only be refused again, so the client stops reconnecting.
+ * deleted group). Logging in again cannot bring access back, and the upgrade
+ * would only be refused again, so the client stops reconnecting.
  */
 export const CLOSE_PERMISSION_REVOKED = 4403;
 
 export type CloseAction =
-  /** Reconnect promptly: a fresh token is all that is needed. */
-  | "reconnect-now"
-  /** Reconnect with the usual exponential backoff. */
+  /**
+   * Reconnect with the usual exponential backoff. Every attempt checks the
+   * session over HTTP first, so an ended session (4401) lands on /login and
+   * an outage (1013, 503) keeps backing off — neither can spin.
+   */
   | "reconnect"
   /** Do not reconnect for this path. */
   | "stop";
 
 /** What to do after the socket closed with `code`. */
 export function closeAction(code: number): CloseAction {
-  switch (code) {
-    case CLOSE_TOKEN_EXPIRED:
-      return "reconnect-now";
-    case CLOSE_PERMISSION_REVOKED:
-      return "stop";
-    default:
-      return "reconnect";
-  }
+  return code === CLOSE_PERMISSION_REVOKED ? "stop" : "reconnect";
 }
 
 export interface LatestHeartRate {
@@ -58,29 +61,6 @@ type ServerMessage = SnapshotMessage | UpdateMessage;
 function buildWsUrl(path: string): string {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${location.host}${path}`;
-}
-
-type SessionStatus = "authenticated" | "unauthenticated" | "error";
-
-/**
- * Make sure the access token is valid before opening a socket.
- *
- * A WebSocket upgrade rejected with 401 gives the browser nothing to inspect —
- * `onerror` fires with no status and no body — so an expired token would look
- * exactly like an unreachable server and be retried forever. Checking over
- * plain HTTP first turns that into a decision we can act on.
- */
-async function checkSession(): Promise<SessionStatus> {
-  const result = await ensureFreshToken();
-  switch (result.status) {
-    case "refreshed":
-      return "authenticated";
-    case "unauthenticated":
-      return "unauthenticated";
-    default:
-      // Backend trouble, not a logout: back off and retry.
-      return "error";
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -194,13 +174,18 @@ function useWsConnection({
         reconnectTimerRef.current = null;
       }
 
+      // A refused upgrade gives the browser nothing to inspect — `onerror`
+      // fires with no status — so an ended session would look exactly like
+      // an unreachable server and be retried forever. Asking over plain HTTP
+      // first turns that into a decision.
       const sessionStatus = await checkSession();
       if (cancelled) return;
       if (sessionStatus === "unauthenticated") {
         redirectToLogin();
         return;
       }
-      if (sessionStatus === "error") {
+      if (sessionStatus === "unavailable") {
+        // Backend trouble, not a logout: back off and retry.
         scheduleReconnect();
         return;
       }
@@ -235,20 +220,11 @@ function useWsConnection({
       ws.onclose = (event) => {
         if (ws !== wsRef.current) return;
         wsRef.current = null;
-        switch (closeAction(event.code)) {
-          case "stop":
-            // Access is gone for this path. A new path (e.g. navigating to
-            // another user) re-runs this effect and connects afresh.
-            if (!cancelled) onRevokedRef.current?.();
-            return;
-          case "reconnect-now":
-            // Expected every 30 minutes. `connect()` refreshes before
-            // reconnecting, and the backoff is reset so the gap is
-            // imperceptible.
-            backoffRef.current = INITIAL_BACKOFF_MS;
-            break;
-          case "reconnect":
-            break;
+        if (closeAction(event.code) === "stop") {
+          // Access is gone for this path. A new path (e.g. navigating to
+          // another user) re-runs this effect and connects afresh.
+          if (!cancelled) onRevokedRef.current?.();
+          return;
         }
         scheduleReconnect();
       };
