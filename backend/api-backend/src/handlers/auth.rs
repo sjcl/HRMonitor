@@ -5,7 +5,7 @@
 //! session up in Redis and never writes.
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Extension, Json, http::HeaderValue};
 use base64::Engine;
@@ -41,6 +41,21 @@ fn no_store(resp: &mut Response) {
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp.headers_mut()
         .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+}
+
+/// Ask the browser to drop its HTTP cache for this origin.
+///
+/// Finalized heart-rate history is kept in the browser's private cache for an
+/// hour (`cache_control::finalized_json`). `Vary: Cookie` already keeps it from
+/// the next login, but on a shared machine it should not stay on disk either.
+/// Only `"cache"`: `"cookies"` would also wipe cookies of other tabs' newer
+/// logins, and the cookies we own are cleared explicitly. Honored only over
+/// HTTPS (a secure context), which is how the site is served.
+fn clear_site_cache(resp: &mut Response) {
+    resp.headers_mut().insert(
+        HeaderName::from_static("clear-site-data"),
+        HeaderValue::from_static("\"cache\""),
+    );
 }
 
 fn append_cookie(resp: &mut Response, value: HeaderValue) {
@@ -468,6 +483,7 @@ pub async fn logout<S: AuthContext>(State(state): State<Arc<S>>, headers: Header
 
     let mut resp = StatusCode::NO_CONTENT.into_response();
     clear_all_cookies(&mut resp, cfg);
+    clear_site_cache(&mut resp);
     no_store(&mut resp);
     resp
 }
@@ -493,6 +509,7 @@ pub async fn logout_all<S: AuthContext>(
             tracing::info!(user_id = %session.user_id, count, "Logged out everywhere");
             let mut resp = StatusCode::NO_CONTENT.into_response();
             clear_all_cookies(&mut resp, cfg);
+            clear_site_cache(&mut resp);
             no_store(&mut resp);
             resp
         }

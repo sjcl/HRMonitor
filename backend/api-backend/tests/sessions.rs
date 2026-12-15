@@ -148,6 +148,7 @@ fn post_req(path: &str, token: Option<&str>) -> Request<Body> {
 struct Resp {
     status: StatusCode,
     set_cookies: Vec<String>,
+    clear_site_data: Option<String>,
     body: String,
 }
 
@@ -160,6 +161,10 @@ async fn send(app: &Router, req: Request<Body>) -> Resp {
         .iter()
         .map(|v| v.to_str().unwrap().to_string())
         .collect();
+    let clear_site_data = resp
+        .headers()
+        .get("clear-site-data")
+        .map(|v| v.to_str().unwrap().to_string());
     let body = String::from_utf8(
         resp.into_body()
             .collect()
@@ -172,6 +177,7 @@ async fn send(app: &Router, req: Request<Body>) -> Resp {
     Resp {
         status,
         set_cookies,
+        clear_site_data,
         body,
     }
 }
@@ -792,6 +798,8 @@ async fn logout_ends_this_session_only_and_is_idempotent() {
     assert_eq!(out.status, 204);
     assert!(out.clears(COOKIE));
     assert!(out.clears("__Host-hrmonitor_refresh"));
+    // Cached finalized history must not outlive the login on this browser.
+    assert_eq!(out.clear_site_data.as_deref(), Some("\"cache\""));
 
     // The same token is refused from now on...
     assert_eq!(
@@ -848,6 +856,7 @@ async fn logout_all_ends_every_session_of_the_caller_only() {
     let out = send(&app, post_req("/api/auth/logout-all", Some(&here.token))).await;
     assert_eq!(out.status, 204);
     assert!(out.clears(COOKIE));
+    assert_eq!(out.clear_site_data.as_deref(), Some("\"cache\""));
 
     for t in [&here.token, &elsewhere.token] {
         assert_eq!(
@@ -923,6 +932,10 @@ async fn an_unreachable_store_is_503_never_401_and_keeps_cookies() {
     // A logout that could not revoke anything must not look like one.
     let out = send(&app, post_req("/api/auth/logout", Some(&s.token))).await;
     assert_eq!(out.status, 503);
+    assert_eq!(
+        out.clear_site_data, None,
+        "a failed logout must not wipe the cache"
+    );
     assert!(!out.touches(COOKIE), "{:?}", out.set_cookies);
     let out_all = send(&app, post_req("/api/auth/logout-all", Some(&s.token))).await;
     assert_eq!(out_all.status, 503);

@@ -52,6 +52,11 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - NATS publish 専用: `pulsoid.connection.changed` (OAuth callback / manual token PUT/DELETE 時)、
   `perm.changed` (公開範囲・グループ所属/共有・グループ削除の DB コミット後、100ms タイムアウトの fire-and-forget)、
   `hr.received.<user_id>` (`POST /api/ingest/heart-rates` 経由、`common::ingest` が publish)
+- **確定済み過去データのキャッシュ**: by-date / minute-stats by-date / daily-stats / minute-stats は範囲の終端が
+  `now - FINALIZED_AFTER_SECS` (24h バックフィル上限 + 10 分) より前のときだけ `cache_control::finalized_json` で
+  `private, max-age=3600` + `ETag` (304) + `Vary: Cookie`。それ以外は `no_store` ミドルウェア (ハンドラが `Cache-Control` を付けた応答は上書きしない)。
+  日付系はタイムゾーンを引かず「翌日 0 時 UTC + 14h」で判定。nginx の `/api/` は上流が `Cache-Control` を返さないときだけ `no-store` を補う。
+  logout / logout-all の 204 は `Clear-Site-Data: "cache"`
 - **自前クライアント ingest**: `POST /api/ingest/heart-rates` は `Authorization: Bearer hrm_...` のみで認証 (Cookie を読まない)。
   そのため Origin 検証の外に置く。`compose_app` が browser_routes (Origin 検証) と ingest_routes (Bearer + 16 KiB 上限 + no-store)
   に別々にガードを付けてから merge する。トークンは `ingest_tokens` テーブルに SHA-256 のみ保存、1 ユーザー有効 10 本まで
