@@ -102,6 +102,8 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
 - `Max-Age` は `expires_at - now`。セッションより長く Cookie が残ることはない。
 - トークンはログ・トレース・メトリクス・エラーメッセージに出さない。`SessionId` (ハッシュ) の `Debug` も伏せ字にしてある。
 - 旧リフレッシュ Cookie (`__Host-hrmonitor_refresh`) は読まない。ログイン・ログアウト・`/api/auth/session` の応答で削除する。
+- セッション Cookie を削除するのは logout / logout-all の 204 だけ。`/api/auth/session` を含む受動的な 401 では消さない。
+  複数タブで、古いセッションに対する遅れた 401 が、別タブのログインで入ったばかりの新しい Cookie を消してしまうためである。
 
 開発時は `__Host-` が平文 HTTP で使えないため別名 (`hrmonitor_session_dev` など) に切り替わるが、これは明示的な `AUTH_INSECURE_DEV_COOKIES=1` と、`PUBLIC_ORIGIN` がループバックであることの両方を満たす場合に限られる。それ以外では起動を拒否する。ビルドプロファイル (debug/release) では判定しない — Dockerfile は開発用 compose でも `--release` でビルドするためである。
 
@@ -117,6 +119,10 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
 - **作成** (`CREATE_SCRIPT`): 同じハッシュが既にあれば作らない (衝突時は新しいトークンで 1 回だけやり直す)。HASH を書いて `EXPIREAT`、
   索引から期限切れを `ZREMRANGEBYSCORE -inf now` で掃除してから `ZADD`、索引の `EXPIREAT` を最大 score に合わせる。
   索引は書き込みのたびに掃除され、最後のセッションが切れた時点で索引キーごと消えるので、期限切れエントリが溜まらない。
+  さらに有効なセッションが `MAX_SESSIONS_PER_USER` (30) を超えたら、score の小さい順 (= ログインが古い順) に超過分を
+  `DEL` + `ZREM` し、まとめて `PUBLISH` する (その端末の WebSocket も 4401 で閉じる)。同じ秒に作られたセッションは score が並ぶが、
+  候補を 1 件多く取り新しいセッション自身は飛ばすので、作ったばかりのセッションが追い出されることはない。
+  これで索引の大きさ、つまり全失効の Lua ループと Pub/Sub ペイロードは常に 30 件以内に収まる。
 - **失効** (`REVOKE_SCRIPT`): HASH から `user_id` を読み、`DEL` + 索引から `ZREM` + 掃除 + `PUBLISH`。冪等 (既に無ければ何もしない)。
 - **全失効** (`REVOKE_ALL_SCRIPT`): 索引の全 member の HASH を `DEL`、索引を `DEL`、1 件以上あれば `PUBLISH`。
 
@@ -177,6 +183,8 @@ Discord のアクセストークンは `identify` 呼び出し後に破棄し、
   ハッシュが一致しないので、他人のセッションを消すことはできない。
 - `POST /api/auth/logout-all`: 認証必須。現在のユーザーの全セッション (自分を含む) を `REVOKE_ALL_SCRIPT` で削除し、そのユーザーの全 WebSocket を切る。
   他ユーザーの索引には触れない。設定画面に確認ダイアログ付きのボタンがある (端末一覧 UI は持たない)。
+  このブラウザのセッションが既に切れていると認証ミドルウェアが 401 を返し、**何も失効しない**。SPA はこれを成功扱いせず、
+  「完了していない」旨をログイン画面に表示し、再ログイン後に設定画面へ戻す。
 - どちらも Redis の失敗時は **503 を返し、セッション Cookie を残す**。成功したように見せると、Cookie だけ消えてセッションが最大 30 日残るためである。
 
 ### 障害時の挙動

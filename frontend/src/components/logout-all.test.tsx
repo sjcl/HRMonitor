@@ -71,6 +71,27 @@ describe("LogoutAll", () => {
     expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/auth/logout-all"]);
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: "POST" });
     expect(assign.mock.calls[0][0]).toMatch(/^\/login/);
+    expect(assign.mock.calls[0][0]).not.toContain("error=");
+  });
+
+  it("asks for a fresh login, saying nothing was logged out, on 401", async () => {
+    fetchMock.mockResolvedValue(res(401));
+    renderIt();
+    fireEvent.click(openButton());
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(
+      Array.from(dialog.querySelectorAll("button")).find(
+        (b) => b.textContent === "すべての端末からログアウト",
+      )!,
+    );
+
+    await waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+    const url = new URL(assign.mock.calls[0][0], "http://localhost");
+    expect(url.pathname).toBe("/login");
+    // Not the plain post-logout redirect: the login page must say it failed,
+    // and bring the user back to settings to try again.
+    expect(url.searchParams.get("error")).toBe("logout_all_incomplete");
+    expect(url.searchParams.get("return_to")).toBe("/settings");
   });
 
   it("stays put when the server could not end the sessions", async () => {

@@ -19,7 +19,9 @@ use axum::{Extension, Router, middleware};
 use common::auth::{AuthConfig, AuthContext, AuthenticatedUser};
 use common::origin::OriginContext;
 use common::redis_keys::{session_key, user_sessions_key};
-use common::session::{self, REVOCATION_CHANNEL, SESSION_TTL_SECS, SessionRevoked};
+use common::session::{
+    self, MAX_SESSIONS_PER_USER, REVOCATION_CHANNEL, SESSION_TTL_SECS, SessionRevoked,
+};
 use common::time::unix_now_secs;
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
@@ -287,8 +289,9 @@ async fn tokens_are_unique() {
         assert!(tokens.insert(s.token));
         assert!(ids.insert(s.session.id.as_str().to_string()));
     }
+    // Far past the cap, so only the newest are still indexed.
     let n: u64 = r.zcard(user_sessions_key(&u)).await.unwrap();
-    assert_eq!(n, 200);
+    assert_eq!(n as usize, MAX_SESSIONS_PER_USER);
     session::revoke_all(&mut r, &u).await.unwrap();
 }
 
@@ -611,6 +614,88 @@ async fn revocations_are_published_with_the_ids_they_ended() {
     assert_eq!(ev.sessions, vec![b.session.id.as_str().to_string()]);
 }
 
+#[tokio::test]
+async fn a_login_past_the_cap_ends_the_oldest_sessions() {
+    let Some(url) = redis_url() else { return };
+    let mut r = manager(&url).await;
+    let mut sub = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_async_pubsub()
+        .await
+        .unwrap();
+    sub.subscribe(REVOCATION_CHANNEL).await.unwrap();
+    let mut events = sub.into_on_message();
+
+    let u = user();
+    let base = unix_now_secs();
+    let mut created = Vec::new();
+    // One second apart, so "oldest" is well defined.
+    for i in 0..(MAX_SESSIONS_PER_USER as i64 + 3) {
+        created.push(session::create(&mut r, &u, base + i).await.unwrap());
+    }
+    let now = base + MAX_SESSIONS_PER_USER as i64 + 3;
+
+    let idx: u64 = r.zcard(user_sessions_key(&u)).await.unwrap();
+    assert_eq!(idx as usize, MAX_SESSIONS_PER_USER);
+    let (evicted, kept) = created.split_at(3);
+    for s in evicted {
+        assert!(
+            session::lookup(&mut r, &s.session.id, now)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    for s in kept {
+        assert!(
+            session::lookup(&mut r, &s.session.id, now)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    // Each eviction is announced, so the evicted devices' sockets close too.
+    let mut announced = Vec::new();
+    while announced.len() < 3 {
+        let msg = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let ev: SessionRevoked = serde_json::from_slice(msg.get_payload_bytes()).unwrap();
+        if ev.user_id == u {
+            announced.extend(ev.sessions);
+        }
+    }
+    let expected: Vec<String> = evicted
+        .iter()
+        .map(|s| s.session.id.as_str().to_string())
+        .collect();
+    assert_eq!(announced, expected);
+}
+
+#[tokio::test]
+async fn the_cap_never_evicts_the_login_that_triggered_it() {
+    let Some(url) = redis_url() else { return };
+    let mut r = manager(&url).await;
+    let u = user();
+    // All in the same second: equal scores, so the index orders them by id,
+    // and the new session may well sort first.
+    let now = unix_now_secs();
+    for _ in 0..(MAX_SESSIONS_PER_USER + 10) {
+        let s = session::create(&mut r, &u, now).await.unwrap();
+        assert!(
+            session::lookup(&mut r, &s.session.id, now)
+                .await
+                .unwrap()
+                .is_some(),
+            "a fresh login was evicted by its own cap check"
+        );
+    }
+    let idx: u64 = r.zcard(user_sessions_key(&u)).await.unwrap();
+    assert_eq!(idx as usize, MAX_SESSIONS_PER_USER);
+}
+
 // ---------------------------------------------------------------------------
 // HTTP
 // ---------------------------------------------------------------------------
@@ -646,7 +731,7 @@ async fn protected_routes_need_a_live_session() {
 }
 
 #[tokio::test]
-async fn session_probe_reports_validity_and_clears_dead_cookies() {
+async fn session_probe_reports_validity_and_never_clears_the_session_cookie() {
     let Some(url) = redis_url() else { return };
     let mut r = manager(&url).await;
     let app = app(r.clone());
@@ -664,7 +749,10 @@ async fn session_probe_reports_validity_and_clears_dead_cookies() {
     let (unknown, _) = session::generate_token();
     let gone = send(&app, get_req("/api/auth/session", Some(&unknown))).await;
     assert_eq!(gone.status, 401);
-    assert!(gone.clears(COOKIE));
+    // A late 401 from one tab must not wipe a session another tab has just
+    // logged in with: the browser applies Set-Cookie to the jar, whichever
+    // token the request carried.
+    assert!(!gone.touches(COOKIE));
     assert!(gone.clears("__Host-hrmonitor_refresh"));
 }
 

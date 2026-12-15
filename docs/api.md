@@ -27,7 +27,7 @@ Discord の認可画面へリダイレクトする。
 
 Discord からのコールバック。`code` と `state` を受け取る。`state` は 1 回限り消費され、`__Host-hrmonitor_oauth` Cookie の nonce と照合される。
 
-成功時は**新しい**セッショントークンを発行して `__Host-hrmonitor_session` Cookie (Max-Age = 30 日の残り) に載せ、旧リフレッシュ Cookie (`__Host-hrmonitor_refresh`) を削除し、リクエストに既存のセッション Cookie があればそのセッションを失効させてから `return_to` へ **302**。失敗時は `/login?error=<code>` へ **302** (`denied` / `invalid_state` / `missing_state_cookie` / `exchange_failed` / `unavailable`)。成功・失敗いずれでも oauth Cookie を削除する。
+成功時は**新しい**セッショントークンを発行して (同時セッション数が上限 30 を超える場合は最も古いセッションを失効させ、その WebSocket も `4401` で切る) `__Host-hrmonitor_session` Cookie (Max-Age = 30 日の残り) に載せ、旧リフレッシュ Cookie (`__Host-hrmonitor_refresh`) を削除し、リクエストに既存のセッション Cookie があればそのセッションを失効させてから `return_to` へ **302**。失敗時は `/login?error=<code>` へ **302** (`denied` / `invalid_state` / `missing_state_cookie` / `exchange_failed` / `unavailable`)。成功・失敗いずれでも oauth Cookie を削除する。
 
 ### `POST /api/auth/logout`
 
@@ -48,7 +48,7 @@ Discord からのコールバック。`code` と `state` を受け取る。`stat
 | ステータス | 意味 |
 |---|---|
 | **204** | 全セッションを失効。Cookie を削除 |
-| **401** | 未認証 |
+| **401** | このリクエストのセッションが既に無効。**何も失効していない** (他端末のセッションは残っている)。SPA は「完了していない」旨を表示してログイン画面へ送り、再ログイン後に設定画面へ戻す |
 | **503** | Redis に到達できない。何も失効していない可能性がある。Cookie は残る |
 | **403** | Origin 不一致 |
 
@@ -59,7 +59,7 @@ Discord からのコールバック。`code` と `state` を受け取る。`stat
 WebSocket 接続前の事前確認に使う (失敗したアップグレードはブラウザから詳細を取得できないため)。
 
 - **200** `{"authenticated": true, "expires_at": <unix秒>}` (`expires_at` はログインから 30 日の絶対期限で、延長されない)
-- **401** 未認証。セッション Cookie を削除する
+- **401** 未認証。**セッション Cookie は変更しない** (複数タブで、古いセッションに対する遅れた 401 が別タブで取得したばかりの新しい Cookie を消さないため。Cookie を消すのは logout / logout-all だけ)
 - **503** Redis に到達できない。Cookie は変更しない
 
 ## ユーザー

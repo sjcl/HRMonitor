@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { Navigate, useSearchParams } from "react-router";
-import { startDiscordLogin, useCurrentUser } from "../lib/auth";
+import { LOGOUT_ALL_INCOMPLETE, startDiscordLogin, useCurrentUser } from "../lib/auth";
 import { CenterCard, EcgLine, Logo } from "../components/brand";
 import { Button } from "../components/ui/button";
 
@@ -75,6 +75,8 @@ function loginErrorMessage(code: string): string {
       return "ログインの有効期限が切れました。もう一度お試しください。";
     case "exchange_failed":
       return "Discord との通信に失敗しました。もう一度お試しください。";
+    case LOGOUT_ALL_INCOMPLETE:
+      return "ログインの有効期限が切れていたため、すべての端末からのログアウトは完了していません。ログインし直してから、設定画面でもう一度実行してください。";
     case "unavailable":
       return "サーバーが一時的に利用できません。時間をおいてお試しください。";
     default:

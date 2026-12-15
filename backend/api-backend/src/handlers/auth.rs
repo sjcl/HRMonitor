@@ -47,9 +47,9 @@ fn append_cookie(resp: &mut Response, value: HeaderValue) {
     resp.headers_mut().append(header::SET_COOKIE, value);
 }
 
-/// Clear every cookie we have ever set. Used on logout and wherever the
-/// session is known to be gone, so a browser is never left holding a token
-/// the server has rejected (or a leftover refresh cookie from the JWT era).
+/// Clear every cookie we have ever set. Only for an explicit logout /
+/// logout-all (204): a passive 401 elsewhere never clears the
+/// session cookie, since it might belong to a newer login in another tab.
 fn clear_all_cookies(resp: &mut Response, cfg: &AuthConfig) {
     for kind in ALL_KINDS {
         append_cookie(resp, cookies::clear(cfg, kind));
@@ -520,8 +520,12 @@ pub struct SessionInfo {
 /// first, and can tell "log in again" (401) from "the server is having
 /// trouble" (503) before it opens a socket.
 ///
-/// A 401 also clears the cookies: the session they name is gone. A 503 does
-/// not.
+/// Read-only with respect to the session cookie, on every outcome. A 401 must
+/// not clear it: with several tabs open, a slow 401 for an old session can
+/// arrive after another tab has logged in, and clearing the cookie then would
+/// throw away the *new* session. Ending a session is left to logout and
+/// logout-all. (The JWT era's refresh cookie is still dropped: nothing sets it
+/// any more, so clearing it cannot race with anything.)
 pub async fn session<S: AuthContext>(State(state): State<Arc<S>>, headers: HeaderMap) -> Response {
     let mut resp = match common::auth::authenticate(state.as_ref(), &headers).await {
         Ok(s) => {
@@ -546,10 +550,6 @@ pub async fn session<S: AuthContext>(State(state): State<Arc<S>>, headers: Heade
         }
         Err(AuthFailure::Unauthenticated) => {
             let mut resp = AppError::from(AuthFailure::Unauthenticated).into_response();
-            append_cookie(
-                &mut resp,
-                cookies::clear(state.auth_config(), CookieKind::Session),
-            );
             append_cookie(
                 &mut resp,
                 cookies::clear(state.auth_config(), CookieKind::LegacyRefresh),

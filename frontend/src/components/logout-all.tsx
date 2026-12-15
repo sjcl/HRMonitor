@@ -1,6 +1,6 @@
 import { Loader2, LogOut } from "lucide-react";
 import { toast } from "sonner";
-import { useLogoutAll } from "@/lib/auth";
+import { LogoutAllReauthRequiredError, useLogoutAll } from "@/lib/auth";
 import { useConfirm } from "@/components/confirm-dialog";
 import { Button } from "@/components/ui/button";
 
@@ -25,7 +25,12 @@ export function LogoutAll() {
     logoutAll.mutate(undefined, {
       // The server could not end the sessions, so they are all still live.
       // Say so; the user can retry.
-      onError: () => toast.error("ログアウトできませんでした。再試行してください。"),
+      // (A 401 is handled by the hook: it goes to the login page with an
+      // explanation that nothing was logged out.)
+      onError: (e) => {
+        if (e instanceof LogoutAllReauthRequiredError) return;
+        toast.error("ログアウトできませんでした。再試行してください。");
+      },
     });
   };
 

@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
 import type { ReactNode } from "react";
 import { __resetHttpStateForTests } from "./http";
-import { logout, logoutAll, LogoutUnavailableError } from "./auth";
+import { logout, logoutAll, LogoutAllReauthRequiredError, LogoutUnavailableError } from "./auth";
 import { ProtectedRoute } from "../App";
 
 function res(status: number, body: unknown = {}, ok = status >= 200 && status < 300) {
@@ -213,9 +213,9 @@ describe("logoutAll", () => {
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: "POST" });
   });
 
-  it("treats 401 as already logged out", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(401)));
-    await expect(logoutAll()).resolves.toBeUndefined();
+  it("does not treat 401 as success: nothing was revoked", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(401, {}, false)));
+    await expect(logoutAll()).rejects.toBeInstanceOf(LogoutAllReauthRequiredError);
   });
 
   it("fails loudly on 503 or a network error", async () => {

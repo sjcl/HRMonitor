@@ -45,6 +45,12 @@ const TOKEN_ENCODED_LEN: usize = 43;
 /// revocation scripts, so a deletion and its notification are one atomic step.
 pub const REVOCATION_CHANNEL: &str = "auth:session_revoked:v2";
 
+/// Live sessions one user may hold. A login beyond this ends the user's
+/// oldest sessions (published like any revocation, so their sockets close).
+/// Keeps the index, and with it logout-all's Lua loop and its Pub/Sub
+/// payload, bounded however often someone logs in.
+pub const MAX_SESSIONS_PER_USER: usize = 30;
+
 /// Identifies a session: hex SHA-256 of the token. Safe to store, but still
 /// kept out of logs — `Debug` is redacted.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -183,14 +189,34 @@ mod issue {
     /// handed to two logins. Also trims the user's expired index entries and
     /// moves the index' own expiry to its latest member.
     ///
+    /// If the user now holds more than `max` sessions, the oldest are deleted,
+    /// unindexed and published as revoked, in the same step. The score is the
+    /// absolute expiry, so lowest score = oldest login. The new session is
+    /// never the one evicted, even when it ties with older ones created in
+    /// the same second: one extra candidate is fetched and it is skipped.
+    ///
     /// KEYS[1] = session key, KEYS[2] = user index
-    /// ARGV    = id, user_id, created_at, expires_at, now
+    /// ARGV    = id, user_id, created_at, expires_at, now, max,
+    ///           session key prefix, channel
     pub const CREATE_SCRIPT: &str = r#"
 if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
 redis.call('HSET', KEYS[1], 'user_id', ARGV[2], 'created_at', ARGV[3], 'expires_at', ARGV[4])
 redis.call('EXPIREAT', KEYS[1], ARGV[4])
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[5])
 redis.call('ZADD', KEYS[2], ARGV[4], ARGV[1])
+local excess = redis.call('ZCARD', KEYS[2]) - tonumber(ARGV[6])
+if excess > 0 then
+  local evicted = {}
+  for _, old in ipairs(redis.call('ZRANGE', KEYS[2], 0, excess)) do
+    if #evicted == excess then break end
+    if old ~= ARGV[1] then
+      redis.call('DEL', ARGV[7] .. old)
+      redis.call('ZREM', KEYS[2], old)
+      evicted[#evicted + 1] = old
+    end
+  end
+  redis.call('PUBLISH', ARGV[8], cjson.encode({user_id = ARGV[2], sessions = evicted}))
+end
 local last = redis.call('ZRANGE', KEYS[2], -1, -1, 'WITHSCORES')
 redis.call('EXPIREAT', KEYS[2], last[2])
 return 1
@@ -259,6 +285,9 @@ return #ids
                 .arg(now)
                 .arg(expires_at)
                 .arg(now)
+                .arg(MAX_SESSIONS_PER_USER)
+                .arg(SESSION_KEY_PREFIX)
+                .arg(REVOCATION_CHANNEL)
                 .invoke_async(redis)
                 .await?;
             if created == 1 {

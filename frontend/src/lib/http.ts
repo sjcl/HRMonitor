@@ -56,13 +56,18 @@ export function __resetHttpStateForTests(): void {
  * navigation. Also a no-op on /login itself: assigning there is a full reload,
  * which re-initialises this module and clears `redirecting`, so a 401 on the
  * login page would otherwise reload forever.
+ *
+ * `error` is a code the login page explains to the user (see
+ * `loginErrorMessage` in pages/login.tsx).
  */
-export function redirectToLogin(): void {
+export function redirectToLogin(opts?: { error?: string }): void {
   if (window.location.pathname === "/login") return;
   if (redirecting) return;
   redirecting = true;
-  const here = window.location.pathname + window.location.search;
-  window.location.assign(`/login?return_to=${encodeURIComponent(here)}`);
+  const params = new URLSearchParams();
+  if (opts?.error) params.set("error", opts.error);
+  params.set("return_to", window.location.pathname + window.location.search);
+  window.location.assign(`/login?${params.toString()}`);
 }
 
 async function parseError(res: Response): Promise<ApiError> {

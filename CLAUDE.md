@@ -192,7 +192,10 @@ docker compose up --build
   - OAuth `state` はブラウザ nonce Cookie (`__Host-hrmonitor_oauth`) と束縛 (RFC 9700 §2.1、login CSRF 対策)
   - 作成 / 失効 / 全失効は `common::session` の Lua (`CREATE_SCRIPT` / `REVOKE_SCRIPT` / `REVOKE_ALL_SCRIPT`)。失効は同じスクリプト内で PUBLISH。
     索引 ZSET は書き込みごとに期限切れを掃除。KEYS / 全件 SCAN / FLUSH は使わない
-  - logout は冪等 (204)、logout-all は自分の全セッション。どちらも Redis 失敗時は 503 で Cookie を残す
+  - 1 ユーザー最大 `MAX_SESSIONS_PER_USER` (30)。超過分は CREATE_SCRIPT 内で古い順に失効 + PUBLISH (新規セッション自身は対象外)
+  - logout は冪等 (204)、logout-all は自分の全セッション。どちらも Redis 失敗時は 503 で Cookie を残す。
+    logout-all の 401 は「何も失効していない」ので SPA は成功扱いせず、`/login?error=logout_all_incomplete` へ
+  - セッション Cookie を消すのは logout / logout-all の 204 だけ (`/api/auth/session` の 401 でも消さない。複数タブの競合対策)
   - AOF everysec: クラッシュで最悪 1 秒分の作成・失効が失われうる (docs/architecture.md)
   - **認可** (グループ所属・心拍公開範囲) は従来どおりリクエストごとに DB を参照する
   - users (1:N) accounts のリレーション。`accounts (provider, provider_account_id)` で既存ユーザーを引き当てる

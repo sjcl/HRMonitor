@@ -70,15 +70,31 @@ export async function logout(): Promise<void> {
 }
 
 /**
+ * Thrown when logout-all was refused because this browser's own session had
+ * already ended. Nothing was revoked: the user's *other* sessions are all
+ * still live, and only a fresh login can authorise ending them.
+ */
+export class LogoutAllReauthRequiredError extends Error {
+  constructor() {
+    super("ログインの有効期限が切れているため、すべての端末からのログアウトは完了していません。");
+    this.name = "LogoutAllReauthRequiredError";
+  }
+}
+
+/** Login-page error code for {@link LogoutAllReauthRequiredError}. */
+export const LOGOUT_ALL_INCOMPLETE = "logout_all_incomplete";
+
+/**
  * End every session of this user, on every device, this one included.
  *
- * Same failure rule as {@link logout}. A 401 means this browser's session was
- * already gone, which leaves nothing for it to do: the user ends up at the
- * login page either way.
+ * Same 503 rule as {@link logout}. Unlike logout, a 401 is *not* success:
+ * the endpoint authenticates the caller before it revokes anything, so a 401
+ * means the request never ran and every other device is still signed in.
  */
 export async function logoutAll(): Promise<void> {
   const res = await postLogout("/api/auth/logout-all");
-  if (!res.ok && res.status !== 401) throw new LogoutUnavailableError();
+  if (res.status === 401) throw new LogoutAllReauthRequiredError();
+  if (!res.ok) throw new LogoutUnavailableError();
 }
 
 /** The signed-in user, or `null` when not authenticated. */
@@ -108,10 +124,10 @@ export function useCurrentUser() {
   });
 }
 
-function useLogoutMutation(mutationFn: () => Promise<void>) {
+export function useLogout() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn,
+    mutationFn: logout,
     onSuccess: () => {
       queryClient.clear();
       redirectToLogin();
@@ -119,10 +135,24 @@ function useLogoutMutation(mutationFn: () => Promise<void>) {
   });
 }
 
-export function useLogout() {
-  return useLogoutMutation(logout);
-}
-
+/**
+ * On success, to the login page. When the session had already ended, also to
+ * the login page — but with a message saying the other devices were *not*
+ * logged out, and a return path back to settings to run it again. A 503 or
+ * network failure is left to the caller (stay put, show an error, retry).
+ */
 export function useLogoutAll() {
-  return useLogoutMutation(logoutAll);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: logoutAll,
+    onSuccess: () => {
+      queryClient.clear();
+      redirectToLogin();
+    },
+    onError: (e) => {
+      if (!(e instanceof LogoutAllReauthRequiredError)) return;
+      queryClient.clear();
+      redirectToLogin({ error: LOGOUT_ALL_INCOMPLETE });
+    },
+  });
 }

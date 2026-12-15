@@ -68,6 +68,16 @@ describe("LoginPage", () => {
     expect(assign).not.toHaveBeenCalled();
   });
 
+  it("says an interrupted logout-all did not log the other devices out", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(401)));
+
+    renderAt("/login?error=logout_all_incomplete&return_to=%2Fsettings");
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /すべての端末からのログアウトは完了していません/,
+    );
+  });
+
   it("sends an already signed-in visitor to their return_to", async () => {
     vi.stubGlobal(
       "fetch",
