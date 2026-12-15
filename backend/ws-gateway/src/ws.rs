@@ -18,6 +18,7 @@ use crate::WsState;
 use crate::hub::{ConnectionPermit, UserSubscription};
 use crate::telemetry::{
     ConnectionMetrics, DisconnectReason, RejectReason, record_lagged, record_rejection,
+    record_rollback_suppressed,
 };
 use common::access::ViewableUserId;
 
@@ -26,7 +27,7 @@ use common::auth::AuthenticatedUser;
 use common::error::AppError;
 use common::jwt::Claims;
 use common::messages::{HeartRateReceived, PermissionChangeEvent};
-use common::redis_keys::latest_bpm_key;
+use common::redis_keys::{latest_bpm_key, latest_bpm_ttl_secs};
 use common::time::unix_now_secs;
 use common::visibility::values::PRIVATE;
 
@@ -307,6 +308,10 @@ async fn handle_single_user_ws(
             Some(item) = hr_sub.next() => {
                 match item {
                     Ok(update) => {
+                        if is_rollback(last_sent.as_ref(), &update) {
+                            record_rollback_suppressed("hub");
+                            continue;
+                        }
                         last_sent = Some(update.clone());
                         let msg = WsServerMessage::Update { data: update };
                         if let Err(reason) = send_ws_message(&mut sender, &msg).await {
@@ -329,6 +334,9 @@ async fn handle_single_user_ws(
                     }
                 };
                 match snap.get(&target_user_id) {
+                    Some(Some(hr)) if is_rollback(last_sent.as_ref(), hr) => {
+                        record_rollback_suppressed("self_heal");
+                    }
                     Some(Some(hr)) => {
                         if last_sent.as_ref() != Some(hr) {
                             last_sent = Some(hr.clone());
@@ -340,7 +348,7 @@ async fn handle_single_user_ws(
                         }
                     }
                     Some(None) | None => {
-                        if last_sent.is_some() {
+                        if may_blank(last_sent.as_ref(), unix_now_secs()) {
                             last_sent = None;
                             let mut data: HashMap<String, Option<HeartRateReceived>> =
                                 HashMap::with_capacity(1);
@@ -529,6 +537,10 @@ async fn handle_group_ws(
             Some((_, item)) = streams.next(), if !streams.is_empty() => {
                 match item {
                     Ok(update) => {
+                        if is_rollback(last_sent.get(&update.user_id), &update) {
+                            record_rollback_suppressed("hub");
+                            continue;
+                        }
                         last_sent.insert(update.user_id.clone(), update.clone());
                         let msg = WsServerMessage::Update { data: update };
                         if let Err(reason) = send_ws_message(&mut sender, &msg).await {
@@ -551,9 +563,13 @@ async fn handle_group_ws(
                         continue;
                     }
                 };
+                let now = unix_now_secs();
                 let mut diffs: HashMap<String, Option<HeartRateReceived>> = HashMap::new();
                 for (uid, entry) in snap {
                     match entry {
+                        Some(hr) if is_rollback(last_sent.get(&uid), &hr) => {
+                            record_rollback_suppressed("self_heal");
+                        }
                         Some(hr) => {
                             if last_sent.get(&uid) != Some(&hr) {
                                 last_sent.insert(uid.clone(), hr.clone());
@@ -561,7 +577,8 @@ async fn handle_group_ws(
                             }
                         }
                         None => {
-                            if last_sent.remove(&uid).is_some() {
+                            if may_blank(last_sent.get(&uid), now) {
+                                last_sent.remove(&uid);
                                 diffs.insert(uid, None);
                             }
                         }
@@ -704,6 +721,31 @@ where
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Whether sending `candidate` would move this socket's view of that user
+/// backwards: it is strictly older than what the socket last sent.
+///
+/// `latest_bpm`'s compare-and-set normally keeps `hr.received` and the Redis
+/// snapshot monotonic, but while Redis is failing the ingest path publishes
+/// without it (the cache is best-effort), so out-of-order or back-filled
+/// samples can reach the hub, and a Redis that recovers can hold an older
+/// value than the socket already showed. An *equal* `recorded_at` passes: two
+/// genuine readings can share a second, and the later one must be shown —
+/// the same rule as the compare-and-set.
+fn is_rollback(last_sent: Option<&HeartRateReceived>, candidate: &HeartRateReceived) -> bool {
+    last_sent.is_some_and(|last| candidate.recorded_at < last.recorded_at)
+}
+
+/// Whether the self-heal may blank a user whose `latest_bpm` key is missing.
+///
+/// The key only disappears legitimately by TTL, so the value this socket last
+/// sent must itself have outlived the TTL. Anything younger means Redis lost
+/// or never received the write (restart, failed compare-and-set while live
+/// updates kept flowing), and blanking would erase a reading the viewer just
+/// saw.
+fn may_blank(last_sent: Option<&HeartRateReceived>, now: i64) -> bool {
+    last_sent.is_some_and(|last| latest_bpm_ttl_secs(now, last.recorded_at).is_none())
+}
 
 async fn make_ws_intervals() -> (Interval, Interval) {
     let mut reauth = interval(REAUTH_INTERVAL);
@@ -1089,6 +1131,41 @@ mod tests {
             msg = read.next() => on_client_frame(msg, ka),
             _ = ka.ping_interval.tick() => on_ping_tick(write, ka).await,
         }
+    }
+
+    fn hr_at(bpm: i32, recorded_at: i64) -> HeartRateReceived {
+        HeartRateReceived {
+            user_id: "u".into(),
+            bpm,
+            recorded_at,
+            received_at: recorded_at,
+        }
+    }
+
+    #[test]
+    fn rollback_guard_drops_only_strictly_older_values() {
+        let last = hr_at(70, 100);
+        assert!(!is_rollback(None, &hr_at(60, 1)), "nothing sent yet");
+        assert!(is_rollback(Some(&last), &hr_at(60, 99)));
+        assert!(
+            !is_rollback(Some(&last), &hr_at(71, 100)),
+            "same second, second reading: must go out"
+        );
+        assert!(!is_rollback(Some(&last), &hr_at(72, 101)));
+    }
+
+    #[test]
+    fn missing_key_blanks_only_a_value_past_its_ttl() {
+        use common::redis_keys::LATEST_BPM_TTL_SECS;
+        let ttl = LATEST_BPM_TTL_SECS as i64;
+        let now = 1_000_000;
+        assert!(!may_blank(None, now), "nothing to blank");
+        assert!(
+            !may_blank(Some(&hr_at(70, now - 5)), now),
+            "a fresh value missing from Redis is Redis's loss, not expiry"
+        );
+        assert!(!may_blank(Some(&hr_at(70, now - ttl + 1)), now));
+        assert!(may_blank(Some(&hr_at(70, now - ttl)), now));
     }
 
     /// A sink whose buffer never drains.

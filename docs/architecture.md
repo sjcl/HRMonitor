@@ -230,11 +230,11 @@ Pulsoid WS → pulsoid-ingest ワーカー ─(即時)→ Redis 更新 (latest_b
 pulsoid-ingest はライブ経路と履歴の永続化を分離している (以前は 1 フレームごとに 1 トランザクションで、ユーザー数 × 1 Hz が
 5 接続のプールに流れていた):
 
-1. フレームをパースしたら、まず `common::ingest::record_live` (latest_bpm CAS → 書き込んだときだけ `hr.received`) を実行する。
-   WS 配信のレイテンシは従来どおり。
+1. フレームをパースしたら、まず `common::ingest::record_live` (latest_bpm CAS → `hr.received`) を実行する。
+   WS 配信のレイテンシは従来どおり。Redis が失敗・200ms 以内に応答しなくてもライブ配信は止めない (下記「Redis 障害時」)。
 2. 履歴行は `BatchSender::enqueue` (`try_send`、容量 4096) で共有 `BatchWriter` に渡す。チャネルが満杯ならブロックせず捨てて
    `pulsoid_batch_dropped_total` を加算し警告する (過負荷が続いても警告は 1 回、次のフラッシュ成功で再アーム)。
-   ワーカーの読み取りループや Ping/Pong は DB の速度に左右されない。Redis 失敗時も履歴は投入する。
+   ワーカーの読み取りループや Ping/Pong は DB の速度に左右されない。Redis 失敗時も履歴は投入し、フレームのエラー扱いにもしない。
 3. `BatchWriter` はバッファが 500 件に達するか、最古の行から 5 秒経つかの早い方で `insert_samples_multi`
    (複数ユーザー混在の `UNNEST` 1 クエリ) を実行する。DB エラーは 200ms → 400ms のバックオフで最大 2 回リトライし、
    それでも失敗したらそのバッチを破棄して `pulsoid_batch_flush_errors_total` を記録する (メモリを無制限に膨らませない)。
@@ -257,9 +257,25 @@ pulsoid-ingest の Pulsoid WS ワーカーは接続中、30 秒ごとに WebSock
 2. バッチ中で `recorded_at` が最大のサンプルだけを最新値の候補にする。`latest_bpm_ttl_secs` で 6 時間以上前なら最新値を更新しない。
 3. Redis の Lua (`UPDATE_LATEST_SCRIPT`) で「キャッシュの `recorded_at` の方が**厳密に**新しければ何もしない、そうでなければ `SET EX`」を原子的に行う。
    同じ秒の値は上書きする (Pulsoid の `measured_at` は秒に切り捨てるため、同じ秒に 2 つの実測値が来うる)。
-4. 3 で書き込んだときだけ `hr.received.<user_id>` を publish (100ms のタイムアウト付き best-effort)。
+4. 3 で書き込んだときに `hr.received.<user_id>` を publish (100ms のタイムアウト付き best-effort)。
+   2 で Stale と判定したとき (Redis に問い合わせる前にローカルで判定) と、3 が「キャッシュの方が新しい」(Superseded) と答えたときは publish しない。
 
 これによりバックフィルや到着順の入れ替わりで現在値が巻き戻ることはない。
+
+#### Redis 障害時 (キャッシュは best-effort)
+
+`latest_bpm` はキャッシュであり、ライブ配信 (NATS Core) の前提条件ではない。3 の CAS は `LATEST_BPM_REDIS_TIMEOUT` (200ms) で打ち切る
+(ConnectionManager 自体の応答タイムアウト 2 秒は Pulsoid の読み取りループには長すぎる)。CAS がエラーまたはタイムアウトしたら、
+警告ログと `latest_bpm_cache_failures_total{reason=error|timeout}` を記録したうえで、そのまま `hr.received` を publish する
+(`LatestOutcome::Degraded`)。HTTP ingest も成功 (200) のまま `outcome="cache_degraded"` を数える。
+
+その間は CAS による順序保証が無いので、巻き戻り防止は ws-gateway の各ソケットでも行う:
+
+- ソケットはユーザーごとに最後に送った値を持ち、`recorded_at` が**厳密に**古い更新は送らない (同じ秒は通す。CAS と同じ規則)。
+  NATS 経由の更新と 10 秒ごとの self-heal (Redis 再読込) の両方に適用し、`ws_rollback_suppressed_total{source=hub|self_heal}` を数える。
+  Redis が復旧直後に古い値を持っていても表示は戻らない。
+- self-heal で `latest_bpm` キーが無いときに「値なし」を送るのは、最後に送った値自体が TTL (6 時間) を過ぎている場合だけ
+  (キーが正当に消えるのは TTL 切れのみ。それ以外は Redis の喪失・書き込み失敗なので、表示中の値を消さない)。
 
 ws-gateway は起動時に直近 6 時間の心拍から Redis を `SET NX EX` で warm-up する (`NX` なので pulsoid-ingest の書き込みを上書きしない)。
 
@@ -390,7 +406,8 @@ mod(abs(hashtext(user_id)::bigint), shard_count) = shard_index
 |---|---|---|---|
 | api-backend | `http_requests_total` | counter | `method`, `route` (`MatchedPath`、未マッチは `unmatched`), `status` |
 | api-backend | `http_request_duration_seconds` | histogram | `method`, `route` |
-| api-backend | `ingest_samples_total` | counter (サンプル数) | `source="http"`, `outcome` = `accepted` / `stale` / `superseded` / `latest_error` / `db_error` |
+| api-backend | `ingest_samples_total` | counter (サンプル数) | `source="http"`, `outcome` = `accepted` / `cache_degraded` / `stale` / `superseded` / `db_error` |
+| api-backend / pulsoid-ingest | `latest_bpm_cache_failures_total` | counter | `reason` = `error` / `timeout` (latest_bpm CAS の失敗。ライブ配信は続行) |
 | api-backend | `ingest_auth_failures_total` | counter | `reason` = `missing` / `invalid` / `revoked` / `expired` |
 | ws-gateway | `ws_active_connections` | gauge | `endpoint` = `me` / `users` / `groups` |
 | ws-gateway | `ws_hub_watched_users` | gauge | — (`HrHub` のマップサイズ) |
@@ -398,6 +415,7 @@ mod(abs(hashtext(user_id)::bigint), shard_count) = shard_index
 | ws-gateway | `ws_connections_rejected_total` | counter | `reason` = `rate_limit_429` / `auth` / `origin` / `forbidden` |
 | ws-gateway | `ws_disconnects_total` | counter | `endpoint`, `reason` = `client_close` / `shutdown` / `token_expired_4401` / `perm_revoked_4403` / `idle_timeout` / `write_timeout` / `error` |
 | ws-gateway | `ws_broadcast_lagged_total` / `ws_broadcast_lagged_messages_total` | counter | `channel` = `hr` / `perm` (発生回数 / 欠落件数) |
+| ws-gateway | `ws_rollback_suppressed_total` | counter | `source` = `hub` / `self_heal` (送信済みより古い `recorded_at` を送らなかった回数) |
 | pulsoid-ingest | `pulsoid_workers_active` | gauge | — |
 | pulsoid-ingest | `pulsoid_ingest_shard_index` / `pulsoid_ingest_shard_count` | gauge | — (このプロセスの `INGEST_SHARD_INDEX` / `INGEST_SHARD_COUNT`) |
 | pulsoid-ingest | `pulsoid_ws_connected` | gauge | — (Pulsoid WS が接続中のワーカー数) |
