@@ -37,7 +37,10 @@ export function UserAvatar({
   );
 }
 
-/** Overlapping avatars, "+N" when there are more than `max`. */
+/**
+ * Overlapping avatars in at most `max` slots. When everyone fits, every slot
+ * is a face; otherwise the last slot becomes "+N" for the people not shown.
+ */
 export function AvatarStack({
   people,
   total,
@@ -49,8 +52,9 @@ export function AvatarStack({
   max?: number;
   size?: AvatarSize;
 }) {
-  const shown = people.slice(0, max);
-  const rest = (total ?? people.length) - shown.length;
+  const count = total ?? people.length;
+  const shown = people.slice(0, count <= max ? max : max - 1);
+  const rest = count - shown.length;
   return (
     <div className="flex items-center -space-x-2">
       {shown.map((p) => (
