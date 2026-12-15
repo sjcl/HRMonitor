@@ -6,6 +6,9 @@
 
 mod hr_subscriptions;
 mod hub;
+mod session_events;
+#[cfg(test)]
+mod session_tests;
 mod telemetry;
 mod ws;
 
@@ -21,7 +24,6 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use common::auth::{AuthConfig, AuthContext};
-use common::jwt::JwtVerifier;
 use common::messages::{HeartRateReceived, PermissionChangeEvent, subjects};
 use common::nats_backoff::{INITIAL_BACKOFF, advance_backoff};
 use common::origin::OriginContext;
@@ -31,6 +33,7 @@ use common::time::unix_now_secs;
 
 use crate::hr_subscriptions::HrSubscriptionManager;
 use crate::hub::{ConnectionLimiter, HrHub};
+use crate::session_events::SessionSignal;
 use crate::telemetry::Guard;
 
 /// Default for `WS_MAX_CONNECTIONS_PER_USER`. A handful of tabs each showing
@@ -41,23 +44,33 @@ const DEFAULT_MAX_CONNECTIONS_PER_USER: usize = 10;
 /// plenty; a socket that still lags just re-checks everything.
 const PERM_BROADCAST_CAPACITY: usize = 1024;
 
+/// Session revocations are one event per logout; same reasoning as above.
+const SESSION_BROADCAST_CAPACITY: usize = 1024;
+
+/// How often an open socket re-validates its session in Redis (and, when it
+/// watches someone else, its permission in Postgres). The safety net under
+/// the Pub/Sub and NATS events that normally make both immediate.
+pub const RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+
 pub struct WsState {
     pub db: sqlx::PgPool,
+    /// Session lookups and the latest-BPM cache.
     pub redis: redis::aio::ConnectionManager,
     /// Per-user fan-out of `hr.received.<user_id>`. Also decides which of
     /// those subjects are subscribed (see `hr_subscriptions`).
     pub hr_hub: Arc<HrHub>,
     /// Fan-out of `perm.changed` to every socket that watches someone else.
     pub perm_broadcast: tokio_broadcast::Sender<PermissionChangeEvent>,
+    /// Fan-out of session revocations (Redis Pub/Sub) to every socket.
+    session_events: tokio_broadcast::Sender<SessionSignal>,
     /// Per-user cap on concurrently open sockets.
     pub conn_limiter: Arc<ConnectionLimiter>,
+    /// Validation only. ws-gateway enables `common`'s `web` feature but not
+    /// `session-issue`, so this crate cannot create or revoke a session; a
+    /// `hrmonitor` built with only the `ws` feature contains no such code.
     pub auth_config: AuthConfig,
-    /// Verify-only. ws-gateway enables `common`'s `jwt` feature but not
-    /// `jwt-issue`, so this crate cannot read a signing key. A `hrmonitor`
-    /// binary built with only the `ws` feature contains no signing code at
-    /// all; the default all-roles build does, but `hrmonitor ws` never calls
-    /// it.
-    pub jwt_verifier: JwtVerifier,
+    /// See [`RECHECK_INTERVAL`]. A field so tests can shorten it.
+    recheck_interval: Duration,
     /// Canonical browser origin (`scheme://host[:port]`) allowed to open
     /// WebSocket connections. Derived from `PUBLIC_ORIGIN` at startup.
     pub allowed_ws_origin: String,
@@ -71,8 +84,8 @@ impl AuthContext for WsState {
     fn auth_config(&self) -> &AuthConfig {
         &self.auth_config
     }
-    fn jwt_verifier(&self) -> &JwtVerifier {
-        &self.jwt_verifier
+    fn session_store(&self) -> &redis::aio::ConnectionManager {
+        &self.redis
     }
 }
 
@@ -396,10 +409,58 @@ async fn run_user_hr_subscriber(
 /// `WS_DB_MAX_CONNECTIONS`.
 pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
 
+/// The WebSocket routes and their guards.
+fn router(state: Arc<WsState>) -> Router {
+    let ws_routes = Router::new()
+        .route("/api/ws/me", get(ws::my_heart_rate_ws))
+        .route("/api/ws/users/{id}", get(ws::user_heart_rate_ws))
+        .route("/api/ws/groups/{id}", get(ws::group_heart_rate_ws))
+        // Each guard is bracketed by a stamp (inside) and a counter (outside)
+        // so `ws_connections_rejected_total` can tell an Origin 403 from a
+        // view-permission 403. See `telemetry`. The last `.layer()` is the
+        // outermost, so read this bottom-up: origin → auth → handler.
+        .layer(middleware::from_fn(telemetry::count_handler_refusals))
+        .layer(middleware::from_fn_with_state(
+            Guard::Auth,
+            telemetry::stamp,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            common::auth::require_auth::<WsState>,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Guard::Auth,
+            telemetry::count_unstamped,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Guard::Origin,
+            telemetry::stamp,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            common::origin::require_origin_always::<WsState>,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Guard::Origin,
+            telemetry::count_unstamped,
+        ));
+
+    // Deliberately static: liveness, not readiness. Redis goes through
+    // `ConnectionManager`, which reconnects by itself after a restart or a blip
+    // (see `common::redis_conn`). Checking Redis here would mark the container
+    // unhealthy during precisely the window it is already recovering in, which is
+    // worse than reporting nothing.
+    let public_routes = Router::new().route("/healthz", get(|| async { "ok" }));
+
+    Router::new()
+        .merge(public_routes)
+        .merge(ws_routes)
+        .with_state(state)
+}
+
 /// Serve WebSockets on `:3002` until `shutdown` is cancelled.
 ///
-/// Never reads `JWT_PRIVATE_KEY`: only `JWT_PUBLIC_KEYS` (via
-/// `JwtVerifier::from_env`).
+/// Validates sessions; never creates or revokes one.
 pub async fn run(shutdown: CancellationToken) {
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://hrmonitor:hrmonitor@localhost:5432/hrmonitor".into());
@@ -476,10 +537,10 @@ pub async fn run(shutdown: CancellationToken) {
     let allowed_ws_origin = common::origin::load_allowed_origin();
     let public_origin = url::Url::parse(&allowed_ws_origin).expect("canonical origin must parse");
     let auth_config = AuthConfig::from_env(&public_origin);
-    let jwt_verifier = JwtVerifier::from_env();
+    let (session_tx, _) = tokio_broadcast::channel::<SessionSignal>(SESSION_BROADCAST_CAPACITY);
     tracing::info!(
         allowed_ws_origin = %allowed_ws_origin,
-        access_cookie = %auth_config.access_cookie_name,
+        session_cookie = %auth_config.session_cookie_name,
         max_connections_per_user,
         "Auth config and WS origin allowlist loaded"
     );
@@ -489,9 +550,10 @@ pub async fn run(shutdown: CancellationToken) {
         redis: redis_conn.clone(),
         hr_hub: hr_hub.clone(),
         perm_broadcast: perm_tx.clone(),
+        session_events: session_tx.clone(),
         conn_limiter: Arc::new(ConnectionLimiter::new(max_connections_per_user)),
         auth_config,
-        jwt_verifier,
+        recheck_interval: RECHECK_INTERVAL,
         allowed_ws_origin,
         shutdown: shutdown.clone(),
     });
@@ -539,51 +601,20 @@ pub async fn run(shutdown: CancellationToken) {
         ),
     );
 
-    let ws_routes = Router::new()
-        .route("/api/ws/me", get(ws::my_heart_rate_ws))
-        .route("/api/ws/users/{id}", get(ws::user_heart_rate_ws))
-        .route("/api/ws/groups/{id}", get(ws::group_heart_rate_ws))
-        // Each guard is bracketed by a stamp (inside) and a counter (outside)
-        // so `ws_connections_rejected_total` can tell an Origin 403 from a
-        // view-permission 403. See `telemetry`. The last `.layer()` is the
-        // outermost, so read this bottom-up: origin → auth → handler.
-        .layer(middleware::from_fn(telemetry::count_handler_refusals))
-        .layer(middleware::from_fn_with_state(
-            Guard::Auth,
-            telemetry::stamp,
-        ))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            common::auth::require_auth::<WsState>,
-        ))
-        .layer(middleware::from_fn_with_state(
-            Guard::Auth,
-            telemetry::count_unstamped,
-        ))
-        .layer(middleware::from_fn_with_state(
-            Guard::Origin,
-            telemetry::stamp,
-        ))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            common::origin::require_origin_always::<WsState>,
-        ))
-        .layer(middleware::from_fn_with_state(
-            Guard::Origin,
-            telemetry::count_unstamped,
-        ));
+    // Session revocations. A dead listener would leave logouts to the 30 s
+    // re-check alone, so it is critical like the NATS feeds above. Its own
+    // Pub/Sub connection: a subscribed connection can carry nothing else.
+    let _session_sub_task = spawn_critical_task(
+        "Redis session revocation subscriber",
+        Some(shutdown.clone()),
+        session_events::run_revocation_listener(
+            redis::Client::open(redis_url.as_str()).expect("Invalid REDIS_URL"),
+            session_tx,
+            shutdown.clone(),
+        ),
+    );
 
-    // Deliberately static: liveness, not readiness. Redis goes through
-    // `ConnectionManager`, which reconnects by itself after a restart or a blip
-    // (see `common::redis_conn`). Checking Redis here would mark the container
-    // unhealthy during precisely the window it is already recovering in, which is
-    // worse than reporting nothing.
-    let public_routes = Router::new().route("/healthz", get(|| async { "ok" }));
-
-    let app = Router::new()
-        .merge(public_routes)
-        .merge(ws_routes)
-        .with_state(state);
+    let app = router(state);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3002")
         .await

@@ -1,5 +1,4 @@
 use axum::extract::{FromRequestParts, Path, Request, State};
-use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::Response;
@@ -8,7 +7,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::error::AppError;
-use crate::jwt::{Claims, JwtVerifier};
+use crate::session::{self, AuthSession};
+use crate::time::unix_now_secs;
 
 /// Cookie names and attributes.
 ///
@@ -21,8 +21,12 @@ use crate::jwt::{Claims, JwtVerifier};
 /// from bleeding into each other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthConfig {
-    pub access_cookie_name: String,
-    pub refresh_cookie_name: String,
+    /// Carries the opaque session token.
+    pub session_cookie_name: String,
+    /// The JWT era's refresh cookie. Never read; only cleared, so browsers
+    /// that still hold one drop it at their next login, logout or session
+    /// probe.
+    pub legacy_refresh_cookie_name: String,
     /// Short-lived cookie binding an in-flight OAuth `state` to this browser.
     pub oauth_cookie_name: String,
     pub cookie_secure: bool,
@@ -54,8 +58,8 @@ impl std::error::Error for CookieConfigError {}
 impl AuthConfig {
     fn secure() -> Self {
         Self {
-            access_cookie_name: "__Host-hrmonitor_session".into(),
-            refresh_cookie_name: "__Host-hrmonitor_refresh".into(),
+            session_cookie_name: "__Host-hrmonitor_session".into(),
+            legacy_refresh_cookie_name: "__Host-hrmonitor_refresh".into(),
             oauth_cookie_name: "__Host-hrmonitor_oauth".into(),
             cookie_secure: true,
             cookie_domain: None,
@@ -64,8 +68,8 @@ impl AuthConfig {
 
     fn insecure_dev() -> Self {
         Self {
-            access_cookie_name: "hrmonitor_session_dev".into(),
-            refresh_cookie_name: "hrmonitor_refresh_dev".into(),
+            session_cookie_name: "hrmonitor_session_dev".into(),
+            legacy_refresh_cookie_name: "hrmonitor_refresh_dev".into(),
             oauth_cookie_name: "hrmonitor_oauth_dev".into(),
             cookie_secure: false,
             cookie_domain: None,
@@ -126,8 +130,9 @@ impl AuthConfig {
 /// The authenticated caller.
 ///
 /// Only the id: everything else (display name, avatar, timezone, visibility) is
-/// read fresh from Postgres by the handlers that need it, so nothing
-/// user-visible can go stale for the 30 minutes an access token stays valid.
+/// read fresh from Postgres by the handlers that need it. Inserted next to the
+/// [`AuthSession`] it came from, which handlers that care about the session
+/// itself (logout-all, WebSockets) extract instead.
 #[derive(Debug, Clone)]
 pub struct AuthenticatedUser {
     pub id: String,
@@ -139,11 +144,12 @@ pub struct AuthenticatedUser {
 /// middleware and extractors can share an implementation without depending on
 /// a specific state struct.
 pub trait AuthContext: Send + Sync + 'static {
-    /// Still required: *authorisation* (group membership, heart-rate
-    /// visibility) must reflect the current database, not a token snapshot.
+    /// *Authorisation* (group membership, heart-rate visibility) is read from
+    /// the current database on every request.
     fn db(&self) -> &sqlx::PgPool;
     fn auth_config(&self) -> &AuthConfig;
-    fn jwt_verifier(&self) -> &JwtVerifier;
+    /// The session store. Cloned per request; clones share one connection.
+    fn session_store(&self) -> &redis::aio::ConnectionManager;
 }
 
 impl<T: AuthContext> AuthContext for Arc<T> {
@@ -153,80 +159,100 @@ impl<T: AuthContext> AuthContext for Arc<T> {
     fn auth_config(&self) -> &AuthConfig {
         self.as_ref().auth_config()
     }
-    fn jwt_verifier(&self) -> &JwtVerifier {
-        self.as_ref().jwt_verifier()
+    fn session_store(&self) -> &redis::aio::ConnectionManager {
+        self.as_ref().session_store()
     }
 }
 
 /// Read a named cookie out of a `Cookie` header.
 ///
-/// Exposed so the auth handlers can read the refresh and OAuth cookies with
-/// exactly the same parser that authenticates requests.
+/// Exposed so the auth handlers can read the OAuth cookie with exactly the same
+/// parser that authenticates requests.
 pub fn cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<Cow<'a, str>> {
     parse_cookie(cookie_header, name)
 }
 
-/// Pull the raw access token out of a `Cookie` header.
-pub fn access_token_from_cookies<'a>(
-    cookie_header: &'a str,
-    cfg: &AuthConfig,
-) -> Option<Cow<'a, str>> {
-    parse_cookie(cookie_header, &cfg.access_cookie_name)
-}
-
-/// Read and verify the access token from a request's headers.
-///
-/// Exposed separately from [`require_auth`] because `/api/auth/logout` and
-/// `/api/auth/session` must inspect a possibly-expired token without being
-/// rejected by middleware.
-pub fn verify_request_token<T: AuthContext>(
-    state: &T,
-    headers: &axum::http::HeaderMap,
-) -> Option<Claims> {
-    let cookie_header = headers
+/// The raw `Cookie` header, or `""`.
+pub fn cookie_header(headers: &axum::http::HeaderMap) -> &str {
+    headers
         .get(axum::http::header::COOKIE)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let token = access_token_from_cookies(cookie_header, state.auth_config())?;
-    state.jwt_verifier().verify(&token).ok()
+        .unwrap_or("")
 }
 
-/// Authenticates a request from the access-token cookie.
+/// The session id named by a request's session cookie, if it is well formed.
+pub fn session_id_from_headers(
+    headers: &axum::http::HeaderMap,
+    cfg: &AuthConfig,
+) -> Option<session::SessionId> {
+    let raw = parse_cookie(cookie_header(headers), &cfg.session_cookie_name)?;
+    session::parse_token(&raw)
+}
+
+/// Why a request could not be authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthFailure {
+    /// No cookie, a malformed one, or a session that does not exist or has
+    /// expired. 401: the browser must log in again.
+    Unauthenticated,
+    /// Redis could not answer. 503: says nothing about the session, so the
+    /// cookie is kept and the client retries.
+    Unavailable,
+}
+
+impl From<AuthFailure> for AppError {
+    fn from(f: AuthFailure) -> Self {
+        match f {
+            AuthFailure::Unauthenticated => AppError::Unauthorized("Not authenticated".into()),
+            AuthFailure::Unavailable => {
+                AppError::ServiceUnavailable("Session store unavailable".into())
+            }
+        }
+    }
+}
+
+/// Validate the session cookie against Redis.
 ///
-/// This is a pure signature check — no database query, no Redis lookup. The
-/// verified [`Claims`] are inserted alongside [`AuthenticatedUser`] so handlers
-/// such as logout can reach `sid` without re-parsing the cookie.
+/// Exposed separately from [`require_auth`] for `/api/auth/session`, which
+/// answers "not signed in" rather than being rejected by middleware.
+pub async fn authenticate<T: AuthContext + ?Sized>(
+    state: &T,
+    headers: &axum::http::HeaderMap,
+) -> Result<AuthSession, AuthFailure> {
+    let Some(id) = session_id_from_headers(headers, state.auth_config()) else {
+        return Err(AuthFailure::Unauthenticated);
+    };
+    let mut redis = state.session_store().clone();
+    match session::lookup(&mut redis, &id, unix_now_secs()).await {
+        Ok(Some(s)) => Ok(s),
+        Ok(None) => Err(AuthFailure::Unauthenticated),
+        Err(e) => {
+            // Never logs the token or its id.
+            tracing::warn!(error = %e, "Session lookup failed");
+            Err(AuthFailure::Unavailable)
+        }
+    }
+}
+
+/// Authenticates a request from the session cookie.
+///
+/// One Redis read per request, deliberately uncached: a revoked session stops
+/// working on the very next request. The [`AuthSession`] is inserted alongside
+/// [`AuthenticatedUser`] for handlers that need the session itself.
+///
+/// Never touches cookies. A 503 in particular must leave the browser's
+/// session alone: Redis being down is not the session ending.
 pub async fn require_auth<T: AuthContext>(
     State(state): State<Arc<T>>,
     mut req: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
-    let cookie_header = req
-        .headers()
-        .get(axum::http::header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let Some(token) = access_token_from_cookies(cookie_header, state.auth_config()) else {
-        return Err(StatusCode::UNAUTHORIZED);
-    };
-
-    match state.jwt_verifier().verify(&token) {
-        Ok(claims) => {
-            req.extensions_mut().insert(AuthenticatedUser {
-                id: claims.sub.clone(),
-            });
-            req.extensions_mut().insert(claims);
-            Ok(next.run(req).await)
-        }
-        Err(e) => {
-            // Expired tokens are the common, expected case (the SPA refreshes
-            // and retries), so this is debug, not warn — and never logs the
-            // token itself.
-            tracing::debug!(reason = %e, "Rejecting request: invalid access token");
-            Err(StatusCode::UNAUTHORIZED)
-        }
-    }
+) -> Result<Response, AppError> {
+    let session = authenticate(state.as_ref(), req.headers()).await?;
+    req.extensions_mut().insert(AuthenticatedUser {
+        id: session.user_id.clone(),
+    });
+    req.extensions_mut().insert(session);
+    Ok(next.run(req).await)
 }
 
 /// Extracts a user ID from the `{id}` path parameter, resolving `"me"` to the
@@ -361,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn does_not_confuse_the_refresh_cookie_with_the_access_cookie() {
+    fn does_not_confuse_the_legacy_refresh_cookie_with_the_session_cookie() {
         // The two names share a long prefix; a sloppy match would swap them.
         let header = "__Host-hrmonitor_refresh=refresh-value";
         assert!(parse_cookie(header, NAME).is_none());
@@ -380,8 +406,8 @@ mod tests {
     #[test]
     fn defaults_to_secure_host_prefixed_cookies() {
         let cfg = AuthConfig::resolve(false, &origin("https://hr.example.com")).unwrap();
-        assert_eq!(cfg.access_cookie_name, "__Host-hrmonitor_session");
-        assert_eq!(cfg.refresh_cookie_name, "__Host-hrmonitor_refresh");
+        assert_eq!(cfg.session_cookie_name, "__Host-hrmonitor_session");
+        assert_eq!(cfg.legacy_refresh_cookie_name, "__Host-hrmonitor_refresh");
         assert_eq!(cfg.oauth_cookie_name, "__Host-hrmonitor_oauth");
         assert!(cfg.cookie_secure);
         assert_eq!(cfg.cookie_domain, None);
@@ -391,7 +417,7 @@ mod tests {
     fn secure_mode_even_for_a_loopback_origin_without_the_opt_in() {
         let cfg = AuthConfig::resolve(false, &origin("http://localhost:3000")).unwrap();
         assert!(cfg.cookie_secure);
-        assert_eq!(cfg.access_cookie_name, "__Host-hrmonitor_session");
+        assert_eq!(cfg.session_cookie_name, "__Host-hrmonitor_session");
     }
 
     #[test]
@@ -403,8 +429,8 @@ mod tests {
         ] {
             let cfg = AuthConfig::resolve(true, &origin(o)).unwrap();
             assert!(!cfg.cookie_secure, "{o}");
-            assert_eq!(cfg.access_cookie_name, "hrmonitor_session_dev");
-            assert_eq!(cfg.refresh_cookie_name, "hrmonitor_refresh_dev");
+            assert_eq!(cfg.session_cookie_name, "hrmonitor_session_dev");
+            assert_eq!(cfg.legacy_refresh_cookie_name, "hrmonitor_refresh_dev");
             assert_eq!(cfg.oauth_cookie_name, "hrmonitor_oauth_dev");
             assert_eq!(cfg.cookie_domain, None);
         }

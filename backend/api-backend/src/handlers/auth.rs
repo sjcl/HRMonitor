@@ -1,30 +1,29 @@
-//! Discord login, token refresh, logout, and session probing.
+//! Discord login, logout, "log out everywhere", and session probing.
 //!
-//! These are the only endpoints that mint or revoke credentials. Everything
-//! else in this service authenticates with a local signature check and never
-//! touches Redis, so the cost of session management is confined to this file.
+//! These are the only endpoints that create or revoke sessions. Everything
+//! else authenticates through `common::auth::require_auth`, which looks the
+//! session up in Redis and never writes.
 
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::{Json, http::HeaderValue};
+use axum::{Extension, Json, http::HeaderValue};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 
-use common::auth::{AuthConfig, access_token_from_cookies};
+use common::auth::{AuthConfig, AuthContext, AuthFailure, session_id_from_headers};
 use common::error::AppError;
-use common::redis_keys::{
-    OAUTH_STATE_TTL_SECS, discord_oauth_state_key, refresh_session_key, rotation_recovery_key,
-};
+use common::redis_keys::{OAUTH_STATE_TTL_SECS, discord_oauth_state_key};
+use common::session::{self, AuthSession};
 use common::time::unix_now_secs;
 
 use crate::AppState;
 use crate::cookies::{self, ALL_KINDS, CookieKind};
-use crate::sessions::{self, RotationOutcome, RotationReply, new_session, split_cookie};
 
 /// Where an unspecified `return_to` lands.
 const DEFAULT_RETURN_TO: &str = "/me";
@@ -48,12 +47,21 @@ fn append_cookie(resp: &mut Response, value: HeaderValue) {
     resp.headers_mut().append(header::SET_COOKIE, value);
 }
 
-/// Clear all three cookies. Used on logout and on any failed-credential path,
-/// so a browser is never left holding a token the server has rejected.
+/// Clear every cookie we have ever set. Used on logout and wherever the
+/// session is known to be gone, so a browser is never left holding a token
+/// the server has rejected (or a leftover refresh cookie from the JWT era).
 fn clear_all_cookies(resp: &mut Response, cfg: &AuthConfig) {
     for kind in ALL_KINDS {
         append_cookie(resp, cookies::clear(cfg, kind));
     }
+}
+
+/// 503 for a session store that could not answer. Cookies are left alone:
+/// this is our outage, not the end of the user's session.
+fn store_unavailable() -> Response {
+    let mut resp = AppError::ServiceUnavailable("Session store unavailable".into()).into_response();
+    no_store(&mut resp);
+    resp
 }
 
 // ---------------------------------------------------------------------------
@@ -109,6 +117,12 @@ pub fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest)
 }
 
+/// hex SHA-256 of the OAuth nonce. The nonce is 256 random bits, so a plain
+/// hash is enough to keep a Redis dump from being replayable as a callback.
+fn hash_nonce(nonce: &str) -> String {
+    hex::encode(Sha256::digest(nonce.as_bytes()))
+}
+
 // ---------------------------------------------------------------------------
 // GET /api/auth/login/discord
 // ---------------------------------------------------------------------------
@@ -124,8 +138,8 @@ pub struct LoginQuery {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscordOAuthTicket {
     pub code_verifier: String,
-    /// HMAC of the nonce placed in the browser's cookie. Storing the hash means
-    /// a Redis dump cannot be replayed as a valid callback.
+    /// SHA-256 of the nonce placed in the browser's cookie. Storing the hash
+    /// means a Redis dump cannot be replayed as a valid callback.
     pub nonce_hash: String,
     pub return_to: String,
     pub timezone: Option<String>,
@@ -151,7 +165,7 @@ pub async fn login_discord(
 
     let ticket = DiscordOAuthTicket {
         code_verifier,
-        nonce_hash: state.session_keys.hash_secret(&nonce),
+        nonce_hash: hash_nonce(&nonce),
         return_to,
         timezone,
         created_at: unix_now_secs(),
@@ -224,19 +238,16 @@ pub async fn callback_discord(
                 &mut resp,
                 cookies::set(
                     &state.auth_config,
-                    CookieKind::Access,
-                    &done.access_token,
-                    cookies::access_max_age(),
+                    CookieKind::Session,
+                    &done.session_token,
+                    done.session_max_age,
                 ),
             );
+            // Migration: a browser logging in for the first time since the
+            // JWT era still holds a refresh cookie nothing reads any more.
             append_cookie(
                 &mut resp,
-                cookies::set(
-                    &state.auth_config,
-                    CookieKind::Refresh,
-                    &done.refresh_cookie,
-                    done.refresh_max_age,
-                ),
+                cookies::clear(&state.auth_config, CookieKind::LegacyRefresh),
             );
             resp
         }
@@ -255,9 +266,8 @@ pub async fn callback_discord(
 
 struct LoginComplete {
     return_to: String,
-    access_token: String,
-    refresh_cookie: String,
-    refresh_max_age: i64,
+    session_token: String,
+    session_max_age: i64,
 }
 
 async fn callback_inner(
@@ -272,12 +282,11 @@ async fn callback_inner(
         return Err("invalid_request");
     };
 
-    let cookie_header = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let nonce = common::auth::cookie_value(cookie_header, &state.auth_config.oauth_cookie_name)
-        .ok_or("missing_state_cookie")?;
+    let nonce = common::auth::cookie_value(
+        common::auth::cookie_header(headers),
+        &state.auth_config.oauth_cookie_name,
+    )
+    .ok_or("missing_state_cookie")?;
 
     let mut redis = state.redis.clone();
     // GETDEL: the ticket is consumed exactly once. A replayed callback finds
@@ -293,7 +302,8 @@ async fn callback_inner(
         serde_json::from_str(&raw.ok_or("invalid_state")?).map_err(|_| "invalid_state")?;
 
     // Constant-time: this is the check that binds the flow to this browser.
-    if !sessions::hashes_match(&state.session_keys.hash_secret(&nonce), &ticket.nonce_hash) {
+    let presented = hash_nonce(&nonce);
+    if !bool::from(presented.as_bytes().ct_eq(ticket.nonce_hash.as_bytes())) {
         return Err("invalid_state");
     }
 
@@ -328,33 +338,29 @@ async fn callback_inner(
         })?;
 
     let now = unix_now_secs();
-    let sid = sessions::generate_sid();
-    let token = sessions::generate_token(&state.session_keys, &sid);
-    let session = new_session(&user_id, token.hash.clone(), now);
 
-    let payload = serde_json::to_string(&session).expect("session serialisation is infallible");
-    let _: () = redis::cmd("SET")
-        .arg(refresh_session_key(&sid))
-        .arg(payload)
-        .arg("EXAT")
-        .arg(session.exp)
-        .query_async(&mut redis)
+    // A session this browser already had is ended rather than left behind:
+    // the login replaces it. Best effort — the new session does not depend on
+    // it, and the old one still expires on its own.
+    if let Some(previous) = session_id_from_headers(headers, &state.auth_config)
+        && let Err(e) = session::revoke(&mut redis, &previous, now).await
+    {
+        tracing::warn!(error = %e, "Could not revoke the session replaced by a new login");
+    }
+
+    // Always a brand-new token: nothing the browser presented is adopted, so
+    // a planted cookie cannot become someone's logged-in session.
+    let created = session::create(&mut redis, &user_id, now)
         .await
         .map_err(|e| {
-            tracing::error!("Failed to create refresh session: {e}");
+            tracing::error!(error = %e, "Failed to create session");
             "unavailable"
         })?;
 
-    let (access_token, _) = state
-        .jwt_signer
-        .sign(&user_id, &sid, now)
-        .map_err(|_| "unavailable")?;
-
     Ok(LoginComplete {
         return_to: ticket.return_to,
-        access_token,
-        refresh_cookie: token.cookie_value,
-        refresh_max_age: session.exp - now,
+        session_max_age: cookies::session_max_age(created.session.expires_at, now),
+        session_token: created.token,
     })
 }
 
@@ -430,274 +436,71 @@ async fn upsert_discord_user(
 }
 
 // ---------------------------------------------------------------------------
-// POST /api/auth/refresh
-// ---------------------------------------------------------------------------
-
-pub async fn refresh(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let cfg = &state.auth_config;
-    let cookie_header = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let unauthorized = |msg: &str| {
-        let mut resp = (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": msg})),
-        )
-            .into_response();
-        clear_all_cookies(&mut resp, cfg);
-        no_store(&mut resp);
-        resp
-    };
-
-    let Some(raw) = common::auth::cookie_value(cookie_header, &cfg.refresh_cookie_name) else {
-        return unauthorized("No refresh token");
-    };
-    let Some((sid, secret)) = split_cookie(&raw) else {
-        return unauthorized("Malformed refresh token");
-    };
-
-    let now = unix_now_secs();
-    let presented_hash = state.session_keys.hash_secret(secret);
-
-    // The replacement is minted *before* the script runs so its hash can go
-    // into the AAD of the sealed copy, keeping rotation to one round trip.
-    let next = sessions::generate_token(&state.session_keys, sid);
-    let sealed = state
-        .session_keys
-        .seal_secret(sid, &next.hash, &next.secret);
-
-    let mut redis = state.redis.clone();
-    let reply: Result<Vec<redis::Value>, _> = redis::Script::new(sessions::ROTATE_SCRIPT)
-        .key(refresh_session_key(sid))
-        .key(rotation_recovery_key(sid))
-        .arg(&presented_hash)
-        .arg(now)
-        .arg(sessions::grace_secs())
-        .arg(&next.hash)
-        .arg(&sealed)
-        .invoke_async(&mut redis)
-        .await;
-
-    let parts = match reply {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::error!("Refresh rotation failed: {e}");
-            // Cookies are left alone: this is our outage, not a bad credential,
-            // and the client should retry rather than be logged out.
-            let mut resp = (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({"error": "Session store unavailable"})),
-            )
-                .into_response();
-            no_store(&mut resp);
-            return resp;
-        }
-    };
-
-    let Some(reply) = RotationReply::from_parts(parts) else {
-        tracing::error!("Unrecognised rotation reply");
-        return unauthorized("Invalid session");
-    };
-
-    match reply.outcome {
-        RotationOutcome::Rotated => issue_refresh_response(
-            &state,
-            &reply.user_id,
-            sid,
-            &next.cookie_value,
-            reply.exp,
-            now,
-        ),
-        RotationOutcome::Grace => {
-            // A concurrent refresh already rotated, or our own earlier response
-            // was lost. Recover the winner's secret so this client ends up
-            // holding the live token instead of a doomed one.
-            let recovered = reply.sealed_secret.as_deref().and_then(|sealed| {
-                state
-                    .session_keys
-                    .open_secret(sid, &reply.current_hash, sealed)
-            });
-            match recovered {
-                Some(secret) => issue_refresh_response(
-                    &state,
-                    &reply.user_id,
-                    sid,
-                    &format!("{sid}.{secret}"),
-                    reply.exp,
-                    now,
-                ),
-                None => {
-                    // Degraded but safe: the browser keeps whatever refresh
-                    // cookie it has (usually the winner's, set moments ago).
-                    tracing::debug!(sid, "Grace refresh without a recoverable secret");
-                    issue_access_only_response(&state, &reply.user_id, sid, now)
-                }
-            }
-        }
-        RotationOutcome::ReuseDetected => {
-            tracing::warn!(sid, "Refresh token reuse detected; session revoked");
-            unauthorized("Session revoked")
-        }
-        RotationOutcome::Expired | RotationOutcome::NotFound => unauthorized("Session expired"),
-        RotationOutcome::UnknownHash => {
-            // Not treated as reuse: see `RotationOutcome::UnknownHash`.
-            tracing::debug!(sid, "Refresh presented an unrecognised secret");
-            unauthorized("Invalid refresh token")
-        }
-    }
-}
-
-fn issue_refresh_response(
-    state: &AppState,
-    user_id: &str,
-    sid: &str,
-    refresh_cookie: &str,
-    session_exp: i64,
-    now: i64,
-) -> Response {
-    let Ok((access_token, _)) = state.jwt_signer.sign(user_id, sid, now) else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "signing failed").into_response();
-    };
-    let mut resp = StatusCode::NO_CONTENT.into_response();
-    append_cookie(
-        &mut resp,
-        cookies::set(
-            &state.auth_config,
-            CookieKind::Access,
-            &access_token,
-            cookies::access_max_age(),
-        ),
-    );
-    // Tracks the session's remaining life rather than resetting to 30 days, so
-    // the cookie cannot outlive the record it refers to.
-    append_cookie(
-        &mut resp,
-        cookies::set(
-            &state.auth_config,
-            CookieKind::Refresh,
-            refresh_cookie,
-            session_exp - now,
-        ),
-    );
-    no_store(&mut resp);
-    resp
-}
-
-fn issue_access_only_response(state: &AppState, user_id: &str, sid: &str, now: i64) -> Response {
-    let Ok((access_token, _)) = state.jwt_signer.sign(user_id, sid, now) else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "signing failed").into_response();
-    };
-    let mut resp = StatusCode::NO_CONTENT.into_response();
-    append_cookie(
-        &mut resp,
-        cookies::set(
-            &state.auth_config,
-            CookieKind::Access,
-            &access_token,
-            cookies::access_max_age(),
-        ),
-    );
-    no_store(&mut resp);
-    resp
-}
-
-// ---------------------------------------------------------------------------
 // POST /api/auth/logout
 // ---------------------------------------------------------------------------
 
-/// Revoke the session and clear cookies.
+/// End this browser's session and clear its cookies.
 ///
-/// Deliberately *not* behind `require_auth`: an idle tab's access token has
-/// normally expired, and `JwtVerifier` rejects it, so requiring one would
-/// strand a live refresh session in Redis while the user believes they are out.
+/// Not behind `require_auth`: logging out must work, and answer the same way,
+/// whether or not the session is still valid. Presenting the token is the
+/// proof of holding it — the id is derived from it, so nobody can end a
+/// session they do not have.
 ///
-/// That leaves two independent proofs of holding the session, and revocation
-/// requires one of them:
+/// Idempotent. A missing, malformed, unknown or already-revoked session all
+/// answer 204 with cookies cleared. Only a store failure differs: then the
+/// session may still be live, so the answer is 503 and the cookie stays, for
+/// the client to retry rather than believe it has logged out.
 ///
-/// 1. A currently valid access token — signature-checked, and its `sid` claim
-///    is then authority enough to delete outright.
-/// 2. The refresh cookie, whose secret is HMAC-checked against the stored
-///    generations *inside* [`sessions::REVOKE_SCRIPT`], so the check and the
-///    delete cannot be split by a concurrent rotation.
-///
-/// The `sid` alone is explicitly **not** a proof: it rides in the access JWT
-/// and is not secret, so honouring it would let anyone who learns a `sid` force
-/// that user offline — the same DoS that [`sessions::RotationOutcome::UnknownHash`]
-/// refuses to allow on the refresh path.
-///
-/// Every non-error path answers 204 and clears cookies, whether or not anything
-/// was deleted: a caller must not be able to probe which sessions exist, and a
-/// browser should drop its cookies regardless.
-pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let cfg = &state.auth_config;
-    let cookie_header = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let sid_from_jwt = access_token_from_cookies(cookie_header, cfg)
-        .and_then(|t| state.jwt_verifier.verify(&t).ok().map(|c| c.sid));
-
-    let refresh = common::auth::cookie_value(cookie_header, &cfg.refresh_cookie_name);
-    let refresh_parts = refresh.as_deref().and_then(split_cookie);
-
-    let mut redis = state.redis.clone();
-    let revoked: Result<(), redis::RedisError> = match (&sid_from_jwt, refresh_parts) {
-        (Some(sid), _) => {
-            redis::pipe()
-                .del(refresh_session_key(sid))
-                .del(rotation_recovery_key(sid))
-                .query_async(&mut redis)
-                .await
+/// The deletion also publishes the revocation, which closes this session's
+/// WebSockets (see ws-gateway).
+pub async fn logout<S: AuthContext>(State(state): State<Arc<S>>, headers: HeaderMap) -> Response {
+    let cfg = state.auth_config();
+    if let Some(id) = session_id_from_headers(&headers, cfg) {
+        let mut redis = state.session_store().clone();
+        if let Err(e) = session::revoke(&mut redis, &id, unix_now_secs()).await {
+            tracing::error!(error = %e, "Logout failed to revoke session");
+            let mut resp = store_unavailable();
+            // Short-lived and irrelevant to the session; it goes either way.
+            append_cookie(&mut resp, cookies::clear(cfg, CookieKind::OAuth));
+            return resp;
         }
-        (None, Some((sid, secret))) => {
-            let presented_hash = state.session_keys.hash_secret(secret);
-            let status: Result<i64, _> = redis::Script::new(sessions::REVOKE_SCRIPT)
-                .key(refresh_session_key(sid))
-                .key(rotation_recovery_key(sid))
-                .arg(&presented_hash)
-                .invoke_async(&mut redis)
-                .await;
-            match status {
-                // `debug`, not `warn`: `sid` is public, so anyone could
-                // generate this line at will.
-                Ok(status) => {
-                    if !matches!(
-                        sessions::revoke_status_to_outcome(status),
-                        Some(sessions::RevokeOutcome::Revoked)
-                    ) {
-                        tracing::debug!(sid, status, "Logout presented no valid refresh secret");
-                    }
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            }
-        }
-        (None, None) => Ok(()),
-    };
-
-    if let Err(e) = revoked {
-        // Reporting success here would be a lie with consequences: the
-        // refresh token stays live for up to 30 days. Keep the auth cookies
-        // so the client can retry; the OAuth cookie is short-lived and
-        // irrelevant, so it goes either way.
-        tracing::error!("Logout failed to revoke session: {e}");
-        let mut resp = (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Session store unavailable"})),
-        )
-            .into_response();
-        append_cookie(&mut resp, cookies::clear(cfg, CookieKind::OAuth));
-        no_store(&mut resp);
-        return resp;
     }
 
     let mut resp = StatusCode::NO_CONTENT.into_response();
     clear_all_cookies(&mut resp, cfg);
     no_store(&mut resp);
     resp
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/auth/logout-all
+// ---------------------------------------------------------------------------
+
+/// End every session of the signed-in user, this one included.
+///
+/// Behind `require_auth`, so only a holder of a live session can do this, and
+/// only to their own account. Other users' sessions are untouched: the script
+/// only reads this user's index. Every ended session is announced, which
+/// closes all of the user's WebSockets.
+pub async fn logout_all<S: AuthContext>(
+    State(state): State<Arc<S>>,
+    Extension(session): Extension<AuthSession>,
+) -> Response {
+    let cfg = state.auth_config();
+    let mut redis = state.session_store().clone();
+    match session::revoke_all(&mut redis, &session.user_id).await {
+        Ok(count) => {
+            tracing::info!(user_id = %session.user_id, count, "Logged out everywhere");
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            clear_all_cookies(&mut resp, cfg);
+            no_store(&mut resp);
+            resp
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "Logout-all failed to revoke sessions");
+            store_unavailable()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -710,24 +513,50 @@ pub struct SessionInfo {
     pub expires_at: i64,
 }
 
-/// Report whether the access token is currently valid, and until when.
+/// Report whether this browser's session is valid, and until when.
 ///
-/// Exists for the WebSocket path: a browser cannot read the status or body of a
-/// failed upgrade, so the SPA checks freshness over HTTP first and refreshes
-/// before opening the socket. Local verification only — no DB, no Redis.
-pub async fn session(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let claims = common::auth::verify_request_token(state.as_ref(), &headers);
-    let mut resp = match claims {
-        Some(c) => Json(SessionInfo {
-            authenticated: true,
-            expires_at: c.exp,
-        })
-        .into_response(),
-        None => (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Not authenticated"})),
-        )
-            .into_response(),
+/// The same Redis lookup `require_auth` does. Exists for the WebSocket path: a
+/// browser cannot read the status of a failed upgrade, so the SPA asks here
+/// first, and can tell "log in again" (401) from "the server is having
+/// trouble" (503) before it opens a socket.
+///
+/// A 401 also clears the cookies: the session they name is gone. A 503 does
+/// not.
+pub async fn session<S: AuthContext>(State(state): State<Arc<S>>, headers: HeaderMap) -> Response {
+    let mut resp = match common::auth::authenticate(state.as_ref(), &headers).await {
+        Ok(s) => {
+            let mut resp = Json(SessionInfo {
+                authenticated: true,
+                expires_at: s.expires_at,
+            })
+            .into_response();
+            // Migration: drop a leftover refresh cookie while we are here.
+            if common::auth::cookie_value(
+                common::auth::cookie_header(&headers),
+                &state.auth_config().legacy_refresh_cookie_name,
+            )
+            .is_some()
+            {
+                append_cookie(
+                    &mut resp,
+                    cookies::clear(state.auth_config(), CookieKind::LegacyRefresh),
+                );
+            }
+            resp
+        }
+        Err(AuthFailure::Unauthenticated) => {
+            let mut resp = AppError::from(AuthFailure::Unauthenticated).into_response();
+            append_cookie(
+                &mut resp,
+                cookies::clear(state.auth_config(), CookieKind::Session),
+            );
+            append_cookie(
+                &mut resp,
+                cookies::clear(state.auth_config(), CookieKind::LegacyRefresh),
+            );
+            resp
+        }
+        Err(AuthFailure::Unavailable) => return store_unavailable(),
     };
     no_store(&mut resp);
     resp
@@ -758,6 +587,16 @@ mod tests {
         assert!(!c.contains('='));
         assert!(!c.contains('+'));
         assert!(!c.contains('/'));
+    }
+
+    #[test]
+    fn nonce_hash_is_hex_sha256_and_not_the_nonce() {
+        let n = random_b64(32);
+        let h = hash_nonce(&n);
+        assert_eq!(h.len(), 64);
+        assert_ne!(h, n);
+        assert_eq!(h, hash_nonce(&n));
+        assert_ne!(h, hash_nonce(&random_b64(32)));
     }
 
     #[test]
