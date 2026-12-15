@@ -8,9 +8,10 @@
 //!
 //! Crucially, it does not retry the command that failed — `reconnect_if_io_error!`
 //! / `reconnect_if_dropped!` schedule a reconnect and hand the error back to the
-//! caller. That is what makes it safe here: the refresh rotation is a Lua script
-//! whose effects must not be re-applied blindly, and every caller already has a
-//! correct error path (503 with cookies intact for refresh, warn-and-skip for the
+//! caller. That is what makes it safe here: session create / revoke are Lua
+//! scripts whose effects must not be re-applied blindly, and every caller
+//! already has a correct error path (503 with the cookie intact for every
+//! session lookup, logout and logout-all, 1013 for WebSockets, warn-and-skip for the
 //! warm-up pipeline, `Err` propagation in the ingest worker).
 //!
 //! This module exists for the same reason as `nats_backoff`: the settings below
@@ -48,11 +49,11 @@ const MAX_RETRY_DELAY: Duration = Duration::from_millis(500);
 /// `send_packed_command` awaits, so its whole budget is added to the latency of
 /// whichever command triggered it. At the default, a Redis that blackholes
 /// packets would stall a single command for ~20s — unacceptable for
-/// `/api/auth/refresh`, which sits on the browser's critical path.
+/// the session lookup that every authenticated request now performs.
 ///
 /// Retrying harder in here buys nothing anyway, because every caller already
-/// retries at a better layer: the SPA re-attempts a 503 refresh
-/// (`frontend/src/lib/http.ts`), the WS self-heal ticks every 10s, and the ingest
+/// retries at a better layer: the SPA treats a 503 as transient and
+/// keeps the user signed in (`frontend/src/lib/http.ts`), the WS self-heal ticks every 10s, and the ingest
 /// worker gets the next Pulsoid frame about a second later. A cached connect
 /// failure is itself an I/O error, so the *next* command starts a fresh reconnect
 /// cycle — the manager never lands in a terminal broken state as long as traffic

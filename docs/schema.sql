@@ -52,8 +52,8 @@ CREATE TABLE accounts (
     UNIQUE (provider, provider_account_id)
 );
 
--- DEPRECATED. Sessions moved to Redis when authentication became
--- Ed25519 JWT + refresh sessions; nothing reads or writes this table any more.
+-- DEPRECATED. Login sessions live in Redis (opaque tokens, SHA-256 hashed,
+-- auth:session:v2:*); nothing reads or writes this table any more.
 -- Kept only so that dropping it can be a separate change.
 CREATE TABLE sessions (
     id            TEXT PRIMARY KEY DEFAULT gen_random_uuid()::TEXT,

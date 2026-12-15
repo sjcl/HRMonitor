@@ -14,10 +14,11 @@ jobs:
       run:
         working-directory: backend
     services:
-      # The refresh-rotation tests exercise the Lua script's atomicity, its
-      # EXAT-based TTL, and concurrent-refresh behaviour. None of that can be
-      # covered without a real Redis, and those tests fail rather than skip
-      # when CI is set but REDIS_URL is not.
+      # The session tests (api-backend/tests/sessions.rs and ws-gateway's
+      # session_tests) exercise the session Lua scripts, TTLs, the revocation
+      # Pub/Sub channel and the 401/503 split. None of that can be covered
+      # without a real Redis, and those tests fail rather than skip when CI is
+      # set but REDIS_URL is not.
       redis:
         image: redis:8.12.2-alpine
         ports:
@@ -46,14 +47,15 @@ jobs:
       - name: cargo test
         run: cargo test --locked
       # `hrmonitor` builds every role by default. A WebSocket-only build must
-      # still keep JWT signing code out of the binary entirely, as ws-gateway
-      # did when it was its own executable.
-      - name: ws-only build has no JWT signing code
+      # must not be able to mint or revoke login sessions: the code that
+      # writes sessions lives behind common/session-issue, which only the api
+      # role enables.
+      - name: ws-only build has no session-issuing code
         run: |
           cargo check --locked -p hrmonitor --no-default-features --features ws
           if cargo tree --locked -p hrmonitor --no-default-features --features ws -e features -i common \
-              | grep -q 'common feature "jwt-issue"'; then
-            echo "hrmonitor --features ws pulls in common/jwt-issue" >&2
+              | grep -q 'common feature "session-issue"'; then
+            echo "hrmonitor --features ws pulls in common/session-issue" >&2
             exit 1
           fi
 
@@ -92,13 +94,6 @@ jobs:
           cat > .env <<'EOF'
           CLOUDFLARE_TUNNEL_TOKEN=placeholder
           PUBLIC_ORIGIN=http://localhost:3000
-          JWT_ISSUER=http://localhost:3000
-          JWT_AUDIENCE=hrmonitor-web
-          JWT_ACTIVE_KID=k1
-          JWT_PRIVATE_KEY=placeholder
-          JWT_PUBLIC_KEYS={"keys":[]}
-          REFRESH_TOKEN_HMAC_KEY=placeholder
-          REFRESH_SEAL_KEY=placeholder
           DISCORD_CLIENT_ID=placeholder
           DISCORD_CLIENT_SECRET=placeholder
           DISCORD_REDIRECT_URI=http://localhost:3000/api/auth/callback/discord
