@@ -55,6 +55,9 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - **自前クライアント ingest**: `POST /api/ingest/heart-rates` は `Authorization: Bearer hrm_...` のみで認証 (Cookie を読まない)。
   そのため Origin 検証の外に置く。`compose_app` が browser_routes (Origin 検証) と ingest_routes (Bearer + 16 KiB 上限 + no-store)
   に別々にガードを付けてから merge する。トークンは `ingest_tokens` テーブルに SHA-256 のみ保存、1 ユーザー有効 10 本まで
+- ingest トークンの認証は `ingest_token_cache` (プロセス内、TTL 30 秒、上限 10,000 件、有効なトークンのみ) を先に見て、ヒット時は DB を引かない。
+  `last_used_at` の UPDATE は従来どおり 5 分に 1 回 (キャッシュが前回の書き込み時刻を覚える)。失効 API 成功時に `invalidate` で即時削除し、
+  世代番号で「失効と並行して走っていた DB 参照」の結果も捨てる。他の api-backend インスタンスの失効は最長 30 秒遅れる
 - OAuth 初回認可 (code 交換) と manual token PUT は api-backend が担当。token refresh は pulsoid-ingest (refresher モジュール) が所有
 - WebSocket 配信には関与しない (ws-gateway に分離)
 - **認証の所有者**: Discord OAuth (PKCE + nonce 束縛)、セッションの発行・失効 (`logout` / `logout-all`)
@@ -65,7 +68,8 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   `HrHub` が `0 → 1` / `1 → 0` の遷移で `user_id` を unbounded mpsc に送り、単一タスクの `HrSubscriptionManager` (`src/hr_subscriptions.rs`) が
   `is_watched` をレベルで読み直して購読タスク (`run_nats_subscriber` + `CancellationToken`) を起動 / 停止する (同期 Drop × 非同期 unsubscribe のレースを避けるため)
   チャネルは最後の購読ガード drop でマップから削除。グループ接続は `StreamMap` でメンバー別購読を動的に insert / remove
-- NATS `perm.changed` を subscribe → 他人/グループを見る接続が即時に DB で再認可し、失っていれば close code `4403`。30 秒周期の再認可はセーフティネットとして残置
+- NATS `perm.changed` を subscribe → 他人/グループを見る接続が即時に DB で再認可し、失っていれば close code `4403`。
+  定期の再認可 (DB) はセーフティネットで `WS_REAUTH_INTERVAL_SECS` (既定 300 秒)。セッション再確認 (Redis) の 30 秒周期とは別のタイマー
 - 30 秒ごとに Ping、クライアントから 90 秒何も届かなければ切断。1 ユーザーの同時接続は `WS_MAX_CONNECTIONS_PER_USER` (既定 10) まで、超過は 429
 - 起動時に DB から `latest_bpm:*` を `SET NX EX` で warm-up (pulsoid-ingest 書き込みを上書きしない)
 - `/api/ws/me`, `/api/ws/users/{id}`, `/api/ws/groups/{id}` を配信
@@ -140,7 +144,8 @@ cd backend && cargo run -p hrmonitor -- api
 # ws ロール
 cd backend && cargo run -p hrmonitor -- ws
 # DATABASE_URL, REDIS_URL, NATS_URL, PUBLIC_ORIGIN 環境変数
-# 任意: WS_MAX_CONNECTIONS_PER_USER (既定 10、正の整数以外は起動時 panic), WS_DB_MAX_CONNECTIONS (既定 10)
+# 任意: WS_MAX_CONNECTIONS_PER_USER (既定 10、正の整数以外は起動時 panic), WS_DB_MAX_CONNECTIONS (既定 10),
+#       WS_REAUTH_INTERVAL_SECS (既定 300。権限の定期再認可。正の整数以外は起動時 panic)
 # PUBLIC_ORIGIN は Origin ヘッダ検証と Cookie 属性の決定に使用。未設定なら起動時 panic (fail-closed)
 
 # ingest ロール (Pulsoid WS + token refresher + BatchWriter)

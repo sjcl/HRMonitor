@@ -98,6 +98,7 @@ async fn start(state_redis_url: &str, recheck_interval: Duration) -> Gateway {
         conn_limiter: Arc::new(ConnectionLimiter::new(100)),
         auth_config: AuthConfig::resolve(false, &url::Url::parse(ORIGIN).unwrap()).unwrap(),
         recheck_interval,
+        reauth_interval: crate::DEFAULT_REAUTH_INTERVAL,
         allowed_ws_origin: ORIGIN.into(),
         shutdown: shutdown.clone(),
     });
