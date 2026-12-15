@@ -549,7 +549,7 @@ function GroupSettingsBody({ group, currentUserId, onToggleSharing, sharingPendi
                   {isOwner ? "グループを削除" : "グループから退出"}
                 </p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  {isOwner ? "グループと招待リンクを削除し、メンバー全員が退出します。各メンバーの心拍データは削除されません。" : "このグループから退出します。"}
+                  {isOwner ? "グループを削除し、メンバー全員が退出します。" : "このグループから退出します。"}
                 </p>
               </div>
               {isOwner ? (
