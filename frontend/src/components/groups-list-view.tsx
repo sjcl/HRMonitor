@@ -338,15 +338,18 @@ function GroupCard({
 }) {
   const title = formatGroupDisplayName(group.display_name, group.name, group.member_count);
   const switchId = `share-${group.id}`;
+  const soloOther = group.member_count >= 2 ? group.member_previews[0] : undefined;
   return (
     // The whole card is clickable through the title link's ::after overlay;
     // the switch sits above it so it is not a control nested in a link.
     <Card className="group relative flex flex-col gap-4 p-4 transition-colors hover:border-white/15 hover:bg-white/[0.02] has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-ring">
       <div className="flex items-center gap-3">
-        {group.member_previews.length <= 1 ? (
+        {group.member_count <= 2 ? (
+          // 1:1 share: just the other person (previews list others first, the
+          // viewer last). A solo group has no one else to show.
           <UserAvatar
-            src={group.member_previews[0]?.avatar_url}
-            name={group.member_previews[0]?.display_name ?? "?"}
+            src={soloOther?.avatar_url}
+            name={soloOther?.display_name ?? "?"}
             size="xl"
           />
         ) : (
