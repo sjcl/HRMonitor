@@ -11,8 +11,8 @@ edition = "2024"
 #     cargo build --release -p hrmonitor --no-default-features --features ws
 #
 # produces a WebSocket-only binary in which `common` is compiled without
-# `jwt-issue`, so no JWT signing code exists in it (the compile-time
-# guarantee ws-gateway had as its own binary).
+# `session-issue`, so no code that can create or revoke a session exists in it
+# (checked in CI).
 [features]
 default = ["api", "ws", "ingest", "migrate"]
 api = ["dep:api-backend", "dep:rustls"]

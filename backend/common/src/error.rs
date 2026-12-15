@@ -12,6 +12,9 @@ pub enum AppError {
     Conflict(String),
     Gone(String),
     Internal(String),
+    /// A dependency (the session store) could not answer. Retryable; never
+    /// a statement about the caller's credentials.
+    ServiceUnavailable(String),
 }
 
 impl IntoResponse for AppError {
@@ -24,6 +27,7 @@ impl IntoResponse for AppError {
             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg),
             AppError::Gone(msg) => (StatusCode::GONE, msg),
             AppError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+            AppError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
         };
         (status, Json(json!({ "error": message }))).into_response()
     }

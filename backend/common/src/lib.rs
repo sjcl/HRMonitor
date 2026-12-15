@@ -3,8 +3,6 @@ pub mod discord_oauth;
 pub mod env;
 #[cfg(feature = "ingest")]
 pub mod ingest;
-#[cfg(feature = "jwt")]
-pub mod jwt;
 pub mod messages;
 pub mod nats_backoff;
 #[cfg(feature = "oauth")]
@@ -30,5 +28,7 @@ pub mod auth;
 pub mod error;
 #[cfg(feature = "web")]
 pub mod origin;
+#[cfg(feature = "web")]
+pub mod session;
 #[cfg(feature = "web")]
 pub mod visibility;

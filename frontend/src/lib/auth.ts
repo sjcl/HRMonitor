@@ -2,7 +2,7 @@
  * Client-side view of authentication.
  *
  * There is no session object in the browser and no token in storage: the
- * access and refresh tokens are HttpOnly cookies that JavaScript cannot read.
+ * session token is an HttpOnly cookie that JavaScript cannot read.
  * "Am I logged in?" is therefore answered by asking the API — which is also
  * the only answer worth trusting, since the server enforces authorisation
  * regardless of what the UI believes.
@@ -44,27 +44,57 @@ export class LogoutUnavailableError extends Error {
   }
 }
 
-/**
- * End the session.
- *
- * A 503 means the server could not actually revoke the refresh session, so the
- * user is *not* logged out however the UI looks. Surfacing that as an error —
- * rather than clearing local state and navigating away — is the difference
- * between a failed logout the user can retry and one they never learn about
- * while their refresh token stays live for another 30 days.
- */
-export async function logout(): Promise<void> {
-  let res: Response;
+async function postLogout(url: string): Promise<Response> {
   try {
-    res = await fetch("/api/auth/logout", {
+    return await fetch(url, {
       method: "POST",
       headers: { "X-Requested-With": "hrmonitor" },
     });
   } catch {
     throw new LogoutUnavailableError();
   }
-  // 401 means there was nothing to revoke, which is a successful logout.
-  if (!res.ok && res.status !== 401) throw new LogoutUnavailableError();
+}
+
+/**
+ * End this browser's session.
+ *
+ * A 503 means the server could not actually revoke the session, so the user is
+ * *not* logged out however the UI looks. Surfacing that as an error — rather
+ * than clearing local state and navigating away — is the difference between a
+ * failed logout the user can retry and one they never learn about while their
+ * session stays live for up to 30 days.
+ */
+export async function logout(): Promise<void> {
+  const res = await postLogout("/api/auth/logout");
+  if (!res.ok) throw new LogoutUnavailableError();
+}
+
+/**
+ * Thrown when logout-all was refused because this browser's own session had
+ * already ended. Nothing was revoked: the user's *other* sessions are all
+ * still live, and only a fresh login can authorise ending them.
+ */
+export class LogoutAllReauthRequiredError extends Error {
+  constructor() {
+    super("ログインの有効期限が切れているため、すべての端末からのログアウトは完了していません。");
+    this.name = "LogoutAllReauthRequiredError";
+  }
+}
+
+/** Login-page error code for {@link LogoutAllReauthRequiredError}. */
+export const LOGOUT_ALL_INCOMPLETE = "logout_all_incomplete";
+
+/**
+ * End every session of this user, on every device, this one included.
+ *
+ * Same 503 rule as {@link logout}. Unlike logout, a 401 is *not* success:
+ * the endpoint authenticates the caller before it revokes anything, so a 401
+ * means the request never ran and every other device is still signed in.
+ */
+export async function logoutAll(): Promise<void> {
+  const res = await postLogout("/api/auth/logout-all");
+  if (res.status === 401) throw new LogoutAllReauthRequiredError();
+  if (!res.ok) throw new LogoutUnavailableError();
 }
 
 /** The signed-in user, or `null` when not authenticated. */
@@ -75,7 +105,7 @@ export function useCurrentUser() {
       try {
         return await getSelfUser();
       } catch (e) {
-        // `fetchJson` has already tried to refresh; a 401 here is final.
+        // The session is gone (or there never was one).
         if (e instanceof ApiError && e.status === 401) return null;
         throw e;
       }
@@ -101,6 +131,28 @@ export function useLogout() {
     onSuccess: () => {
       queryClient.clear();
       redirectToLogin();
+    },
+  });
+}
+
+/**
+ * On success, to the login page. When the session had already ended, also to
+ * the login page — but with a message saying the other devices were *not*
+ * logged out, and a return path back to settings to run it again. A 503 or
+ * network failure is left to the caller (stay put, show an error, retry).
+ */
+export function useLogoutAll() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: logoutAll,
+    onSuccess: () => {
+      queryClient.clear();
+      redirectToLogin();
+    },
+    onError: (e) => {
+      if (!(e instanceof LogoutAllReauthRequiredError)) return;
+      queryClient.clear();
+      redirectToLogin({ error: LOGOUT_ALL_INCOMPLETE });
     },
   });
 }

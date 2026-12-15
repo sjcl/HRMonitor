@@ -2,11 +2,12 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useSearchParams } from "react-router";
 import { useState, useEffect, type ReactNode } from "react";
 import { toast } from "sonner";
-import { Eye, EyeOff, KeyRound, Loader2, Radio, UserRound } from "lucide-react";
+import { Eye, EyeOff, KeyRound, Loader2, MonitorSmartphone, Radio, UserRound } from "lucide-react";
 import { getSelfUser, updateUser, type HeartRateVisibility } from "../lib/api";
 import { CURRENT_USER_KEY, useCurrentUser } from "../lib/auth";
 import { PulsoidToken } from "../components/pulsoid-token";
 import { IngestTokens } from "../components/ingest-tokens";
+import { LogoutAll } from "../components/logout-all";
 import { TimezoneSelect } from "../components/timezone-select";
 import { PageHeader } from "../components/page";
 import { UserAvatar } from "../components/user-avatar";
@@ -21,6 +22,7 @@ const SECTIONS = [
   { id: "profile", label: "プロフィール・公開範囲", icon: UserRound },
   { id: "pulsoid", label: "Pulsoid 連携", icon: Radio },
   { id: "ingest-tokens", label: "Ingest API トークン", icon: KeyRound },
+  { id: "sessions", label: "ログイン中の端末", icon: MonitorSmartphone },
 ] as const;
 
 export function SettingsPage() {
@@ -46,7 +48,7 @@ export function SettingsPage() {
 
   return (
     <div>
-      <PageHeader title="設定" description="プロフィールと心拍データの送信元を管理します" />
+      <PageHeader title="設定" description="プロフィール・心拍データの送信元・ログイン中の端末を管理します" />
       <div className="grid gap-8 lg:grid-cols-[13rem_1fr]">
         <nav aria-label="設定の項目" className="hidden lg:block">
           <ul className="sticky top-20 space-y-0.5">
@@ -89,6 +91,15 @@ export function SettingsPage() {
             }
           >
             <IngestTokens />
+          </SettingsCard>
+
+          <SettingsCard
+            id="sessions"
+            icon={<MonitorSmartphone />}
+            title="ログイン中の端末"
+            description="このアカウントでログインしているすべての端末からログアウトします。"
+          >
+            <LogoutAll />
           </SettingsCard>
         </div>
       </div>

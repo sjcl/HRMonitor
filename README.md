@@ -6,9 +6,9 @@ Pulsoid WebSocket から心拍数データをリアルタイム収集し、Times
 
 ```
 backend/
-  hrmonitor/          単一バイナリ。`hrmonitor all|api|ws|ingest|migrate|gen-keys|gen-jwt-key` でロールを選ぶ
-  common/             共有 crate (JWT, Origin 検証, OAuth, NATS メッセージ型, トークン暗号化)
-  api-backend/        api ロール: HTTP API + 認証 (Discord OAuth / JWT 発行 / リフレッシュ) — ポート 3001
+  hrmonitor/          単一バイナリ。`hrmonitor all|api|ws|ingest|migrate` でロールを選ぶ
+  common/             共有 crate (セッション, Origin 検証, OAuth, NATS メッセージ型, トークン暗号化)
+  api-backend/        api ロール: HTTP API + 認証 (Discord OAuth / セッション発行・失効) — ポート 3001
   ws-gateway/         ws ロール: WebSocket 配信専用 — ポート 3002
   pulsoid-ingest/     ingest ロール: Pulsoid WS ingest + OAuth トークン定期リフレッシュ
   migration/          migrate: DB マイグレーション
@@ -24,9 +24,9 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ)
 
 - Rust (edition 2024), axum 0.8, tokio, sqlx 0.8 (PostgreSQL)
 - TimescaleDB (PostgreSQL 18) — `heart_rate_records` は hypertable
-- Redis — 最新心拍数キャッシュ + **リフレッシュセッション**
+- Redis — 最新心拍数キャッシュ + **ログインセッション** (唯一の保存先、AOF 有効)
 - NATS (Core NATS) — サービス間通信
-- 認証: Ed25519 (EdDSA) JWT + Redis リフレッシュセッション
+- 認証: Redis に保存する不透明セッショントークン (サーバーサイドセッション)
 - Pulsoid OAuth トークン暗号化: AES-256-GCM
 
 ### Frontend
@@ -45,7 +45,7 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ)
   ↓ HTTP / WebSocket
 [Nginx :80] ─── 唯一の公開エントリポイント
   ├── /assets/*       → SPA の静的アセット (365日 immutable キャッシュ)
-  ├── /api/auth/*     → [api-backend :3001] (Discord OAuth / JWT / リフレッシュ)
+  ├── /api/auth/*     → [api-backend :3001] (Discord OAuth / セッション)
   ├── /api/ws/*       → [ws-gateway :3002]  (WebSocket upgrade)
   ├── /api/*          → [api-backend :3001] (REST API)
   ├── /healthz        → [api-backend :3001]
@@ -61,69 +61,85 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ)
 
 ### 全体像
 
-| | アクセストークン | リフレッシュトークン |
+ブラウザの認証は **Redis に保存するサーバーサイドセッション** です。JWT やリフレッシュトークンはありません。
+
+| 項目 | 内容 |
+|---|---|
+| トークン | CSPRNG 256 bit を base64url (パディングなし, 43 文字) にしたもの。意味を持たない不透明な値 |
+| Cookie | `__Host-hrmonitor_session` — `Secure; HttpOnly; SameSite=Lax; Path=/`、`Domain` なし |
+| 有効期限 | ログインから **30 日の絶対期限**。アクセスしても延長しない (アイドルタイムアウトなし) |
+| 同時セッション数 | 1 ユーザー 30 まで。超えるログインでは最も古いセッションを失効させる |
+| サーバー側の保存 | Redis にトークンの **SHA-256 ハッシュのみ** を保存。平文トークンはどこにも保存・ログ出力しない |
+| 検証 | **毎リクエスト Redis を参照**。プロセス内キャッシュなし。期限はサーバー側で判定 |
+
+認可 (グループ所属・心拍公開範囲) はこれまでどおりリクエストごとに PostgreSQL を参照します。
+
+開発時 (`AUTH_INSECURE_DEV_COOKIES=1`, ループバックの `PUBLIC_ORIGIN` のみ) は `__Host-` と `Secure` を外した `hrmonitor_session_dev` を使います。
+
+### Redis のキー
+
+| キー | 型 | 内容 |
 |---|---|---|
-| 形式 | Ed25519 (EdDSA) JWT | CSPRNG 32 バイト |
-| Cookie | `__Host-hrmonitor_session` | `__Host-hrmonitor_refresh` |
-| 有効期限 | 30 分 | 30 日 (回転しても延長されない) |
-| 検証方法 | **ローカル署名検証のみ** (DB / Redis 参照なし) | Redis 上の HMAC-SHA256 と照合 |
+| `auth:session:v2:{sha256(token)}` | HASH | `user_id`, `created_at`, `expires_at`。`EXPIREAT` = `expires_at` |
+| `auth:user_sessions:v2:{user_id}` | ZSET | メンバー = セッションハッシュ、スコア = `expires_at`。キー自体の `EXPIREAT` は最大スコアに追従 |
+| `auth:oauth:discord:v1:{state}` | — | OAuth `state` (5 分、変更なし) |
 
-Cookie 属性は本番で `Secure; HttpOnly; SameSite=Lax; Path=/`、`Domain` なし。
-
-**通常の認証処理は PostgreSQL にも Redis にも一切アクセスしません。** JWT の署名検証だけで完結します。一方、グループ所属や心拍公開範囲といった「最新状態が必要な認可」は、これまでどおりリクエストごとに DB を参照します。
+- 作成・失効・全失効はすべて Lua スクリプトで原子的に行い、インデックスの期限切れエントリはそのつど `ZREMRANGEBYSCORE` で掃除します。`KEYS` や全件 SCAN は使いません。
+- 失効スクリプトは同じスクリプト内で `PUBLISH auth:session_revoked:v2` するため、「消したのに通知されない」状態になりません。
+- 全失効と同時に作成が走っても、作成スクリプトの書き込みは全失効の前後どちらかに丸ごと入ります (中途半端な状態は残らない)。
 
 ### Discord OAuth ログイン
 
 1. `GET /api/auth/login/discord` — PKCE (S256) と 1 回限りの `state` を生成し Redis に 5 分保存。ブラウザ用 nonce を `__Host-hrmonitor_oauth` Cookie に発行してから Discord へリダイレクト。
 2. `GET /api/auth/callback/discord` — nonce Cookie と Redis 上のハッシュを照合してから `state` を `GETDEL` で消費し、認可コードを交換。`identify` スコープのみを要求し、**Discord のトークンは保存しません**。
-3. `users` / `accounts` を upsert して JWT + リフレッシュ Cookie を発行。
+3. `users` / `accounts` を upsert し、**毎回新しいセッショントークンを発行** (セッション固定攻撃対策)。ブラウザが古いセッション Cookie を持っていれば、そのセッションは失効させます。
 
 nonce Cookie による束縛は RFC 9700 §2.1 が求めるもので、これがないと攻撃者が開始したログインのコールバック URL を被害者に踏ませる login CSRF を防げません。
 
-### リフレッシュとローテーション
+### ステータスコード
 
-`POST /api/auth/refresh` はリフレッシュトークンを毎回ローテーションします。直前世代のトークンには 10 秒の猶予窓があり、次の 2 つの正当なケースを吸収します。
+| 状況 | 応答 |
+|---|---|
+| Cookie なし・形式不正・存在しない・期限切れのセッション | **401** (SPA はログイン画面へ) |
+| 認証済みだが権限なし | **403** |
+| Redis 停止・タイムアウト | **503**。Cookie は消さず、リクエストも通さない。SPA はログアウト扱いにせず一時障害として表示・再試行 |
 
-- 複数タブが同時にリフレッシュした場合
-- ローテーションは成功したがレスポンスがブラウザに届かなかった場合
-
-後者のために、新しいシークレットの AES-256-GCM 暗号文を猶予窓と同じ寿命の Redis キーに保存し、猶予経路で復号して**勝者と同一のトークン**を返します。これがないと、レスポンスを失ったクライアントは 30 分後のリフレッシュで再利用検知に当たり、再ログインを強いられます。
-
-猶予窓を過ぎた旧世代トークンの提示は**再利用**とみなしてセッションを削除します。一方、どの世代にも一致しないシークレットはセッションを削除せず 401 のみを返します — `sid` は秘密ではないため、任意の不正値で失効できると他人を強制ログアウトさせる DoS になるためです。
+Redis の障害を「セッション失効」とは扱いません。
 
 ### ログアウト
 
-`POST /api/auth/logout` は有効なアクセストークンを要求しません (期限切れのタブからでもログアウトできる必要があるため)。Redis の削除に失敗した場合は **503 を返し、認証 Cookie を消しません**。成功したように見せるとリフレッシュトークンが最大 30 日生き残るためです。SPA は成功するまで再試行します。
+- `POST /api/auth/logout` — 現在のセッションを Redis とユーザー索引から削除し、WebSocket に失効を通知し、Cookie を消して 204。冪等 (Cookie なし・不明なセッションでも 204)。Redis 障害時は **503 で Cookie を残す** (成功したように見せると最大 30 日セッションが残るため)。
+- `POST /api/auth/logout-all` — 現在のユーザーの全セッション (自分自身を含む) を失効させ、そのユーザーの全 WebSocket を切断します。他のユーザーには影響しません。設定画面の「すべての端末からログアウト」(確認ダイアログ付き) から実行します。
+  このブラウザのセッションが既に切れている場合は 401 になり**何も失効しません**。SPA はその旨を表示してログイン画面へ送り、再ログイン後に設定画面へ戻します。
+- セッション Cookie を消すのは logout / logout-all だけです。`/api/auth/session` などの 401 では消しません (複数タブで、遅れた 401 が別タブの新しいログインを消さないため)。
+
+どちらも Origin 検証 (CSRF 対策) の対象です。
+
+### WebSocket
+
+- upgrade 時に Cookie のセッションを Redis で検証し、ユーザー・セッション ID・期限を接続に結び付けます。
+- 失効は Redis Pub/Sub (`auth:session_revoked:v2`) で全 ws-gateway インスタンスに届き、該当セッション (logout-all ならそのユーザーの全セッション) の接続だけを close code **4401** で切断します。
+- 絶対期限に達した接続も 4401 で切断します。
+- 約 30 秒ごとに Redis を再確認します (`/api/ws/me` も含む)。Pub/Sub を取りこぼしても最大 30 秒で切断されます。
+- 接続と失効の競合: 失効イベントを購読した**後**にもう一度セッションを読み直すので、upgrade 直後の失効も見逃しません。イベントはセッション ID 単位なので、古いセッションの失効イベントが新しいセッションの接続を切ることはありません。
+- Redis に再確認できない状態が 2 回続くと **1013** (Try Again Later) で切断します。障害中に配信を続けっぱなしにはしません。障害中の新規 upgrade は 503。
+- 閲覧権限を失った場合は従来どおり **4403**。
 
 ### Pulsoid OAuth (心拍データ連携)
 
-- アクセストークン・リフレッシュトークンは AES-256-GCM で暗号化し `pulsoid_connections` テーブルに保存
-- 外部サイトへ遷移する前に、SPA がアクセストークンの残り時間を確認し、必要ならリフレッシュしてから遷移します
+- アクセストークン・リフレッシュトークンは AES-256-GCM (`TOKEN_ENCRYPTION_KEY`) で暗号化し `pulsoid_connections` テーブルに保存
 
 ### 障害時の挙動
 
 | 状況 | 挙動 |
 |---|---|
-| Redis 停止中 | 既存のアクセス JWT は最大 30 分そのまま有効。リフレッシュとログインは 503 で失敗する。SPA はログイン画面へ飛ばさず再試行する |
-| Redis 再起動 (AOF 有効) | `appendfsync everysec` のため最悪 1 秒分の書き込みが失われる。大半のセッションは存続するが、**直近 1 秒以内に作成・回転されたセッションは失われる可能性があり、該当ユーザーは再ログインになる** |
-| Redis データ全損 | 全ユーザーが再ログイン。アクセス JWT は最大 30 分残存する |
-
-アクセス JWT は即時失効できません。ログアウトや再利用検知を行っても、既存の JWT は最大 30 分間有効なままです。
+| Redis 停止中 | 認証が必要な API は 503、新規 WebSocket は 503、既存 WebSocket は再確認 2 回失敗で 1013。ログアウトも 503、ログインは開始できない。Cookie は消えず、復旧すればそのまま使える |
+| Redis 再起動 (AOF 有効) | `appendfsync everysec` のため最悪 1 秒分の書き込みが失われる。**直前 1 秒以内に作成されたセッションは消え (再ログインが必要)、直前 1 秒以内に失効させたセッションは復活しうる** (期限までは有効。気になる場合は再度ログアウト / 全端末ログアウトする) |
+| Redis データ全損 | 全ユーザーが再ログイン。永続データ (PostgreSQL) には影響しない |
 
 ## セットアップ
 
-### 1. 鍵の生成
-
-```bash
-cd backend
-cargo run -p hrmonitor -- gen-keys
-```
-
-出力された `JWT_ACTIVE_KID` / `JWT_PRIVATE_KEY` / `JWT_PUBLIC_KEYS` / `REFRESH_TOKEN_HMAC_KEY` / `REFRESH_SEAL_KEY` を `.env` に貼り付けます。
-
-> **`REFRESH_TOKEN_HMAC_KEY` は稼働後に変更しないでください。** 全リフレッシュセッションがこの鍵で導出されているため、変更すると全ユーザーが強制ログアウトになります。
-
-### 2. 環境変数の設定
+### 1. 環境変数の設定
 
 ```bash
 cp .env.example .env
@@ -133,11 +149,6 @@ cp .env.example .env
 |--------|------|----------|
 | `PUBLIC_ORIGIN` | 公開オリジン。Origin 検証・Cookie 属性・`return_to` 検証に使用 | 例: `http://localhost:3000` |
 | `AUTH_INSECURE_DEV_COOKIES` | 開発時のみ `1`。ループバックオリジン以外では起動拒否 | 本番では設定しない |
-| `JWT_ISSUER` / `JWT_AUDIENCE` | JWT の `iss` / `aud` | 任意の固定値 |
-| `JWT_ACTIVE_KID` / `JWT_PRIVATE_KEY` | 署名鍵 (api ロールのみが読む。`hrmonitor ws` には不要) | `gen-keys` |
-| `JWT_PUBLIC_KEYS` | JWK Set。api ロールと ws ロールの両方が読む | `gen-keys` |
-| `REFRESH_TOKEN_HMAC_KEY` | リフレッシュトークンのハッシュ鍵 (**変更禁止**) | `gen-keys` |
-| `REFRESH_SEAL_KEY` | ローテーション復旧用の暗号鍵 | `gen-keys` |
 | `DISCORD_CLIENT_ID` / `DISCORD_CLIENT_SECRET` | Discord OAuth 資格情報 | [Discord Developer Portal](https://discord.com/developers/applications) |
 | `DISCORD_REDIRECT_URI` | Discord のリダイレクト URI | 例: `http://localhost:3000/api/auth/callback/discord` |
 | `PULSOID_CLIENT_ID` / `PULSOID_CLIENT_SECRET` | Pulsoid OAuth 資格情報 | [Pulsoid Developer](https://pulsoid.net/ui/keys) |
@@ -149,7 +160,7 @@ Discord Developer Portal の **OAuth2 → Redirects** に `DISCORD_REDIRECT_URI`
 
 > **Note:** `DATABASE_URL`, `REDIS_URL`, `NATS_URL`, `RUST_LOG` は docker-compose.yml 内で自動設定されるため `.env` への記載は不要です。
 
-### 3. Docker で起動 (推奨)
+### 2. Docker で起動 (推奨)
 
 ```bash
 docker compose up --build
@@ -157,7 +168,7 @@ docker compose up --build
 
 http://localhost:3000 でアクセスできます。
 
-### 4. 本番環境 (Cloudflare Tunnel)
+### 3. 本番環境 (Cloudflare Tunnel)
 
 ```bash
 docker compose -f docker-compose.yml --profile prod up --build
@@ -165,11 +176,11 @@ docker compose -f docker-compose.yml --profile prod up --build
 
 > `-f docker-compose.yml` を明示指定することで `docker-compose.override.yml` の読み込みをスキップし、Nginx ポートをホストに公開しません。開発用の `AUTH_INSECURE_DEV_COOKIES` も適用されないため、`__Host-` 付きの Secure Cookie が使われます。
 
-### 5. ローカル開発
+### 4. ローカル開発
 
 ```bash
 # バックエンド全ロール (api :3001 + ws :3002 + ingest、:9090 に /metrics)
-# .env の値 (JWT_* / REFRESH_* / DISCORD_* / PULSOID_* / TOKEN_ENCRYPTION_KEY) も環境変数で渡す
+# .env の値 (DISCORD_* / PULSOID_* / TOKEN_ENCRYPTION_KEY) も環境変数で渡す
 cd backend
 DATABASE_URL=postgres://hrmonitor:hrmonitor@localhost:5432/hrmonitor \
 REDIS_URL=redis://localhost:6379 \
@@ -191,29 +202,38 @@ npm run dev
 cd backend
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-REDIS_URL=redis://127.0.0.1:6379 cargo test   # REDIS_URL 未設定だとローテーションテストはスキップされます
+REDIS_URL=redis://127.0.0.1:6379 cargo test   # REDIS_URL 未設定だとセッションのテストはスキップされます (CI では必須)
 
 cd frontend
 npm run lint && npm run test && npm run build
 ```
 
-## JWT 署名鍵のローテーション
+## 旧認証 (JWT + リフレッシュ) からの移行
 
-```bash
-cd backend
-cargo run -p hrmonitor -- gen-jwt-key --kid k2
-```
+後方互換はありません。デプロイ後、**全ユーザーが 1 回再ログイン**します。
 
-1. 新しい JWK を既存の `JWT_PUBLIC_KEYS` の `keys` 配列に**追加**し (旧鍵は残す)、**api ロールと ws ロールの両方**をデプロイ (`hrmonitor all` なら 1 コンテナの再起動で済む)。
-2. `JWT_PRIVATE_KEY` と `JWT_ACTIVE_KID` を**同時に**新しい値へ切り替えて api ロールをデプロイ。`JWT_ACTIVE_KID` だけを変更すると、起動時の「秘密鍵から導出した公開鍵 == 公開している JWK」検証に失敗して起動しません。
-3. 旧公開鍵の削除は、旧鍵で最後に JWT を発行してから **31 分以上** (アクセストークン 30 分 + clock skew 30 秒) 経過した後。実運用では 1 時間後を推奨します。
+1. **api と ws を同時にデプロイ** してください (`hrmonitor all` なら 1 コンテナの再起動で済みます)。
+   新旧が混在すると、新 api が発行したセッション Cookie を旧 ws が JWT として検証できず (またはその逆)、WebSocket の upgrade が 401 になり続けます。
+   分割デプロイでは、旧 api / ws を止めてから新しいものを起動するのが最も単純です。
+2. 旧 JWT Cookie は新しいコードでは形式不正として **401** になり、SPA がログイン画面へ送ります。
+   旧リフレッシュ Cookie (`__Host-hrmonitor_refresh`) は読まれず、ログイン・ログアウト・`/api/auth/session` の応答で削除されます。
+3. `.env` から `JWT_*` と `REFRESH_*` を削除してください (読まれないので残っていても動作はします)。
+4. Redis の名前空間は分けてあります (新: `auth:session:v2:*` / `auth:user_sessions:v2:*`)。旧キー (`auth:session:v1:*`, `auth:rotation:v1:*` など) は読まれず、最長 30 日で TTL により消えます。
+   すぐに消したい場合は `SCAN` + `UNLINK` で旧プレフィックスだけを削除してください。**`FLUSHALL` / `FLUSHDB` は使わないでください** (最新心拍キャッシュや新しいセッションも消えます)。
+
+   ```bash
+   redis-cli --scan --pattern 'auth:session:v1:*' | xargs -r -n 100 redis-cli UNLINK
+   redis-cli --scan --pattern 'auth:rotation:v1:*' | xargs -r -n 100 redis-cli UNLINK
+   ```
+
+PostgreSQL のデータ (ユーザー・心拍・グループ・Pulsoid 連携) には影響しません。
 
 ## Docker サービス一覧
 
 | サービス | イメージ | 説明 |
 |----------|---------|------|
 | `timescaledb` | `timescale/timescaledb:2.29.2-pg18` | TimescaleDB (PostgreSQL 18) |
-| `redis` | `redis:8.8.0-alpine` | 最新心拍キャッシュ + リフレッシュセッション (AOF 有効) |
+| `redis` | `redis:8.8.0-alpine` | 最新心拍キャッシュ + ログインセッション (AOF 有効) |
 | `nats` | `nats:2.14.4-alpine` | サービス間メッセージング |
 | `migration` | `hrmonitor` と同じイメージ | `hrmonitor migrate` (起動時に一度だけ実行) |
 | `hrmonitor` | ビルド: `./backend` (`backend/Dockerfile`) | `hrmonitor all`: HTTP API + 認証 (:3001)、WebSocket 配信 (:3002)、Pulsoid WS 取り込み + トークン更新。`/metrics` は :9090 |
@@ -224,7 +244,7 @@ SPA は nginx イメージのビルド段階で生成されるため、**本番�
 
 ロールを別コンテナに分ける場合は、同じイメージを `command: ["hrmonitor", "api"]` / `["hrmonitor", "ws"]` / `["hrmonitor", "ingest"]` で起動し、
 nginx の `API_UPSTREAM` / `WS_UPSTREAM` をそれぞれのサービスに向けます (nginx の設定ファイルは変更不要)。
-`ws` のコンテナには `JWT_PRIVATE_KEY` / `JWT_ACTIVE_KID` を渡さないでください (起動に不要です)。
+`ws` 専用ビルド (`cargo build -p hrmonitor --no-default-features --features ws`) にはセッションを発行・失効するコードが含まれません。
 
 ## API エンドポイント
 
@@ -234,9 +254,9 @@ nginx の `API_UPSTREAM` / `WS_UPSTREAM` をそれぞれのサービスに向け
 |---------|------|------|
 | `GET` | `/api/auth/login/discord` | Discord 認可画面へリダイレクト |
 | `GET` | `/api/auth/callback/discord` | OAuth コールバック |
-| `POST` | `/api/auth/refresh` | トークンのローテーションと再発行 |
-| `POST` | `/api/auth/logout` | セッション失効 |
-| `GET` | `/api/auth/session` | アクセストークンの有効性確認 (ローカル検証のみ) |
+| `POST` | `/api/auth/logout` | 現在のセッションを失効 |
+| `POST` | `/api/auth/logout-all` | 自分の全セッションを失効 |
+| `GET` | `/api/auth/session` | セッションの有効性確認 (200 / 401 / 503) |
 
 ### REST API
 
@@ -271,7 +291,7 @@ nginx の `API_UPSTREAM` / `WS_UPSTREAM` をそれぞれのサービスに向け
 | `/api/ws/users/{id}` | 特定ユーザーの心拍 |
 | `/api/ws/groups/{id}` | グループの心拍 |
 
-アクセストークンの期限に達すると、gateway は close code **4401** で切断します。SPA はリフレッシュしてから自動的に再接続します。
+close code: **4401** セッション終了 (ログアウト・期限切れ。SPA はセッションを確認し、401 ならログイン画面へ) / **4403** 閲覧権限の喪失 (再接続しない) / **1013** 一時障害 (バックオフして再接続)。
 
 ## ドキュメント
 

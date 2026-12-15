@@ -3,8 +3,8 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
 import type { ReactNode } from "react";
-import { __resetRefreshStateForTests } from "./http";
-import { logout, LogoutUnavailableError } from "./auth";
+import { __resetHttpStateForTests } from "./http";
+import { logout, logoutAll, LogoutAllReauthRequiredError, LogoutUnavailableError } from "./auth";
 import { ProtectedRoute } from "../App";
 
 function res(status: number, body: unknown = {}, ok = status >= 200 && status < 300) {
@@ -14,7 +14,7 @@ function res(status: number, body: unknown = {}, ok = status >= 200 && status < 
 let assign: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
-  __resetRefreshStateForTests();
+  __resetHttpStateForTests();
   assign = vi.fn();
   Object.defineProperty(window, "location", {
     configurable: true,
@@ -60,18 +60,14 @@ function protectedRoutes() {
   );
 }
 
-/** Every response an unauthenticated caller gets: 401, refresh included. */
+/** Every response an unauthenticated caller gets. */
 function loggedOutFetch() {
   return vi.fn().mockResolvedValue(res(401));
 }
 
-/** 401 on the API, 503 on refresh: the session store is down, not the session. */
+/** 503 on the API: the session store is down, not the session. */
 function outageFetch() {
-  return vi
-    .fn()
-    .mockImplementation((url: string) =>
-      Promise.resolve(url === "/api/auth/refresh" ? res(503, {}, false) : res(401)),
-    );
+  return vi.fn().mockResolvedValue(res(503, {}, false));
 }
 
 describe("route protection", () => {
@@ -95,16 +91,16 @@ describe("route protection", () => {
     expect(screen.queryByText("secret content")).not.toBeInTheDocument();
   });
 
-  it("shows a retry state rather than logging out during an outage", async () => {
-    // The important negative: a 503 must not render as "logged out".
-    vi.stubGlobal("fetch", outageFetch());
+  it("asks once and never tries to refresh", async () => {
+    const fetchMock = loggedOutFetch();
+    vi.stubGlobal("fetch", fetchMock);
 
     render(wrapper(protectedRoutes()));
 
-    expect(await screen.findByText(/接続できません/)).toBeInTheDocument();
-    expect(screen.queryByText("secret content")).not.toBeInTheDocument();
-    expect(assign).not.toHaveBeenCalled();
+    await waitFor(() => expect(assign).toHaveBeenCalled());
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/users/me"]);
   });
+
 });
 
 describe("recovery from a transient outage", () => {
@@ -176,14 +172,17 @@ describe("logout", () => {
     await expect(logout()).resolves.toBeUndefined();
   });
 
-  it("treats 401 as already logged out", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(401)));
-    await expect(logout()).resolves.toBeUndefined();
+  it("posts to the logout endpoint only", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(res(204));
+    vi.stubGlobal("fetch", fetchMock);
+    await logout();
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/auth/logout"]);
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: "POST" });
   });
 
   it("fails loudly when the server could not revoke the session", async () => {
-    // A 503 means the refresh token is still live. Reporting success would
-    // leave the user believing they had logged out when they had not.
+    // A 503 means the session is still live. Reporting success would leave
+    // the user believing they had logged out when they had not.
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(503, {}, false)));
     await expect(logout()).rejects.toBeInstanceOf(LogoutUnavailableError);
   });
@@ -202,6 +201,28 @@ describe("logout", () => {
 
     await expect(logout()).rejects.toBeInstanceOf(LogoutUnavailableError);
     await expect(logout()).resolves.toBeUndefined();
+  });
+});
+
+describe("logoutAll", () => {
+  it("posts to the logout-all endpoint", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(res(204));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(logoutAll()).resolves.toBeUndefined();
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/auth/logout-all"]);
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: "POST" });
+  });
+
+  it("does not treat 401 as success: nothing was revoked", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(401, {}, false)));
+    await expect(logoutAll()).rejects.toBeInstanceOf(LogoutAllReauthRequiredError);
+  });
+
+  it("fails loudly on 503 or a network error", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(503, {}, false)));
+    await expect(logoutAll()).rejects.toBeInstanceOf(LogoutUnavailableError);
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("offline")));
+    await expect(logoutAll()).rejects.toBeInstanceOf(LogoutUnavailableError);
   });
 });
 

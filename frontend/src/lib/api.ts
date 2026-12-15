@@ -1,10 +1,7 @@
 import {
   ApiError,
-  TransientError,
-  ensureFreshToken,
   fetchJson,
   jsonBody,
-  redirectToLogin,
   RESULT_TRUNCATED_HEADER,
   fetchJsonWithHeaders,
 } from "./http";
@@ -74,10 +71,8 @@ export function updateUser(data: {
 }
 
 /**
- * `null` when the user has no Pulsoid connection.
- *
- * Previously a bare `fetch`, which meant this one call skipped the 401/refresh
- * path entirely; it now goes through the shared client like everything else.
+ * `null` when the user has no Pulsoid connection. Goes through the shared
+ * client like everything else, so a 401 / 503 is handled the same way.
  */
 export async function getPulsoidToken(): Promise<PulsoidTokenStatus | null> {
   try {
@@ -89,28 +84,12 @@ export async function getPulsoidToken(): Promise<PulsoidTokenStatus | null> {
 }
 
 /**
- * The Pulsoid connect ticket's lifetime (`connect_requests.expires_at`, set to
- * `now() + INTERVAL '5 minutes'` in the backend) plus 30 seconds of clock skew.
- */
-const OAUTH_HANDOFF_MIN_TOKEN_SECS = 5 * 60 + 30;
-
-/**
  * Mint the ticket that hands the browser off to Pulsoid's consent screen.
  *
- * The redirect and the callback the user comes back to are both behind
- * `require_auth`, and while the user is away the SPA is not running — so the
- * usual 401-then-refresh recovery in {@link fetchJson} cannot happen. Starting
- * the trip with a nearly expired access token therefore ends in a bare 401 on
- * return. Guarantee the token outlives the ticket before leaving.
+ * The session is good for 30 days from login and is not extended, so there is
+ * nothing to top up before leaving for the consent screen.
  */
-export async function createPulsoidConnect(returnTo?: string) {
-  const fresh = await ensureFreshToken(OAUTH_HANDOFF_MIN_TOKEN_SECS);
-  if (fresh.status === "unauthenticated") {
-    redirectToLogin();
-    throw new ApiError(401, "Unauthorized");
-  }
-  if (fresh.status === "unavailable") throw new TransientError();
-
+export function createPulsoidConnect(returnTo?: string) {
   return fetchJson<{ request_id: string }>(
     "/api/oauth/pulsoid/connect",
     jsonBody("POST", { return_to: returnTo ?? "/settings" }),
