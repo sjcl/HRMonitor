@@ -90,11 +90,7 @@ async fn main() {
     ensure_consumer(&js, &names).await.expect("consumer");
 
     let (publisher, tx) = HistoryPublisher::spawn(
-        JetStreamSink {
-            js,
-            subject: names.subject.clone(),
-            ack_timeout: Duration::from_secs(2),
-        },
+        JetStreamSink::new(js, names.subject.clone(), Duration::from_secs(2)),
         PublisherConfig::default(),
     );
 

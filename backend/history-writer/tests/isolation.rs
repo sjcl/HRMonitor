@@ -60,11 +60,11 @@ async fn live_messages_are_not_delayed_while_history_cannot_be_published() {
     // keeps retrying in the background, as in production at startup.
     let dead = connect_dedicated("nats://127.0.0.1:1", "test-history-unreachable").await;
     let (publisher, tx) = HistoryPublisher::spawn(
-        JetStreamSink {
-            js: async_nats::jetstream::new(dead),
-            subject: env.names.subject.clone(),
-            ack_timeout: Duration::from_millis(500),
-        },
+        JetStreamSink::new(
+            async_nats::jetstream::new(dead),
+            env.names.subject.clone(),
+            Duration::from_millis(500),
+        ),
         PublisherConfig {
             shutdown_timeout: Duration::from_millis(300),
             ..PublisherConfig::default()
@@ -136,11 +136,11 @@ async fn rows_published_before_the_stream_exists_are_stored_once_it_does() {
     let t = env.db_now().await - 300;
 
     let (publisher, tx) = HistoryPublisher::spawn(
-        JetStreamSink {
-            js: env.js.clone(),
-            subject: env.names.subject.clone(),
-            ack_timeout: Duration::from_millis(500),
-        },
+        JetStreamSink::new(
+            env.js.clone(),
+            env.names.subject.clone(),
+            Duration::from_millis(500),
+        ),
         PublisherConfig {
             retry_initial: Duration::from_millis(100),
             retry_max: Duration::from_millis(500),

@@ -24,7 +24,7 @@ DATABASE_URL=... NATS_URL=... LOAD_USERS=100 LOAD_SECONDS=200 \
 
 ## 自動テスト (CI で毎回実行)
 
-`history-writer/tests/jetstream.rs` と `tests/isolation.rs` (実 NATS + 実 DB。CI では未設定ならスキップせず失敗):
+`history-writer/tests/jetstream.rs`、`tests/isolation.rs`、`tests/resilience.rs` (実 NATS + 実 DB。CI では未設定ならスキップせず失敗):
 
 | テスト | 検証内容 |
 |---|---|
@@ -42,6 +42,12 @@ DATABASE_URL=... NATS_URL=... LOAD_USERS=100 LOAD_SECONDS=200 \
 | `rows_older_than_the_refresh_window_are_reaggregated` | 48h 窓より古い行の明示的な集約リフレッシュ (無効化すると失敗することを確認済み) |
 | `live_messages_are_not_delayed_while_history_cannot_be_published` | 履歴の接続先が存在しない状態で 20,000 行を投入してもライブが遅れない |
 | `rows_published_before_the_stream_exists_are_stored_once_it_does` | Stream 作成前の publish が再試行され、作成後に保存される |
+| `a_panicking_consumer_is_restarted_and_nothing_is_lost` | 消費タスクが panic しても監視タスクが再起動し、抱えていたメッセージは再配信されて保存される |
+| `an_unsafe_stream_is_not_used_until_it_is_fixed` | 既存 Stream が DiscardOld なら消費せず (削除もしない)、運用者が直すと自動で再開 |
+| `a_stream_made_unsafe_at_runtime_stops_consumption_until_fixed` | 消費中に Stream が危険な設定に変わったら消費を止め、直れば再開 |
+| `a_consumer_with_finite_max_deliver_is_not_used_until_fixed` | `max_deliver` が有限の Consumer は使わず、直れば再開 |
+| `the_ingest_guard_gates_publishing_on_the_stream_configuration` | ingest のガードが Memory storage の Stream で publish を止め、作り直されると再開 |
+| `messages_waiting_in_a_slow_batch_are_kept_in_progress` | 1 バッチの処理が AckWait を大きく超えても、順番待ちのメッセージが再配信されない (通知を 1 秒で止めると再配信が起きることも確認済み) |
 | `measure_stored_bytes_per_row` | 容量見積もり用の実測 (下記) |
 
 ## 障害注入 (手動、`history_load` + 実バイナリ)

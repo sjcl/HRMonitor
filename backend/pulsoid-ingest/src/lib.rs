@@ -25,7 +25,7 @@ use common::nats_backoff::{INITIAL_BACKOFF, advance_backoff};
 use common::pulsoid_oauth::PulsoidOAuthConfig;
 use common::signal::spawn_critical_task;
 use common::token_encryption::TokenEncryption;
-use history_publisher::{HistoryPublisher, JetStreamSink, PublisherConfig};
+use history_publisher::{HistoryPublisher, JetStreamSink, PublisherConfig, StreamGate};
 use shard::ShardConfig;
 use worker_manager::WorkerManager;
 
@@ -137,10 +137,13 @@ pub async fn run(shutdown: CancellationToken) {
         common::history::connect_dedicated(&nats_url, "hrmonitor-ingest-history").await;
     let names = HistoryNames::production();
     let js = async_nats::jetstream::new(history_nats.clone());
-    let stream_setup = tokio::spawn(ensure_history_stream(
+    let gate = StreamGate::pending();
+    let stream_setup = tokio::spawn(guard_history_stream(
         js.clone(),
         names.clone(),
         stream_settings,
+        gate.clone(),
+        STREAM_RECHECK,
     ));
 
     // Redis for latest_bpm cache writes. Lazy: does not dial out, so Redis being
@@ -154,6 +157,7 @@ pub async fn run(shutdown: CancellationToken) {
         js,
         subject: names.subject.clone(),
         ack_timeout: publisher_config.ack_timeout,
+        gate,
     };
     let (history_publisher, history_sender) = HistoryPublisher::spawn(sink, publisher_config);
 
@@ -300,43 +304,78 @@ pub async fn run(shutdown: CancellationToken) {
     tracing::info!("pulsoid-ingest shut down gracefully");
 }
 
-/// Create the history stream if it is missing, retrying until it works.
+/// How often the guard re-checks a stream it has already accepted, so a
+/// stream changed (or fixed) by an operator at runtime is noticed.
+pub const STREAM_RECHECK: Duration = Duration::from_secs(60);
+
+/// Create the history stream if it is missing, and keep checking it.
 ///
-/// Runs in the background: the live path never waits for it, and until it
-/// succeeds publishes are simply retried (`no_stream`). Never deletes or
-/// re-creates a stream; a differing configuration is reported, not changed.
-async fn ensure_history_stream(
+/// Runs in the background for the life of the role: the live path never waits
+/// for it. Until the first check, publishes are retried (`stream_pending`).
+/// Never deletes or re-creates a stream. A configuration difference that
+/// breaks durability (memory storage, `DiscardOld`, another retention or
+/// subject, unsupported `max_age`) closes the gate: rows are kept and retried
+/// until the queue overflows (counted as lost), rather than written to a
+/// stream that would silently drop them. Once an operator fixes the stream the
+/// next check re-opens the gate (every `recheck`, [`STREAM_RECHECK`] in
+/// production). Limit-only differences are reported and the stream is used
+/// as it is. Public for the integration tests.
+pub async fn guard_history_stream(
     js: async_nats::jetstream::Context,
     names: HistoryNames,
     settings: StreamSettings,
+    gate: StreamGate,
+    recheck: Duration,
 ) {
     use common::history::{
-        EnsureError, StreamStatus, ensure_stream, jittered, next_backoff, stream_config,
+        EnsureError, StreamStatus, ensure_stream, jittered, next_backoff, report_mismatches,
+        stream_config,
     };
     let config = stream_config(&names, &settings);
     let mut backoff = Duration::from_secs(1);
+    // Last differences reported, to log only on change.
+    let mut last: Option<Vec<common::history::Mismatch>> = None;
     loop {
-        match ensure_stream(&js, &config).await {
-            Ok(StreamStatus::Created) => {
-                tracing::info!(stream = %names.stream, "Created JetStream history stream");
-                return;
-            }
-            Ok(StreamStatus::Existing { mismatches }) => {
-                common::history::report_mismatches("stream", &names.stream, &mismatches);
-                return;
+        let wait = match ensure_stream(&js, &config).await {
+            Ok(status) => {
+                let mismatches = match status {
+                    StreamStatus::Created => {
+                        tracing::info!(stream = %names.stream, "Created JetStream history stream");
+                        Vec::new()
+                    }
+                    StreamStatus::Existing { mismatches } => mismatches,
+                };
+                let changed = last.as_ref() != Some(&mismatches);
+                let fatal = report_mismatches("stream", &names.stream, &mismatches, changed);
+                if fatal {
+                    gate.set_unsafe();
+                } else {
+                    if changed && last.as_ref().is_some_and(|l| common::history::has_fatal(l)) {
+                        tracing::info!(
+                            stream = %names.stream,
+                            "JetStream history stream is safe again; publishing resumes"
+                        );
+                    }
+                    gate.set_open();
+                }
+                last = Some(mismatches);
+                backoff = Duration::from_secs(1);
+                recheck
             }
             Err(EnsureError::Misconfigured(e)) => {
                 tracing::error!(
                     "JetStream history stream cannot be set up ({e}); history is retried in \
                      memory and will be lost once the queue is full. Live updates are unaffected"
                 );
-                backoff = Duration::from_secs(30);
+                Duration::from_secs(30)
             }
             Err(EnsureError::Transient(e)) => {
-                tracing::warn!("JetStream history stream setup failed, retrying: {e}");
+                tracing::warn!("JetStream history stream check failed, retrying: {e}");
+                let w = backoff;
+                backoff = next_backoff(backoff, Duration::from_secs(30));
+                w
             }
-        }
-        tokio::time::sleep(jittered(backoff)).await;
-        backoff = next_backoff(backoff, Duration::from_secs(30));
+        };
+        tokio::time::sleep(jittered(wait)).await;
     }
 }

@@ -118,11 +118,17 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 ### History Writer (history-writer) — 履歴保存 (JetStream)
 - Stream `HR_HISTORY` (subject `hr.history.v1`、File、WorkQueue、DiscardNew、R1、MaxAge 24h (上限)、MaxBytes 1 GiB、重複排除 120 秒)。
   Durable Pull Consumer `history-writer` を全インスタンスで共有 (Explicit ACK、AckWait 30 秒、MaxDeliver 無制限、MaxAckPending 128)。
-  Stream / Consumer は ingest と writer が起動時に作成。既存の設定差分は報告のみで**自動削除・再作成しない**
+  Stream / Consumer は ingest と writer が起動時に作成し、**自動削除・再作成しない**。既存の設定差分は重大度で分ける:
+  limits (`max_bytes` / `ack_wait` / `max_ack_pending` など) は警告して使う、耐久性を崩す差分 (Memory / DiscardOld / retention・subject 違い /
+  `max_age` 範囲外 / `ack_policy` / `filter_subject` / 有限 `max_deliver`) は `pulsoid_history_config_fatal` = 1 で**使わない**
+  (ingest は `StreamGate` で publish を止め、writer は消費しない)。60 秒ごとに再確認し、直れば再起動なしで再開
 - DB コミット後にだけ ACK (at-least-once。重複は `received_at` upsert が no-op にする。exactly-once / 無欠損を保証するものではない)。
   DB の一時障害は遅延 NAK (1→30 秒) + fetch 停止 + `SELECT 1` で復旧待ち。`22`/`23` は二分割で不正行だけを特定して DLQ
   (`HR_HISTORY_DLQ`)、`42` (スキーマ不一致) は消費抑制 + `pulsoid_history_writer_halted`。DLQ の Publish ACK 後に元メッセージを ACK
 - 集約の窓 (48h) より古い行を保存したら `refresh_continuous_aggregate` を明示実行してから ACK
+- 取得したバッチ (≤32 メッセージ) の処理中は、未 ACK の全メッセージに 10 秒ごとに `+WPI` (最大 5 分)
+- 消費ループと publisher の送信ループは監視タスク付き: panic / 予期しない終了でバックオフ再起動
+  (`pulsoid_history_writer_restarts_total` / `pulsoid_history_publisher_restarts_total`)。ロールが動いたまま消費が止まる状態を作らない
 - DLQ: `hrmonitor history-dlq list [N]` / `hrmonitor history-dlq replay SEQ...`
 - メトリクスは `pulsoid_history_*` (旧 `pulsoid_batch_*` は廃止)。Stream gauge は複数 writer で `max()` 集約。詳細は docs/architecture.md「履歴保存 (JetStream)」
 

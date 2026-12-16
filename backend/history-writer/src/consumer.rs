@@ -2,10 +2,18 @@
 //!
 //! ```text
 //! fetch ≤ 32 messages (waits ≤ 1 s) ─▶ decode + validate ─▶ group into ≤ 500 rows
-//!   ─▶ insert_samples_multi (progress-acked while it runs)
-//!   ─▶ commit ─▶ [refresh heart_rate_1m for rows past the policy window]
+//!   ─▶ insert_samples_multi ─▶ commit ─▶ [refresh heart_rate_1m for rows past the policy window]
 //!   ─▶ dead-letter invalid rows (acked by JetStream) ─▶ ack the messages
 //! ```
+//!
+//! * While a fetched batch is being processed, every message of it that is not
+//!   acked / NAKed yet gets a progress ack (`+WPI`) every 10 s — not only the
+//!   group in the statement, but also the groups still waiting, and during the
+//!   aggregate refresh, row isolation and DLQ publishes. So a slow batch is not
+//!   re-delivered to another writer after the 30 s `AckWait` while this one
+//!   still works on it (which would only add duplicate load). Progress stops
+//!   after `progress_max` (5 min): a batch stuck that long (e.g. a hung
+//!   statement) is then left to `AckWait`, so another writer can take it.
 //!
 //! * A message is acked **only** after its rows are committed and its invalid
 //!   rows (if any) are stored in the DLQ. Losing the ack after the commit just
@@ -19,6 +27,8 @@
 //!   the rest is stored.
 //! * Schema errors (42xxx) halt consumption (slowest backoff) and log loudly.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_nats::jetstream::{self, AckKind, consumer::PullConsumer};
@@ -44,9 +54,19 @@ pub struct WriterConfig {
     pub max_rows: usize,
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
-    /// Send `+WPI` (in progress) this often while a statement runs, so a slow
-    /// statement does not outlive the 30 s `AckWait`.
+    /// Send `+WPI` (in progress) this often for every fetched, not yet
+    /// settled message while its batch is processed, so a slow batch does not
+    /// outlive the 30 s `AckWait`.
     pub progress_interval: Duration,
+    /// Stop sending progress for a batch after this long, so a batch stuck on
+    /// this writer is eventually re-delivered elsewhere.
+    pub progress_max: Duration,
+    /// Retry interval of setup while JetStream or the stream / consumer
+    /// configuration is unusable (an operator has to act).
+    pub misconfigured_retry: Duration,
+    /// How often the stream / consumer configuration is re-checked while
+    /// consuming (a fatal difference stops consumption).
+    pub config_recheck: Duration,
     /// Rows recorded longer ago than this are past the `heart_rate_1m`
     /// refresh policy's window (48 h, minus margin): their minutes are
     /// re-materialized explicitly after the commit, before the ack.
@@ -62,6 +82,9 @@ impl Default for WriterConfig {
             backoff_initial: Duration::from_secs(1),
             backoff_max: Duration::from_secs(30),
             progress_interval: Duration::from_secs(10),
+            progress_max: Duration::from_secs(300),
+            misconfigured_retry: Duration::from_secs(30),
+            config_recheck: Duration::from_secs(60),
             aggregate_refresh_older_than: Duration::from_secs(47 * 3600),
         }
     }
@@ -70,6 +93,8 @@ impl Default for WriterConfig {
 /// One fetched message, decoded.
 struct Item {
     msg: jetstream::Message,
+    /// Set once the message is acked or NAKed: no more progress acks.
+    done: Arc<AtomicBool>,
     seq: u64,
     delivered: i64,
     batch_id: String,
@@ -193,9 +218,28 @@ impl<S: RowStore> Writer<S> {
         &mut self,
         msgs: Vec<jetstream::Message>,
     ) -> Result<(), HistoryWriteError> {
+        // Handles (cheap clones) of every fetched message with its "settled"
+        // flag, for the progress keeper below.
+        let tracked: Vec<(jetstream::Message, Arc<AtomicBool>)> = msgs
+            .iter()
+            .map(|m| (m.clone(), Arc::new(AtomicBool::new(false))))
+            .collect();
+        let flags: Vec<Arc<AtomicBool>> = tracked.iter().map(|(_, d)| d.clone()).collect();
+        let (every, max) = (self.config.progress_interval, self.config.progress_max);
+        tokio::select! {
+            result = self.process_inner(msgs, flags) => result,
+            _ = keep_in_progress(&tracked, every, max) => unreachable!("never resolves"),
+        }
+    }
+
+    async fn process_inner(
+        &mut self,
+        msgs: Vec<jetstream::Message>,
+        flags: Vec<Arc<AtomicBool>>,
+    ) -> Result<(), HistoryWriteError> {
         let now = unix_now_secs();
         let mut items = Vec::with_capacity(msgs.len());
-        for msg in msgs {
+        for (msg, done) in msgs.into_iter().zip(flags) {
             let (seq, delivered) = match msg.info() {
                 Ok(i) => (i.stream_sequence, i.delivered),
                 Err(_) => (0, 1),
@@ -204,8 +248,11 @@ impl<S: RowStore> Writer<S> {
                 metrics::counter!("pulsoid_history_redelivered_total").increment(1);
             }
             match decode(&msg.payload) {
-                Ok(batch) => items.push(self.split_valid(msg, seq, delivered, batch, now)),
-                Err(e) => self.dead_letter_message(msg, seq, delivered, e).await,
+                Ok(batch) => items.push(self.split_valid(msg, done, seq, delivered, batch, now)),
+                Err(e) => {
+                    self.dead_letter_message(msg, seq, delivered, e).await;
+                    done.store(true, Ordering::Relaxed);
+                }
             }
         }
 
@@ -227,6 +274,7 @@ impl<S: RowStore> Writer<S> {
                 let delay = jittered(self.backoff);
                 for item in group.iter().chain(pending.iter()) {
                     nak(&item.msg, delay).await;
+                    item.done.store(true, Ordering::Relaxed);
                 }
                 result = Err(class);
                 break;
@@ -241,6 +289,7 @@ impl<S: RowStore> Writer<S> {
     fn split_valid(
         &self,
         msg: jetstream::Message,
+        done: Arc<AtomicBool>,
         seq: u64,
         delivered: i64,
         batch: HistoryBatch,
@@ -256,6 +305,7 @@ impl<S: RowStore> Writer<S> {
         }
         Item {
             msg,
+            done,
             seq,
             delivered,
             batch_id: batch.batch_id.to_string(),
@@ -272,14 +322,7 @@ impl<S: RowStore> Writer<S> {
             return Ok(());
         }
         let started = Instant::now();
-        let msgs: Vec<&jetstream::Message> = group.iter().map(|i| &i.msg).collect();
-        let outcome = with_progress(
-            self.store.insert(&rows),
-            &msgs,
-            self.config.progress_interval,
-        )
-        .await;
-        match outcome {
+        match self.store.insert(&rows).await {
             Ok(_) => {
                 metrics::histogram!("pulsoid_history_flush_duration_seconds")
                     .record(started.elapsed().as_secs_f64());
@@ -425,6 +468,12 @@ impl<S: RowStore> Writer<S> {
     /// letter cannot be stored the message is NAKed instead: its good rows
     /// are already committed, so the re-delivery only repeats the dead letter.
     async fn finish(&self, item: Item) {
+        let done = item.done.clone();
+        self.settle(item).await;
+        done.store(true, Ordering::Relaxed);
+    }
+
+    async fn settle(&self, item: Item) {
         if !item.bad.is_empty() {
             let (reason, sqlstate) = (item.bad[0].1.clone(), item.bad[0].2.clone());
             let letter = DeadLetter {
@@ -512,24 +561,40 @@ impl<S: RowStore> Writer<S> {
     }
 }
 
-/// Run `fut`, telling JetStream every `every` that `msgs` are still being
-/// worked on.
-async fn with_progress<F: Future>(
-    fut: F,
-    msgs: &[&jetstream::Message],
+/// Every `every`, tell JetStream that each message not settled yet is still
+/// being worked on. Never resolves; after `max` it goes quiet (logging once)
+/// so `AckWait` can hand a stuck batch to another writer.
+async fn keep_in_progress(
+    msgs: &[(jetstream::Message, Arc<AtomicBool>)],
     every: Duration,
-) -> F::Output {
-    tokio::pin!(fut);
+    max: Duration,
+) {
+    let give_up = tokio::time::Instant::now() + max;
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
-            out = &mut fut => return out,
-            _ = tick.tick() => {
-                for m in msgs {
-                    if let Err(e) = m.ack_with(AckKind::Progress).await {
-                        tracing::debug!("progress ack failed: {e}");
-                    }
-                }
+        tick.tick().await;
+        if tokio::time::Instant::now() >= give_up {
+            let unsettled = msgs
+                .iter()
+                .filter(|(_, d)| !d.load(Ordering::Relaxed))
+                .count();
+            tracing::warn!(
+                unsettled,
+                max_secs = max.as_secs(),
+                "History batch still unfinished; no more progress acks, so its unsettled \
+                 messages will be re-delivered after AckWait"
+            );
+            return std::future::pending().await;
+        }
+        for (m, done) in msgs {
+            if done.load(Ordering::Relaxed) {
+                continue;
+            }
+            if let Err(e) = m.ack_with(AckKind::Progress).await {
+                metrics::counter!("pulsoid_history_ack_errors_total", "kind" => "progress")
+                    .increment(1);
+                tracing::debug!("progress ack failed: {e}");
             }
         }
     }

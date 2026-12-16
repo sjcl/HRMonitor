@@ -5,7 +5,7 @@
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -55,11 +55,11 @@ async fn stop(handle: (CancellationToken, tokio::task::JoinHandle<()>)) {
 }
 
 fn sink(env: &Env) -> JetStreamSink {
-    JetStreamSink {
-        js: env.js.clone(),
-        subject: env.names.subject.clone(),
-        ack_timeout: Duration::from_secs(2),
-    }
+    JetStreamSink::new(
+        env.js.clone(),
+        env.names.subject.clone(),
+        Duration::from_secs(2),
+    )
 }
 
 async fn publish_batch(env: &Env, batch: &HistoryBatch) {
@@ -134,7 +134,8 @@ async fn setup_is_idempotent_concurrent_and_never_rewrites_a_stream() {
         panic!("must not re-create");
     };
     assert_eq!(mismatches.len(), 1, "{mismatches:?}");
-    assert!(mismatches[0].starts_with("max_bytes"));
+    assert_eq!(mismatches[0].field, "max_bytes");
+    assert_eq!(mismatches[0].severity, common::history::Severity::Warn);
     assert_eq!(env.stream_messages(&env.names.stream).await, 1);
     let mut stream = env.js.get_stream(&env.names.stream).await.unwrap();
     assert_eq!(
@@ -307,17 +308,15 @@ async fn a_full_stream_refuses_new_messages_and_keeps_old_ones() {
 #[derive(Clone)]
 struct FlakyStore {
     inner: PgStore,
-    fail: Arc<AtomicU32>,
-    pings_fail: Arc<AtomicU32>,
+    /// Remaining failures; counts down past zero (signed, so `fetch_sub`
+    /// works on every supported toolchain).
+    fail: Arc<AtomicI64>,
+    pings_fail: Arc<AtomicI64>,
 }
 
 impl RowStore for FlakyStore {
     async fn insert(&self, rows: &[HistoryRow]) -> Result<u64, sqlx::Error> {
-        if self
-            .fail
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        if self.fail.fetch_sub(1, Ordering::SeqCst) > 0 {
             return Err(sqlx::Error::PoolTimedOut);
         }
         self.inner.insert(rows).await
@@ -326,11 +325,7 @@ impl RowStore for FlakyStore {
         self.inner.refresh_aggregate(from, to).await
     }
     async fn ping(&self) -> Result<(), sqlx::Error> {
-        if self
-            .pings_fail
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        if self.pings_fail.fetch_sub(1, Ordering::SeqCst) > 0 {
             return Err(sqlx::Error::PoolTimedOut);
         }
         self.inner.ping().await
@@ -354,8 +349,8 @@ async fn database_errors_are_retried_not_discarded() {
     // "2 retries, then discard" writer survived.
     let store = FlakyStore {
         inner: PgStore(env.db.clone()),
-        fail: Arc::new(AtomicU32::new(5)),
-        pings_fail: Arc::new(AtomicU32::new(3)),
+        fail: Arc::new(AtomicI64::new(5)),
+        pings_fail: Arc::new(AtomicI64::new(3)),
     };
     let writer = spawn_writer(&env, store.clone(), fast_writer());
     assert!(
@@ -364,7 +359,8 @@ async fn database_errors_are_retried_not_discarded() {
         })
         .await
     );
-    assert_eq!(store.fail.load(Ordering::SeqCst), 0);
+    // Counts down past zero: every injected failure was used.
+    assert!(store.fail.load(Ordering::SeqCst) <= 0);
     assert!(
         wait_until(Duration::from_secs(5), || async {
             env.stream_messages(&env.names.stream).await == 0
