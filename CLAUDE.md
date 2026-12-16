@@ -75,6 +75,8 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   チャネルは最後の購読ガード drop でマップから削除。グループ接続は `StreamMap` でメンバー別購読を動的に insert / remove
 - NATS `perm.changed` を subscribe → 他人/グループを見る接続が即時に DB で再認可し、失っていれば close code `4403`。
   定期の再認可 (DB) はセーフティネットで `WS_REAUTH_INTERVAL_SECS` (既定 300 秒)。セッション再確認 (Redis) の 30 秒周期とは別のタイマー
+- 巻き戻り防止: ソケットごとに最後に送った `recorded_at` より厳密に古い値は送らない (同じ秒は通す。NATS 更新と self-heal の両方)。
+  self-heal がキー欠落で「値なし」を送るのは、最後に送った値が TTL (6h) を過ぎたときだけ (Redis 障害中に表示を消さない)
 - 30 秒ごとに Ping、クライアントから 90 秒何も届かなければ切断。1 ユーザーの同時接続は `WS_MAX_CONNECTIONS_PER_USER` (既定 10) まで、超過は 429
 - 起動時に DB から `latest_bpm:*` を `SET NX EX` で warm-up (pulsoid-ingest 書き込みを上書きしない)
 - `/api/ws/me`, `/api/ws/users/{id}`, `/api/ws/groups/{id}` を配信
@@ -92,6 +94,9 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   履歴行は全ワーカー共有の `BatchWriter` (`src/batch_writer.rs`、bounded mpsc 4096、`try_send`) へ。満杯ならドロップ + `pulsoid_batch_dropped_total`。
   500 件 or 5 秒で `insert_samples_multi` (複数ユーザー 1 クエリ)、DB エラーは 2 回リトライ後に破棄。終了時は `shutdown_all` → `flush_and_join`。
   最新値の判定は api-backend の ingest API と同じ `record_live` なので、staleness / 巻き戻り防止のルールは 1 か所
+- **Redis はライブ配信の前提ではない**: `record_live` の CAS は 200ms (`LATEST_BPM_REDIS_TIMEOUT`) で打ち切り、エラー / タイムアウト時は
+  警告 + `latest_bpm_cache_failures_total` のうえで `hr.received` を publish する (`LatestOutcome::Degraded`)。Stale (ローカル判定) と
+  Superseded (Redis が新しい値を保持) では publish しない。ワーカーは Redis 失敗をフレームのエラーにしない
 - OAuth token 期限は passive に検知: 期限に近い行への WS 接続を見送り、同居する refresher が `revision` を bump したら自然に世代交代
 - 接続中は 30 秒ごとに WS Ping を送信。Text/Binary/Ping/Pong を 90 秒間まったく受信しなければ半開き接続とみなし、
   既存の再接続経路 (pending + backoff) へ合流する (terminal error にはしない)

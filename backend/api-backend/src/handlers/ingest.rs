@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 
 use common::auth::AuthenticatedUser;
 use common::error::AppError;
-use common::ingest::{HeartRateSample, IngestError, LatestOutcome, RecordOutcome, record_samples};
+use common::ingest::{HeartRateSample, LatestOutcome, RecordOutcome, record_samples};
 use common::time::unix_now_secs;
 
 use crate::AppState;
@@ -348,14 +348,19 @@ pub fn validate_samples(
 /// * `accepted` — stored, and the newest sample became the live value.
 /// * `stale` / `superseded` — stored as history only (too old for live, or a
 ///   newer reading is already live). Normal for back-filling clients.
-/// * `latest_error` — stored, but the Redis live-value write failed.
+/// * `cache_degraded` — stored and published live, but the Redis live-value
+///   write failed or timed out (the cache is best-effort).
 /// * `db_error` — nothing stored.
-pub fn ingest_outcome_label(result: &Result<RecordOutcome, IngestError>) -> &'static str {
+pub fn ingest_outcome_label(result: &Result<RecordOutcome, sqlx::Error>) -> &'static str {
     match result {
         Ok(RecordOutcome {
             latest: LatestOutcome::Updated,
             ..
         }) => "accepted",
+        Ok(RecordOutcome {
+            latest: LatestOutcome::Degraded,
+            ..
+        }) => "cache_degraded",
         Ok(RecordOutcome {
             latest: LatestOutcome::Stale,
             ..
@@ -369,8 +374,7 @@ pub fn ingest_outcome_label(result: &Result<RecordOutcome, IngestError>) -> &'st
             latest: LatestOutcome::Empty,
             ..
         }) => "empty",
-        Err(IngestError::Redis(_)) => "latest_error",
-        Err(IngestError::Db(_)) => "db_error",
+        Err(_) => "db_error",
     }
 }
 
@@ -387,7 +391,7 @@ fn json_rejection(rejection: JsonRejection) -> Response {
 pub async fn ingest_heart_rates(
     State(state): State<Arc<AppState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
-    Extension(IngestTokenId(token_id)): Extension<IngestTokenId>,
+    Extension(IngestTokenId(_)): Extension<IngestTokenId>,
     body: Result<Json<IngestRequest>, JsonRejection>,
 ) -> Result<Response, AppError> {
     let Json(body) = match body {
@@ -415,15 +419,11 @@ pub async fn ingest_heart_rates(
     )
     .increment(samples.len() as u64);
 
-    match result {
-        Ok(_) => {}
-        Err(IngestError::Db(e)) => return Err(e.into()),
-        // History is stored; only the live value is behind. A retry would be
-        // harmless (history writes are idempotent) but pointless, so this is
-        // still a success. The next request refreshes live state.
-        Err(e @ IngestError::Redis(_)) => {
-            tracing::warn!(user_id = %auth_user.id, token_id = %token_id, "{e}");
-        }
+    // A Redis failure is not an error here: history is stored and the sample
+    // was published live (`record_live` logs it); only the cache is behind,
+    // and a retry would not help it.
+    if let Err(e) = result {
+        return Err(e.into());
     }
 
     Ok(Json(IngestResponse {
@@ -693,7 +693,11 @@ mod tests {
             "superseded"
         );
         assert_eq!(
-            ingest_outcome_label(&Err(IngestError::Db(sqlx::Error::PoolTimedOut))),
+            ingest_outcome_label(&ok(LatestOutcome::Degraded)),
+            "cache_degraded"
+        );
+        assert_eq!(
+            ingest_outcome_label(&Err(sqlx::Error::PoolTimedOut)),
             "db_error"
         );
     }

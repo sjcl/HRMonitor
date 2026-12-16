@@ -41,7 +41,7 @@ oauth = ["dep:reqwest", "dep:urlencoding"]
 redis-conn = ["dep:redis"]
 # Shared heart-rate write path (`ingest`): DB history, latest_bpm
 # compare-and-set, hr.received publish. Used by pulsoid-ingest and api-backend.
-ingest = ["redis-conn", "dep:async-nats", "dep:tokio"]
+ingest = ["redis-conn", "dep:async-nats", "dep:tokio", "dep:metrics"]
 # Log initialisation (`LOG_FORMAT=json|pretty`), the Prometheus recorder and
 # the internal-only `:9090` admin listener (`/metrics`, `/healthz`). Enabled by
 # every long-running service.
@@ -64,5 +64,5 @@ web = ["dep:axum", "dep:url", "redis-conn", "dep:sha2", "dep:hex"]
 session-issue = ["web"]
 
 [dev-dependencies]
-tokio = { version = "1.51.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.51.1", features = ["macros", "rt-multi-thread", "test-util"] }
 tower = { version = "0.5.3", features = ["util"] }

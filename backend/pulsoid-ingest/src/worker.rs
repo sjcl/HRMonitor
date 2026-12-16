@@ -578,13 +578,17 @@ async fn persist_terminal_error_best_effort(
 
 /// One Pulsoid frame: live path now, history later.
 ///
-/// 1. **Live** — `latest_bpm` compare-and-set and, if it wrote, `hr.received`,
-///    via the same [`record_live`] the HTTP ingest uses, so staleness and
-///    ordering rules stay in one place. Done inline: viewers see the reading
-///    as fast as before.
+/// 1. **Live** — `latest_bpm` compare-and-set and `hr.received`, via the same
+///    [`record_live`] the HTTP ingest uses, so staleness and ordering rules
+///    stay in one place. Done inline: viewers see the reading as fast as
+///    before. Bounded in time and infallible: a slow or failing Redis only
+///    downgrades the cache (logged and counted inside `record_live`) and the
+///    reading is still published, so it is not an error of this frame.
 /// 2. **History** — queued for the shared [`BatchSender`]; never waits on the
-///    database. Queued even when step 1 failed: Redis being down does not
-///    make the measurement any less real.
+///    database. Queued whatever step 1 did: Redis being down does not make
+///    the measurement any less real.
+///
+/// `Err` only for a frame that could not be parsed or validated.
 async fn handle_message(
     nats: &async_nats::Client,
     redis: &mut redis::aio::ConnectionManager,
@@ -596,7 +600,7 @@ async fn handle_message(
     let sample = parse_message(text, now)?;
     metrics::counter!("pulsoid_samples_received_total").increment(1);
 
-    let live = record_live(nats, redis, user_id, sample, now).await;
+    record_live(nats, redis, user_id, sample, now).await;
 
     batch.enqueue(BatchRow {
         user_id: user_id.to_owned(),
@@ -605,8 +609,7 @@ async fn handle_message(
         received_at: now,
     });
 
-    live.map(|_| ())
-        .map_err(|e| format!("latest_bpm Redis write failed (history still queued): {e}"))
+    Ok(())
 }
 
 /// Parse and validate one Pulsoid frame. `measured_at` is in milliseconds;

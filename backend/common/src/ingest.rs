@@ -16,9 +16,18 @@
 //!    cached value is not newer than it. (b) is checked and written atomically
 //!    in Redis ([`UPDATE_LATEST_SCRIPT`]), so a client back-filling the past
 //!    can never roll the live value backwards, whatever order requests land in.
-//! 3. **Live** — `hr.received` is published only when step 2 actually wrote.
-//!    Best-effort: history and the cache are already correct, and the next
-//!    sample refreshes live state.
+//! 3. **Live** — `hr.received` is published when step 2 wrote, and also when
+//!    step 2 could not get an answer from Redis (error, or no reply within
+//!    [`LATEST_BPM_REDIS_TIMEOUT`]). It is *not* published when step 2 said
+//!    `Stale` (decided locally, before Redis) or `Superseded` (Redis answered
+//!    that it holds something newer). Best-effort: the next sample refreshes
+//!    live state.
+//!
+//! The cache is best-effort, the live stream is not: a slow or dead Redis
+//! must not stop viewers from seeing heart rates, nor hold up a Pulsoid read
+//! loop. While Redis is failing, the ordering guarantee of (b) is gone, so
+//! ws-gateway also refuses, per socket, to send a `recorded_at` older than the
+//! one it last sent for that user.
 //!
 //! pulsoid-ingest runs steps 2–3 per frame through [`record_live`] and defers
 //! step 1 to a shared batch writer that flushes rows of many users at once
@@ -29,6 +38,7 @@
 use std::time::Duration;
 
 use sqlx::PgPool;
+use tokio::time::timeout;
 
 use crate::messages::{HeartRateReceived, subjects};
 use crate::redis_keys::{latest_bpm_key, latest_bpm_ttl_secs, serialize_latest_bpm};
@@ -36,6 +46,12 @@ use crate::redis_keys::{latest_bpm_key, latest_bpm_ttl_secs, serialize_latest_bp
 /// Upper bound on the `hr.received` publish. The publish is a hint; it must not
 /// hold up the caller (a WebSocket read loop, an HTTP response).
 pub const HR_RECEIVED_PUBLISH_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Upper bound on the `latest_bpm` compare-and-set. The connection manager's
+/// own response timeout (2 s) is sized for request handlers; a Pulsoid read
+/// loop handles about one frame a second and cannot wait that long on a cache.
+/// Past this the write is abandoned and the sample is published anyway.
+pub const LATEST_BPM_REDIS_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// A single heart-rate measurement, already validated by the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +66,9 @@ pub struct HeartRateSample {
 pub enum LatestOutcome {
     /// The cache was updated and a live notification was attempted.
     Updated,
+    /// Redis failed or did not answer in time, so whether the cache holds
+    /// something newer is unknown; a live notification was attempted anyway.
+    Degraded,
     /// The newest sample is older than the cache TTL; history only.
     Stale,
     /// The cache already holds a newer measurement; history only.
@@ -66,26 +85,81 @@ pub struct RecordOutcome {
     pub latest: LatestOutcome,
 }
 
+/// Why the `latest_bpm` compare-and-set produced no answer.
 #[derive(Debug)]
-pub enum IngestError {
-    /// Nothing was recorded.
-    Db(sqlx::Error),
-    /// History was recorded; the latest value and live notification were not.
+pub enum LatestCacheError {
     Redis(redis::RedisError),
+    /// No reply within [`LATEST_BPM_REDIS_TIMEOUT`]. The command may still run
+    /// later; that is harmless, it is the same compare-and-set.
+    Timeout,
 }
 
-impl std::fmt::Display for IngestError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl LatestCacheError {
+    /// Fixed metric label.
+    pub fn as_label(&self) -> &'static str {
         match self {
-            IngestError::Db(e) => write!(f, "DB insert error: {e}"),
-            IngestError::Redis(e) => {
-                write!(f, "latest_bpm Redis write failed after DB insert: {e}")
-            }
+            LatestCacheError::Redis(_) => "error",
+            LatestCacheError::Timeout => "timeout",
         }
     }
 }
 
-impl std::error::Error for IngestError {}
+impl std::fmt::Display for LatestCacheError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LatestCacheError::Redis(e) => write!(f, "latest_bpm Redis write failed: {e}"),
+            LatestCacheError::Timeout => write!(
+                f,
+                "latest_bpm Redis write timed out after {} ms",
+                LATEST_BPM_REDIS_TIMEOUT.as_millis()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LatestCacheError {}
+
+/// The `latest_bpm` store. Implemented by Redis; a seam so the live-path rules
+/// in [`record_live`] can be tested against failing and hanging stores.
+pub trait LatestCache {
+    /// Run [`UPDATE_LATEST_SCRIPT`] for `update`: `Ok(true)` if written,
+    /// `Ok(false)` if the stored value is strictly newer.
+    fn compare_and_set(
+        &mut self,
+        update: &HeartRateReceived,
+        ttl_secs: u64,
+    ) -> impl Future<Output = Result<bool, redis::RedisError>> + Send;
+}
+
+impl LatestCache for redis::aio::ConnectionManager {
+    async fn compare_and_set(
+        &mut self,
+        update: &HeartRateReceived,
+        ttl_secs: u64,
+    ) -> Result<bool, redis::RedisError> {
+        let written: i64 = redis::Script::new(UPDATE_LATEST_SCRIPT)
+            .key(latest_bpm_key(&update.user_id))
+            .arg(serialize_latest_bpm(update))
+            .arg(update.recorded_at)
+            .arg(ttl_secs)
+            .invoke_async(self)
+            .await?;
+        Ok(written == 1)
+    }
+}
+
+/// Where `hr.received` goes. Implemented by NATS; a seam for tests like
+/// [`LatestCache`].
+pub trait LivePublisher {
+    /// Best-effort and time-bounded: never fails, never blocks for long.
+    fn publish_hr_received(&self, update: &HeartRateReceived) -> impl Future<Output = ()> + Send;
+}
+
+impl LivePublisher for async_nats::Client {
+    async fn publish_hr_received(&self, update: &HeartRateReceived) {
+        publish_hr_received(self, update).await;
+    }
+}
 
 /// Compare-and-set for `latest_bpm`.
 ///
@@ -121,7 +195,8 @@ pub fn newest_sample(samples: &[HeartRateSample]) -> Option<HeartRateSample> {
 /// Record a batch of samples for `user_id`. See the module docs for the rules.
 ///
 /// `now` is unix seconds; it becomes `received_at` and anchors the staleness
-/// check. An empty batch is a no-op.
+/// check. An empty batch is a no-op. Only the history write can fail: a Redis
+/// problem shows up as [`LatestOutcome::Degraded`].
 pub async fn record_samples(
     db: &PgPool,
     nats: &async_nats::Client,
@@ -129,7 +204,7 @@ pub async fn record_samples(
     user_id: &str,
     samples: &[HeartRateSample],
     now: i64,
-) -> Result<RecordOutcome, IngestError> {
+) -> Result<RecordOutcome, sqlx::Error> {
     let Some(newest) = newest_sample(samples) else {
         return Ok(RecordOutcome {
             inserted: 0,
@@ -137,36 +212,50 @@ pub async fn record_samples(
         });
     };
 
-    let inserted = insert_samples(db, user_id, samples, now)
-        .await
-        .map_err(IngestError::Db)?;
+    let inserted = insert_samples(db, user_id, samples, now).await?;
 
-    let latest = record_live(nats, redis, user_id, newest, now)
-        .await
-        .map_err(IngestError::Redis)?;
+    let latest = record_live(nats, redis, user_id, newest, now).await;
 
     Ok(RecordOutcome { inserted, latest })
 }
 
-/// Steps 2 and 3 alone: offer `sample` as the live value and, if it became
-/// the live value, publish `hr.received`.
+/// Steps 2 and 3 alone: offer `sample` as the live value and, unless it is
+/// stale or Redis holds something newer, publish `hr.received`.
 ///
 /// For callers that persist history on their own schedule (pulsoid-ingest's
-/// batch writer). Callers must not skip history on a Redis error: the sample
-/// is still a real measurement.
-pub async fn record_live(
-    nats: &async_nats::Client,
-    redis: &mut redis::aio::ConnectionManager,
+/// batch writer). Infallible: a Redis error or timeout is logged, counted in
+/// `latest_bpm_cache_failures_total` and degrades to publishing without the
+/// cache ([`LatestOutcome::Degraded`]). Bounded by
+/// [`LATEST_BPM_REDIS_TIMEOUT`] + [`HR_RECEIVED_PUBLISH_TIMEOUT`].
+pub async fn record_live<P, C>(
+    nats: &P,
+    redis: &mut C,
     user_id: &str,
     sample: HeartRateSample,
     now: i64,
-) -> Result<LatestOutcome, redis::RedisError> {
-    Ok(match update_latest(redis, user_id, sample, now).await? {
-        LatestWrite::Written(update) => {
-            publish_hr_received(nats, &update).await;
+) -> LatestOutcome
+where
+    P: LivePublisher + ?Sized,
+    C: LatestCache + ?Sized,
+{
+    match update_latest(redis, user_id, sample, now).await {
+        Ok(LatestWrite::Written(update)) => {
+            nats.publish_hr_received(&update).await;
             LatestOutcome::Updated
         }
-        LatestWrite::Stale => {
+        Err(e) => {
+            metrics::counter!("latest_bpm_cache_failures_total", "reason" => e.as_label())
+                .increment(1);
+            tracing::warn!(
+                user_id = %user_id,
+                recorded_at = sample.recorded_at,
+                "{e}; publishing hr.received without the cache"
+            );
+            nats.publish_hr_received(&live_update(user_id, sample, now))
+                .await;
+            LatestOutcome::Degraded
+        }
+        Ok(LatestWrite::Stale) => {
             tracing::info!(
                 user_id = %user_id,
                 recorded_at = sample.recorded_at,
@@ -176,7 +265,7 @@ pub async fn record_live(
             );
             LatestOutcome::Stale
         }
-        LatestWrite::Superseded => {
+        Ok(LatestWrite::Superseded) => {
             tracing::debug!(
                 user_id = %user_id,
                 recorded_at = sample.recorded_at,
@@ -184,7 +273,16 @@ pub async fn record_live(
             );
             LatestOutcome::Superseded
         }
-    })
+    }
+}
+
+fn live_update(user_id: &str, sample: HeartRateSample, now: i64) -> HeartRateReceived {
+    HeartRateReceived {
+        user_id: user_id.to_string(),
+        bpm: sample.bpm,
+        recorded_at: sample.recorded_at,
+        received_at: now,
+    }
 }
 
 /// Upsert one user's samples into `heart_rate_records` with one statement.
@@ -294,37 +392,38 @@ pub enum LatestWrite {
 /// Write `sample` to `latest_bpm` unless it is stale or older than the cached
 /// value. Atomic in Redis; see [`UPDATE_LATEST_SCRIPT`].
 ///
-/// This is the authoritative latest-state write: ws-gateway's snapshot and
-/// self-heal read only from here, which is why a failure must suppress the
-/// live publish (viewers would otherwise see a value that then rolls back).
-pub async fn update_latest(
-    redis: &mut redis::aio::ConnectionManager,
+/// Staleness is decided locally, before Redis is contacted, so a stale sample
+/// is `Stale` even while Redis is down. The Redis round-trip is bounded by
+/// [`LATEST_BPM_REDIS_TIMEOUT`].
+///
+/// ws-gateway's snapshot and self-heal read from here, so this is still the
+/// latest state viewers converge to once Redis is healthy.
+pub async fn update_latest<C>(
+    redis: &mut C,
     user_id: &str,
     sample: HeartRateSample,
     now: i64,
-) -> Result<LatestWrite, redis::RedisError> {
+) -> Result<LatestWrite, LatestCacheError>
+where
+    C: LatestCache + ?Sized,
+{
     // Anchored on `recorded_at`, not `now`: a measurement already older than
     // the TTL must not become "latest". Future timestamps get the full TTL.
     let Some(ttl) = latest_bpm_ttl_secs(now, sample.recorded_at) else {
         return Ok(LatestWrite::Stale);
     };
 
-    let update = HeartRateReceived {
-        user_id: user_id.to_string(),
-        bpm: sample.bpm,
-        recorded_at: sample.recorded_at,
-        received_at: now,
-    };
+    let update = live_update(user_id, sample, now);
 
-    let written: i64 = redis::Script::new(UPDATE_LATEST_SCRIPT)
-        .key(latest_bpm_key(user_id))
-        .arg(serialize_latest_bpm(&update))
-        .arg(sample.recorded_at)
-        .arg(ttl)
-        .invoke_async(redis)
-        .await?;
+    let written = timeout(
+        LATEST_BPM_REDIS_TIMEOUT,
+        redis.compare_and_set(&update, ttl),
+    )
+    .await
+    .map_err(|_| LatestCacheError::Timeout)?
+    .map_err(LatestCacheError::Redis)?;
 
-    Ok(if written == 1 {
+    Ok(if written {
         LatestWrite::Written(update)
     } else {
         LatestWrite::Superseded
@@ -394,5 +493,140 @@ mod tests {
     fn newest_tie_prefers_the_later_entry() {
         let batch = [s(60, 300), s(61, 300), s(50, 100)];
         assert_eq!(newest_sample(&batch), Some(s(61, 300)));
+    }
+
+    // --- record_live: cache is best-effort, the live publish is not -------
+
+    use crate::redis_keys::LATEST_BPM_TTL_SECS;
+    use std::sync::Mutex;
+
+    const NOW: i64 = 1_700_000_000;
+
+    /// How the fake `latest_bpm` store answers.
+    enum Reply {
+        Written,
+        Newer,
+        Fail,
+        Hang,
+    }
+
+    struct FakeCache {
+        reply: Reply,
+        calls: usize,
+    }
+
+    impl FakeCache {
+        fn new(reply: Reply) -> Self {
+            Self { reply, calls: 0 }
+        }
+    }
+
+    impl LatestCache for FakeCache {
+        async fn compare_and_set(
+            &mut self,
+            _update: &HeartRateReceived,
+            _ttl_secs: u64,
+        ) -> Result<bool, redis::RedisError> {
+            self.calls += 1;
+            match self.reply {
+                Reply::Written => Ok(true),
+                Reply::Newer => Ok(false),
+                Reply::Fail => Err(redis::RedisError::from(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "redis down",
+                ))),
+                Reply::Hang => std::future::pending().await,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeNats(Mutex<Vec<HeartRateReceived>>);
+
+    impl FakeNats {
+        fn published(&self) -> Vec<HeartRateReceived> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl LivePublisher for FakeNats {
+        async fn publish_hr_received(&self, update: &HeartRateReceived) {
+            self.0.lock().unwrap().push(update.clone());
+        }
+    }
+
+    fn expected(sample: HeartRateSample) -> HeartRateReceived {
+        HeartRateReceived {
+            user_id: "u1".into(),
+            bpm: sample.bpm,
+            recorded_at: sample.recorded_at,
+            received_at: NOW,
+        }
+    }
+
+    async fn run(reply: Reply, sample: HeartRateSample) -> (LatestOutcome, usize, FakeNats) {
+        let nats = FakeNats::default();
+        let mut cache = FakeCache::new(reply);
+        let out = record_live(&nats, &mut cache, "u1", sample, NOW).await;
+        (out, cache.calls, nats)
+    }
+
+    #[tokio::test]
+    async fn written_publishes() {
+        let sample = s(72, NOW - 1);
+        let (out, calls, nats) = run(Reply::Written, sample).await;
+        assert_eq!(out, LatestOutcome::Updated);
+        assert_eq!(calls, 1);
+        assert_eq!(nats.published(), [expected(sample)]);
+    }
+
+    #[tokio::test]
+    async fn redis_error_still_publishes() {
+        let sample = s(72, NOW - 1);
+        let (out, calls, nats) = run(Reply::Fail, sample).await;
+        assert_eq!(out, LatestOutcome::Degraded);
+        assert_eq!(calls, 1);
+        assert_eq!(nats.published(), [expected(sample)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn redis_timeout_still_publishes_within_the_bound() {
+        let sample = s(72, NOW - 1);
+        let started = tokio::time::Instant::now();
+        let (out, calls, nats) = run(Reply::Hang, sample).await;
+        assert_eq!(out, LatestOutcome::Degraded);
+        assert_eq!(calls, 1);
+        assert_eq!(nats.published(), [expected(sample)]);
+        assert_eq!(started.elapsed(), LATEST_BPM_REDIS_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn superseded_does_not_publish() {
+        let (out, calls, nats) = run(Reply::Newer, s(72, NOW - 1)).await;
+        assert_eq!(out, LatestOutcome::Superseded);
+        assert_eq!(calls, 1);
+        assert!(nats.published().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_touches_neither_redis_nor_nats() {
+        let stale = s(72, NOW - LATEST_BPM_TTL_SECS as i64);
+        // Whatever Redis would have said — including failing — is never asked.
+        for reply in [Reply::Written, Reply::Fail, Reply::Hang] {
+            let (out, calls, nats) = run(reply, stale).await;
+            assert_eq!(out, LatestOutcome::Stale);
+            assert_eq!(calls, 0, "a stale sample must not reach Redis");
+            assert!(nats.published().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn update_latest_reports_timeout() {
+        let mut cache = FakeCache::new(Reply::Hang);
+        let err = update_latest(&mut cache, "u1", s(72, NOW), NOW)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LatestCacheError::Timeout));
+        assert_eq!(err.as_label(), "timeout");
     }
 }

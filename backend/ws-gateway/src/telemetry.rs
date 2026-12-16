@@ -122,6 +122,14 @@ pub fn record_lagged(channel: &'static str, missed: u64) {
     metrics::counter!("ws_broadcast_lagged_messages_total", "channel" => channel).increment(missed);
 }
 
+/// A value withheld because the socket already sent a newer `recorded_at`
+/// for that user. `source` = `hub` (an `hr.received` update) / `self_heal`
+/// (the periodic Redis re-read). Non-zero mostly while Redis is failing and
+/// the ingest path publishes without its compare-and-set.
+pub fn record_rollback_suppressed(source: &'static str) {
+    metrics::counter!("ws_rollback_suppressed_total", "source" => source).increment(1);
+}
+
 // ---------------------------------------------------------------------------
 // Attributing refusals to the guard that produced them
 // ---------------------------------------------------------------------------
