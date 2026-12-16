@@ -64,6 +64,35 @@ services:
     # JetStream flushes and closes its files on SIGTERM.
     stop_grace_period: 30s
 
+  # One-shot, before `migration`: brings the TimescaleDB extension in every
+  # database up to the version the running image ships
+  # (`ALTER EXTENSION timescaledb UPDATE`). A new image tag alone only swaps
+  # the shared libraries; the extension inside the existing databases stays
+  # at the old version. A no-op (three catalog reads) when nothing changed;
+  # refuses major versions, downgrades and pre-releases without touching
+  # anything. See scripts/upgrade-timescaledb.sh and docs/architecture.md
+  # 「TimescaleDB の更新」.
+  #
+  # Same image as `timescaledb`, written out twice on purpose: Renovate's
+  # docker-compose manager only picks up `image:` lines that name the image
+  # literally (a YAML alias would hide it). Renovate bumps both lines in one
+  # PR, and CI fails if they ever differ.
+  timescaledb-upgrade:
+    image: timescale/timescaledb:2.29.2-pg18
+    entrypoint: ["/bin/sh", "/scripts/upgrade-timescaledb.sh"]
+    environment:
+      - PGHOST=timescaledb
+      - PGPORT=5432
+      - PGUSER=hrmonitor
+      - PGPASSWORD=hrmonitor
+      - PGDATABASE=hrmonitor
+    volumes:
+      - ./scripts/upgrade-timescaledb.sh:/scripts/upgrade-timescaledb.sh:ro
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    restart: "no"
+
   # One-shot. Reuses the image the `hrmonitor` service builds: same tag, no
   # `build:` of its own, and `pull_policy: never` so it is never looked up in
   # a registry. `docker compose up` builds every image before creating any
@@ -77,6 +106,8 @@ services:
     depends_on:
       timescaledb:
         condition: service_healthy
+      timescaledb-upgrade:
+        condition: service_completed_successfully
     restart: "no"
 
   # Every backend role in one process: HTTP API (:3001), WebSocket fan-out

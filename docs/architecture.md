@@ -36,7 +36,8 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
 |---|---|
 | `nginx` | SPA のビルドと配信、リバースプロキシ、セキュリティヘッダ |
 | `hrmonitor` | バックエンド全ロール (`hrmonitor all`)。下表のロールを 1 プロセスで並列起動 |
-| `migration` | `hrmonitor` と同じイメージで `hrmonitor migrate` を一度だけ実行 |
+| `timescaledb-upgrade` | `timescaledb` と同じイメージで `scripts/upgrade-timescaledb.sh` を一度だけ実行 (TimescaleDB 拡張の更新、「TimescaleDB の更新」) |
+| `migration` | `hrmonitor` と同じイメージで `hrmonitor migrate` を一度だけ実行 (`timescaledb-upgrade` の成功後) |
 | `timescaledb` | 心拍時系列 (hypertable) とユーザー / グループ |
 | `redis` | 最新心拍キャッシュ + ログインセッション (唯一の保存先、AOF 有効) |
 | `nats` | サービス間メッセージング (ライブは Core NATS)。心拍履歴の永続キューに JetStream (File storage、`nats-data` ボリューム、`nats/nats.conf`) |
@@ -671,6 +672,84 @@ fsync は `sync_interval` (既定 2 分、本構成では変更していない) 
 2. 0 にならない (DB 障害中など) 場合は、旧バージョンに戻した後も新バージョンのイメージで `hrmonitor history-writer` を一時的に起動して消化させる
    (DB スキーマは後方互換: `received_at` の精度と集約ポリシーだけで、旧版も新しい行を読める)。
 3. 消化後に Stream を残すか消すかは任意 (`nats stream rm HR_HISTORY`)。DLQ は調査が済むまで残す。
+
+## TimescaleDB の更新
+
+`timescale/timescaledb` のイメージを新しいタグにしてコンテナを作り直しても、入れ替わるのは共有ライブラリだけで、
+既存の DB 内の拡張は古いバージョンのまま残る (`CREATE EXTENSION IF NOT EXISTS` は既存の拡張を更新せず、SQLx の適用済みマイグレーションは再実行されない)。
+更新には各 DB で `ALTER EXTENSION timescaledb UPDATE` が要る。
+
+### `timescaledb-upgrade` サービス
+
+Compose の one-shot サービスで、`timescaledb` が healthy になった後、`migration` の前に毎回走る (`migration` は `service_completed_successfully` で依存)。
+常駐コンテナは増えない。イメージは `timescaledb` と同じなので、追加のビルドも pull も無い。
+
+- 更新先は `pg_available_extensions.default_version` (= 起動中のイメージが提供するバージョン)。スクリプトにバージョンを書かないので、タグを上げるだけでよい
+- 接続を許す全 DB (`datallowconn`) を対象にする。公式イメージはアプリ DB に加えて `postgres` と `template1` にも拡張を作る
+- まず全 DB を検証し、1 つでも拒否条件に当たれば**どの DB も変更せず** exit 1 (`migration` と `hrmonitor` は起動しない)。拒否条件:
+  メジャー変更 (2.x → 3.x)、ダウングレード、`X.Y.Z` 以外 (プレリリース)、`pg_extension_update_paths` に経路が無い。
+  ダウングレードしたイメージでは旧ライブラリが無く DB を読めないので、その旨を出して止まる
+- `ALTER EXTENSION` は DB ごとに新しい `psql -X` 接続の最初の文として実行する (旧ライブラリをロード済みのセッションでは正しく更新できない)。
+  実行後に `extversion` が更新先と一致することを確かめる
+- DB をまたいだ単一トランザクションにはできないので、途中で失敗すると前の DB は更新済みのまま残る。再実行すれば続きから進む (冪等)
+- 更新不要なら 3 つのカタログを読むだけで exit 0。通常のデプロイでも毎回走らせてよい
+- 同時に 2 つ走らせない前提 (Compose の one-shot)。手で実行するときは
+  `docker compose -f docker-compose.yml run --rm timescaledb-upgrade`
+
+イメージ名は `docker-compose.yml` の 2 か所 (`timescaledb` / `timescaledb-upgrade`) と CI の service に直接書く。YAML のアンカーで共通化しないのは、
+Renovate の docker-compose マネージャが `image:` 行にイメージ名が書かれたものしか拾わないため。3 か所が食い違うと CI の `docker compose config` ジョブが落ちる。
+
+### Renovate
+
+`renovate.json` の packageRules で `timescale/timescaledb` を扱う。タグは `<TimescaleDB>-pg<PostgreSQL>` で、regex versioning の compatibility を `pg` の数字にしているので:
+
+| 更新 | 扱い |
+|---|---|
+| `2.29.2-pg18` → `2.29.3-pg18` / `2.30.0-pg18` | PR (compose 2 か所 + CI を 1 本で、自動マージなし)。レビュー後にデプロイすれば `timescaledb-upgrade` が拡張を更新 |
+| `2.x` → `3.0.0-pg18` | Dependency Dashboard で承認したときだけ PR。`timescaledb-upgrade` は拒否するので計画的に移行する |
+| `-pg18` → `-pg19` | 提案されない (pg_upgrade か dump/restore が必要。タグの書き換えでは移行できない) |
+| プレリリース (`-rc1` など) / ダウングレード | 提案されない |
+
+### CI のアップグレード試験
+
+`TimescaleDB upgrade` ジョブ (`scripts/test-timescaledb-upgrade.sh OLD NEW`) は PR の base の `docker-compose.yml` から旧イメージを取り、
+旧イメージで DB を作る (マイグレーション、21 日分の心拍、7 日超の圧縮チャンク、`heart_rate_1m` のマテリアライズと圧縮)。
+同じボリュームのまま新イメージで起動し直し、Compose と同じ方法で `upgrade-timescaledb.sh` → マイグレーションを実行して次を確かめる:
+
+- 全 DB の拡張が更新先と一致
+- 生データ・連続集約・日別集約・hypertable / 連続集約の設定・ポリシー (ジョブ)・インデックスが更新前と同一
+- 圧縮チャンクへの ingest と同じ upsert (新しい `received_at` は反映、古いものは no-op、新しいキーの挿入) と UNIQUE の維持
+- 書き換えた圧縮範囲の `refresh_continuous_aggregate` 後、`heart_rate_1m` が生データと完全一致
+- 各ポリシーのジョブを `run_job` で実行できる
+- 2 回目の upgrade が no-op
+
+イメージを変えない PR では旧 = 新になり、データ入りの DB で no-op 経路を確かめる。マイグレーションは PR 側のものを両方のイメージで適用する
+(イメージだけを上げる PR では base と同じ)。ローカルでは `MIGRATE_CMD="backend/target/debug/hrmonitor migrate" scripts/test-timescaledb-upgrade.sh OLD NEW`。
+
+### デプロイ手順 (イメージ更新時)
+
+このリポジトリに CD スクリプトは無い。TimescaleDB のイメージを上げるときは短いメンテナンスを取り、順序を手で守る
+(`depends_on` は起動順を決めるだけで、稼働中の `hrmonitor` を止めてはくれない):
+
+1. `docker compose -f docker-compose.yml pull timescaledb` / `build`
+2. **バックアップを取り、成功を確認する** (失敗したら中止)
+3. `docker compose -f docker-compose.yml stop hrmonitor` (graceful。`hrmonitor all` は ingest も含むので、停止中の Pulsoid の心拍は記録されない)
+4. `docker compose -f docker-compose.yml up -d` — `timescaledb` が新イメージで作り直され、`timescaledb-upgrade` → `migration` → `hrmonitor` の順に起動
+5. `docker compose -f docker-compose.yml logs timescaledb-upgrade` で `updated to` / `nothing to do` を確認し、`hrmonitor` の healthcheck を待つ
+
+フロントエンド / バックエンドだけの更新では DB を作り直さない (`timescaledb-upgrade` は no-op で終わる)。
+
+### ロールバック
+
+`ALTER EXTENSION` の後に旧イメージへ戻すのは安全とは限らない (DB 内の拡張は新バージョンになっていて、旧イメージにそのライブラリは無い)。
+
+| 失敗した所 | 対応 |
+|---|---|
+| イメージ取得 / バックアップ | 中止。現行のまま |
+| `timescaledb-upgrade` が拒否 | 何も変わっていない。タグを戻すか、計画的な移行に切り替える |
+| `ALTER EXTENSION` の途中 | アプリは起動しない。ログで各 DB の状態を確認し、原因を直して再実行 |
+| 拡張の更新後にアプリが失敗 | DB は新バージョンのまま、互換性のある旧アプリ (`hrmonitor`) に戻す。TimescaleDB のイメージは戻さない |
+| DB 自体の復旧が必要 | 更新前のバックアップから復元 |
 
 ## 日別統計と `heart_rate_1m`
 

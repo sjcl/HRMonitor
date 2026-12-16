@@ -23,6 +23,7 @@ backend/
   history-writer/     [lib] history-writer ロール。JetStream HR_HISTORY を Durable Pull Consumer で消費 → TimescaleDB。DLQ 管理コマンド
   migration/          [lib] migrate。DB マイグレーション (migrations/ は crate 相対で sqlx::migrate! が埋め込む)
 frontend/           Vite + React SPA (React Router + TanStack Query + Recharts) — ビルド成果物のみ
+scripts/            upgrade-timescaledb.sh (Compose の timescaledb-upgrade が実行)、test-timescaledb-upgrade.sh (CI のアップグレード試験)
 nats/               nats.conf (JetStream: File storage /data, max_file_store = NATS_MAX_FILE_STORE)
 nginx/              nginx (SPA ビルド + 配信 + リバースプロキシ) — ポート 80。上流は templates/upstreams.conf.template
                     (API_UPSTREAM / WS_UPSTREAM、既定 hrmonitor:3001 / hrmonitor:3002) を公式イメージの envsubst が展開
@@ -270,8 +271,13 @@ docker compose up --build
 - 心拍更新フロー: Pulsoid WS / ingest API → `common::ingest` (Redis latest_bpm を「キャッシュより古くなければ」更新 → 更新時のみ NATS publish。
   DB 保存は ingest API では同期、pulsoid-ingest では JetStream → history-writer で平常 1〜2 秒遅延、DB 障害中は最大 24h 保持) → ws-gateway broadcast → 購読クライアントにpush
 - 日別統計 (`daily-stats`) は `heart_rate_1m` から計算 (生データと完全一致)。集約のリフレッシュ窓は 48 時間 (ingest API の 24h バックフィルと JetStream の 24h 保持を取りこぼさない。それより古い行は writer が明示リフレッシュ)
+- TimescaleDB 拡張の更新: one-shot の `timescaledb-upgrade` (`timescaledb` と同じイメージ、`scripts/upgrade-timescaledb.sh`) が
+  `migration` の前に毎回走り、全 DB で `default_version` まで `ALTER EXTENSION timescaledb UPDATE` (不要なら no-op)。メジャー変更・ダウングレード・
+  プレリリースは全 DB を検証した時点で何も変えずに失敗。イメージ名は compose 2 か所 + CI に直書き (Renovate はアンカーを追えない。CI が一致を検査)。
+  Renovate は `-pgNN` を compatibility として扱い PostgreSQL メジャーは提案しない、TimescaleDB メジャーは Dashboard 承認制。
+  CI の `TimescaleDB upgrade` ジョブが base の旧イメージ → PR のイメージで実アップグレードを試験 (docs/architecture.md「TimescaleDB の更新」)
 - DB マイグレーション: migration crate を `hrmonitor migrate` で実行。Compose の `migration` サービスは `hrmonitor` と同じイメージ
-  (`pull_policy: never`、自前のビルド無し) で、`hrmonitor` は service_completed_successfully で依存
+  (`pull_policy: never`、自前のビルド無し) で、`timescaledb-upgrade` の成功後に走る。`hrmonitor` は service_completed_successfully で依存
 - 共通 web コード (error / auth / access / origin) は `common` crate の `web` feature 配下。`AppError` / `AuthConfig` / `require_auth` / `AuthContext` / `UserIdParam` / `ensure_can_view_user` / `ensure_active_member` / `OriginContext` を api-backend と ws-gateway が共有利用
 - `common` の feature 分割: `web` (セッション検証) と `session-issue` (作成・失効)。ws-gateway crate は前者だけを有効にするため、
   ws 専用ビルドの `hrmonitor` にはセッションを発行するコードが含まれない (規約ではなくコンパイル時の保証。CI で検査)
@@ -297,6 +303,7 @@ docker compose up --build
 - [x] Ingest: 書き込みパイプラインを `common::ingest` に共通化 + 自前クライアント API (`ingest_tokens`, `/settings` で発行・失効)
 - [x] 可観測性: 構造化ログ (`LOG_FORMAT`)、リクエスト ID、`:9090/metrics`、pulsoid-ingest の Healthcheck
 - [x] 履歴保存: BatchWriter → JetStream 永続キュー + history-writer ロール (DLQ、48h 集約窓、36h キャッシュ境界、検証結果は docs/history-jetstream-validation.md)
+- [x] TimescaleDB 拡張の自動更新 (`timescaledb-upgrade`)、Renovate の packageRules、CI の実アップグレード試験
 - [ ] Cloudflare Access: `/api/ingest/*` 用ルール (Bypass + WAF、または Service Token) — ダッシュボードで設定 (docs/architecture.md)
 - [ ] README.md 更新
 - [ ] E2E テスト (実際の Pulsoid トークンで動作確認)

@@ -102,6 +102,50 @@ jobs:
             exit 1
           fi
 
+  # A new TimescaleDB image does not update the extension inside existing
+  # databases; the timescaledb-upgrade Compose service does
+  # (scripts/upgrade-timescaledb.sh). Migrating a fresh database (the backend
+  # job) proves nothing about that path, so this job builds a database on the
+  # base branch's image the way production has one (migrations, compressed
+  # chunks, a materialized continuous aggregate, policies), restarts the same
+  # volume on this branch's image, runs the upgrade script as Compose does,
+  # migrates again, and checks data, catalog, late writes into compressed
+  # chunks, aggregate refresh, the jobs and a second (no-op) upgrade run.
+  # On a Renovate image PR that is the real upgrade path. When the image did
+  # not change it still runs the script's no-op path on a populated database.
+  timescaledb-upgrade:
+    name: TimescaleDB upgrade (base image -> this image)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: resolve old and new images
+        id: images
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          new=$(yq -r '.services.timescaledb.image' docker-compose.yml)
+          old="$new"
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != 0000000000000000000000000000000000000000 ] \
+              && git fetch --depth=1 origin "$BASE_SHA"; then
+            old=$(git show "$BASE_SHA:docker-compose.yml" | yq -r '.services.timescaledb.image')
+          fi
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "TimescaleDB image: $old -> $new"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+          key: migrate-only
+      # Only the migrate role: the migrations are embedded at compile time.
+      - name: build hrmonitor migrate
+        working-directory: backend
+        run: cargo build --locked -p hrmonitor --no-default-features --features migrate
+      - name: upgrade test
+        env:
+          MIGRATE_CMD: ${{ github.workspace }}/backend/target/debug/hrmonitor migrate
+        run: scripts/test-timescaledb-upgrade.sh "${{ steps.images.outputs.old }}" "${{ steps.images.outputs.new }}"
+
   frontend:
     name: Frontend (Vite SPA) lint, test & build
     runs-on: ubuntu-latest
@@ -175,6 +219,24 @@ jobs:
           echo "$cfg" | jq -e '[.services.nats.volumes[] | select(.target == "/data" and .type == "volume")] | length == 1' >/dev/null \
             || { echo "nats /data (JetStream store) must be a named volume" >&2; exit 1; }
           grep -Eq '^\s*jetstream\s*\{' nats/nats.conf || { echo "nats/nats.conf must enable jetstream" >&2; exit 1; }
+      - name: assert the TimescaleDB extension is upgraded before migrations
+        run: |
+          # timescaledb-upgrade runs ALTER EXTENSION with the same image as the
+          # server (scripts/upgrade-timescaledb.sh), and migration must wait
+          # for it. The image is written out in each place (Renovate does not
+          # follow YAML aliases), so make sure they never drift apart.
+          cfg=$(docker compose -f docker-compose.yml config --format json)
+          db=$(echo "$cfg" | jq -r '.services.timescaledb.image')
+          up=$(echo "$cfg" | jq -r '.services["timescaledb-upgrade"].image')
+          ci=$(yq -r '.jobs.backend.services.timescaledb.image' .github/workflows/ci.yml)
+          if [ "$db" != "$up" ] || [ "$db" != "$ci" ]; then
+            echo "TimescaleDB images differ: timescaledb=$db timescaledb-upgrade=$up ci=$ci" >&2
+            exit 1
+          fi
+          echo "$cfg" | jq -e '.services.migration.depends_on["timescaledb-upgrade"].condition == "service_completed_successfully"' >/dev/null \
+            || { echo "migration must depend on timescaledb-upgrade (service_completed_successfully)" >&2; exit 1; }
+          echo "$cfg" | jq -e '.services["timescaledb-upgrade"].restart == "no"' >/dev/null \
+            || { echo "timescaledb-upgrade must be a one-shot (restart: \"no\")" >&2; exit 1; }
       - name: assert the token refresher is not a separate service
         run: |
           # pulsoid-refresher was merged into pulsoid-ingest. A leftover
