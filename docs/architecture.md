@@ -466,7 +466,13 @@ Pub/Sub チャネル: `auth:session_revoked:v2` (セッション失効通知。a
 
 - `/assets/*` — Vite のハッシュ付き成果物なので `immutable`、365 日。
 - `/` (index.html) — `no-cache`。ハッシュ付きアセットを指すため常に再検証が必要。
-- `/api/auth/*`, `/api/*` (WS 以外) — `no-store`。心拍履歴などユーザー固有データをブラウザ・中間プロキシに残さない。api-backend も認証必須ルート全体に `no-store` を付ける (二重の防御)。
+- `/api/auth/*`, `/api/ingest/*` — 常に `no-store` (資格情報。api-backend も付ける二重の防御)。
+- `/api/*` (WS 以外) — api-backend の `Cache-Control` をそのまま通し、**上流が何も返さなかったときだけ** nginx が `no-store` を補う
+  (`map $upstream_http_cache_control $api_cache_control`)。無条件の `add_header` だと `Cache-Control` が 2 行になり、
+  最も厳しい `no-store` が勝ってキャッシュ可能な応答を作れないため。nginx 自身の 429 / 502 / 504 は上流ヘッダが無いので `no-store`。
+  api-backend は認証必須ルート全体で `no-store` を既定にし (`cache_control::no_store`、ハンドラが `Cache-Control` を決めた応答だけは上書きしない)、
+  例外は 24h10m より前に終わる確定済み過去データ (`cache_control::finalized_json`: `private, max-age=3600` + `ETag` / 304 + `Vary: Cookie`) のみ。
+  logout / logout-all の 204 は `Clear-Site-Data: "cache"` で共有端末にも残さない。詳細は docs/api.md「確定済み過去データのキャッシュ」。
 - CSP の `connect-src` は `'self'` のみ (同一ホストの `ws:`/`wss:` を含む)。任意ホストへの WebSocket は許可しない。
 - レート制限 (クライアント IP 単位、超過は **429**): `/api/auth/` 30 req/分 (burst 20)、`/api/` 10 req/秒 (burst 40)、
   `/api/ingest/` 5 req/秒 (burst 10, `client_max_body_size 16k`)、`/api/ws/` 同時接続 10。クライアント IP は cloudflared 経由の `CF-Connecting-IP` を、プライベートアドレスからの

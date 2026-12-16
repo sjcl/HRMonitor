@@ -1,7 +1,7 @@
 use axum::Extension;
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderName, HeaderValue};
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use chrono::NaiveDate;
 use common::time::unix_now_secs;
@@ -14,6 +14,8 @@ use common::access::ensure_active_member;
 use common::auth::AuthenticatedUser;
 
 use crate::AppState;
+use crate::cache_control::finalized_json;
+use crate::handlers::ingest::MAX_SAMPLE_AGE_SECS;
 use crate::models::{
     DailyStatsQuery, DailyStatsResponse, GroupHeartRateResponse, GroupMinuteStatsResponse,
     HeartRateByDateQuery, HeartRateQuery, HeartRateResponse, MinuteStatsResponse,
@@ -41,6 +43,48 @@ const MAX_GROUP_RAW_ROWS: i64 = 50_000;
 /// stays a plain JSON array for existing clients.
 pub const RESULT_TRUNCATED_HEADER: HeaderName = HeaderName::from_static("x-result-truncated");
 
+/// How long after its `recorded_at` a sample can still appear or change.
+///
+/// The ingest API accepts back-fill up to [`MAX_SAMPLE_AGE_SECS`] (24 h) old.
+/// The 10 minutes on top cover the `heart_rate_1m` refresh policy (every
+/// minute, `end_offset` 1 minute) re-materializing a bucket that such a late
+/// sample invalidated, plus pulsoid-ingest's batch delay. Anything whose whole
+/// range ends before `now - FINALIZED_AFTER_SECS` is immutable and may be
+/// cached ([`finalized_json`]).
+pub const FINALIZED_AFTER_SECS: i64 = MAX_SAMPLE_AGE_SECS + 10 * 60;
+
+/// No zone's UTC offset is beyond ±14 h. Used to bound when a calendar day in
+/// the *user's* timezone ends without looking the timezone up.
+const MAX_UTC_OFFSET_SECS: i64 = 14 * 60 * 60;
+
+/// Width of a `heart_rate_1m` bucket. A bucket that starts at `t` holds
+/// samples up to `t + 59`.
+const BUCKET_SECS: i64 = 60;
+
+/// Whether every sample a range could contain has `recorded_at` before
+/// `end_exclusive`, and that is long enough ago that nothing can change it.
+fn is_finalized(end_exclusive: i64, now: i64) -> bool {
+    end_exclusive.saturating_add(FINALIZED_AFTER_SECS) <= now
+}
+
+/// [`is_finalized`] for a `YYYY-MM-DD` in the viewed user's timezone. The day
+/// ends at the next local midnight, which is at most [`MAX_UTC_OFFSET_SECS`]
+/// after the next UTC midnight; using that bound means caching starts up to
+/// a day later than strictly necessary, and never too early.
+fn date_is_finalized(date: NaiveDate, now: i64) -> bool {
+    let Some(next) = date.succ_opt() else {
+        return false;
+    };
+    let next_utc_midnight = next.and_time(chrono::NaiveTime::MIN).and_utc().timestamp();
+    is_finalized(next_utc_midnight + MAX_UTC_OFFSET_SECS, now)
+}
+
+/// [`is_finalized`] for a `heart_rate_1m` window `bucket <= end`: the last
+/// bucket reaches a minute past `end`.
+fn minute_window_is_finalized(end: i64, now: i64) -> bool {
+    is_finalized(end.saturating_add(BUCKET_SECS), now)
+}
+
 /// Each capped query asks for `limit + 1` rows: getting the extra row back is
 /// how the handler knows rows were cut. Which end it drops depends on which
 /// side that endpoint keeps.
@@ -51,7 +95,8 @@ enum Keep {
     Newest,
 }
 
-fn capped_json<T: serde::Serialize>(mut rows: Vec<T>, limit: i64, keep: Keep) -> Response {
+/// Cut `rows` to `limit`; `true` if anything was dropped.
+fn cap<T>(rows: &mut Vec<T>, limit: i64, keep: Keep) -> bool {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let truncated = rows.len() > limit;
     if truncated {
@@ -63,11 +108,20 @@ fn capped_json<T: serde::Serialize>(mut rows: Vec<T>, limit: i64, keep: Keep) ->
             }
         }
     }
-    let mut resp = Json(rows).into_response();
+    truncated
+}
+
+fn mark_truncated(resp: &mut Response, truncated: bool) {
     if truncated {
         resp.headers_mut()
             .insert(RESULT_TRUNCATED_HEADER, HeaderValue::from_static("true"));
     }
+}
+
+fn capped_json<T: serde::Serialize>(mut rows: Vec<T>, limit: i64, keep: Keep) -> Response {
+    let truncated = cap(&mut rows, limit, keep);
+    let mut resp = Json(rows).into_response();
+    mark_truncated(&mut resp, truncated);
     resp
 }
 
@@ -146,10 +200,11 @@ pub async fn heart_rates_by_date(
     State(state): State<Arc<AppState>>,
     ViewableUserId(user_id): ViewableUserId,
     Query(params): Query<HeartRateByDateQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    parse_date(&params.date)?;
+    let date = parse_date(&params.date)?;
 
-    let records: Vec<HeartRateResponse> = sqlx::query_as(
+    let mut records: Vec<HeartRateResponse> = sqlx::query_as(
         "WITH tz AS (SELECT timezone FROM users WHERE id = $1)
          SELECT bpm, EXTRACT(EPOCH FROM recorded_at)::BIGINT as timestamp
          FROM heart_rate_records, tz
@@ -165,7 +220,10 @@ pub async fn heart_rates_by_date(
     .fetch_all(&state.db)
     .await?;
 
-    Ok(capped_json(records, MAX_BY_DATE_ROWS, Keep::Oldest))
+    let truncated = cap(&mut records, MAX_BY_DATE_ROWS, Keep::Oldest);
+    let mut resp = finalized_json(&records, date_is_finalized(date, unix_now_secs()), &headers);
+    mark_truncated(&mut resp, truncated);
+    Ok(resp)
 }
 
 fn parse_group_raw_period(s: &str) -> Result<i64, AppError> {
@@ -216,8 +274,9 @@ pub async fn daily_stats(
     State(state): State<Arc<AppState>>,
     ViewableUserId(user_id): ViewableUserId,
     Query(params): Query<DailyStatsQuery>,
-) -> Result<Json<Option<DailyStatsResponse>>, AppError> {
-    parse_date(&params.date)?;
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let date = parse_date(&params.date)?;
 
     // No GROUP BY: one aggregate row, dropped by HAVING when the day is empty
     // (or the user does not exist), so "no data" stays `null` as before.
@@ -227,16 +286,22 @@ pub async fn daily_stats(
         .fetch_optional(&state.db)
         .await?;
 
-    Ok(Json(record))
+    Ok(finalized_json(
+        &record,
+        date_is_finalized(date, unix_now_secs()),
+        &headers,
+    ))
 }
 
 pub async fn minute_stats(
     State(state): State<Arc<AppState>>,
     ViewableUserId(user_id): ViewableUserId,
     Query(params): Query<HeartRateQuery>,
-) -> Result<Json<Vec<MinuteStatsResponse>>, AppError> {
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
     let seconds = parse_period(&params.period)?;
-    let (from, end) = resolve_window(seconds, params.to)?;
+    let now = unix_now_secs();
+    let (from, end) = resolve_window_at(seconds, params.to, now)?;
 
     let records: Vec<MinuteStatsResponse> = sqlx::query_as(
         "SELECT
@@ -257,15 +322,20 @@ pub async fn minute_stats(
     .fetch_all(&state.db)
     .await?;
 
-    Ok(Json(records))
+    Ok(finalized_json(
+        &records,
+        minute_window_is_finalized(end, now),
+        &headers,
+    ))
 }
 
 pub async fn minute_stats_by_date(
     State(state): State<Arc<AppState>>,
     ViewableUserId(user_id): ViewableUserId,
     Query(params): Query<HeartRateByDateQuery>,
-) -> Result<Json<Vec<MinuteStatsResponse>>, AppError> {
-    parse_date(&params.date)?;
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let date = parse_date(&params.date)?;
 
     let records: Vec<MinuteStatsResponse> = sqlx::query_as(
         "WITH tz AS (SELECT timezone FROM users WHERE id = $1)
@@ -286,7 +356,11 @@ pub async fn minute_stats_by_date(
     .fetch_all(&state.db)
     .await?;
 
-    Ok(Json(records))
+    Ok(finalized_json(
+        &records,
+        date_is_finalized(date, unix_now_secs()),
+        &headers,
+    ))
 }
 
 pub async fn group_heart_rates(
@@ -402,6 +476,61 @@ mod tests {
         let resp = capped_json(vec![1, 2, 3, 4], 3, Keep::Newest);
         assert_eq!(resp.headers()[RESULT_TRUNCATED_HEADER], "true");
         assert_eq!(body_of(resp).await, vec![2, 3, 4]);
+    }
+
+    const DAY: i64 = 86_400;
+
+    #[test]
+    fn finalized_only_after_the_backfill_limit_and_margin() {
+        let now = 10 * DAY;
+        assert!(is_finalized(now - FINALIZED_AFTER_SECS, now));
+        assert!(!is_finalized(now - FINALIZED_AFTER_SECS + 1, now));
+        assert!(
+            !is_finalized(now - MAX_SAMPLE_AGE_SECS, now),
+            "24h is not enough"
+        );
+        assert!(!is_finalized(now, now));
+        assert!(!is_finalized(i64::MAX, now), "no overflow");
+    }
+
+    #[test]
+    fn minute_window_counts_the_last_buckets_minute() {
+        let now = 10 * DAY;
+        let end = now - FINALIZED_AFTER_SECS - BUCKET_SECS;
+        assert!(minute_window_is_finalized(end, now));
+        assert!(!minute_window_is_finalized(end + 1, now));
+        // The default (`to` omitted) window ends now: never cacheable.
+        assert!(!minute_window_is_finalized(now, now));
+    }
+
+    fn ts(y: i32, m: u32, d: u32, h: u32) -> i64 {
+        NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(h, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp()
+    }
+
+    #[test]
+    fn a_date_is_finalized_once_its_latest_possible_end_is_old_enough() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        // Latest local midnight anywhere: 2026-12-11 14:00 UTC.
+        let latest_end = ts(2026, 12, 11, 14);
+        assert!(!date_is_finalized(
+            date,
+            latest_end + FINALIZED_AFTER_SECS - 1
+        ));
+        assert!(date_is_finalized(date, latest_end + FINALIZED_AFTER_SECS));
+        // Today and yesterday are never cacheable.
+        assert!(!date_is_finalized(date, ts(2026, 12, 10, 12)));
+        assert!(!date_is_finalized(date, ts(2026, 12, 11, 23)));
+        assert!(date_is_finalized(date, ts(2026, 12, 14, 0)));
+    }
+
+    #[test]
+    fn the_last_representable_date_is_never_finalized() {
+        assert!(!date_is_finalized(NaiveDate::MAX, i64::MAX));
     }
 
     #[test]
