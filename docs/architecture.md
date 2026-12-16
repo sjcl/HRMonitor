@@ -442,7 +442,7 @@ history-writer の全インスタンスがこの 1 つを共有する (インス
   ingest は履歴の publish を止め (行はメモリで再試行し、前段キュー満杯後は `rows_lost_total{reason="queue_full"}`。publish エラーの
   `reason` は `stream_unsafe`)、writer は Consumer を開始しない (Stream 内のメッセージはそのまま残る)。ingest は 60 秒ごと、writer は
   消費中も 60 秒ごとに設定を確認し直すので、運用者が NATS CLI で直せば**再起動なしで自動的に再開**する。消費中に致命的な変更が
-  入った場合、writer は取得済みのバッチを処理し終えて消費を止める。ログの詳細は初回と状態が変わったとき (writer の再試行中は 10 回ごと) だけ出す。
+  入った場合、writer は取得済みのバッチを処理し終えて消費を止める (上限 20 秒。超過したら消費タスクを abort し、終了を待ってから再開に備える)。ログの詳細は初回と状態が変わったとき (writer の再試行中は 10 回ごと) だけ出す。
 - **エラーの区別**: タイムアウト・未接続・no responders は一時障害 (1 秒からの指数バックオフ、最大 30 秒)。JetStream 無効・
   アカウント / ストレージ上限・不正な設定は設定ミス (`error` ログ、30 秒間隔で再試行)。どちらの間もライブ経路は止まらない。
 - **設定変更**: 環境変数を変えても既存 Stream は変わらない (差分がログに出る)。変える場合は NATS CLI で意図的に行う
@@ -557,7 +557,8 @@ ingest: 新規ワーカー起動元 (NATS 購読・reconcile) を停止 → 全�
 Publish ACK を待つ。上限 `HISTORY_PUBLISH_SHUTDOWN_TIMEOUT_SECS` = 15 秒。超過したら未 ACK バッチ数・行数を `error` ログに出し
 `rows_lost_total{reason="shutdown"}` に数える) → NATS flush。DB は待たないので DB 停止中でも正常終了する。
 
-history-writer: 新規 fetch を停止 → 取得済みのバッチ (≤32 件) の DB 処理を完了 → コミット済みを ACK → 終了 (全体の上限 20 秒。超過分は ACK せず、AckWait 後に再配信)。
+history-writer: 新規 fetch を停止 → 取得済みのバッチ (≤32 件) の DB 処理を完了 → コミット済みを ACK → 終了 (全体の上限 20 秒。超過したら消費タスクを abort し、終了を待ってから戻る。未 ACK 分は AckWait 後に再配信)。
+設定が危険になって消費を止めるときも同じ手順で、旧タスクが確実に消えてから新しい Consumer を起動する (`JoinHandle` を drop して detach しない)。
 Stream 全体の消化はシャットダウン条件にしない (残りは次回起動時に処理)。両者は並行に進み、Compose の `stop_grace_period: 45s` に収まる。
 
 ### 容量の見積もり

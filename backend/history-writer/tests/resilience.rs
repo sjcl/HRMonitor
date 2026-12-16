@@ -4,7 +4,7 @@
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -389,6 +389,134 @@ async fn messages_waiting_in_a_slow_batch_are_kept_in_progress() {
         "no message was re-delivered"
     );
     assert_eq!(env.stream_messages(&env.names.stream).await, 0);
+    stop(writer).await;
+    env.cleanup(vec![user]).await;
+}
+
+/// Hangs in the first insert until cancelled, then behaves.
+#[derive(Clone)]
+struct HangingStore {
+    inner: PgStore,
+    hung: Arc<AtomicBool>,
+    /// The hanging insert's future was dropped (its task aborted).
+    cancelled: Arc<AtomicBool>,
+    /// Inserts running right now.
+    active: Arc<AtomicI64>,
+    /// Most inserts ever seen running at the same time.
+    max_active: Arc<AtomicI64>,
+}
+
+struct OnDrop<F: FnMut()>(F);
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
+
+impl RowStore for HangingStore {
+    async fn insert(&self, rows: &[HistoryRow]) -> Result<u64, sqlx::Error> {
+        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(now, Ordering::SeqCst);
+        let _active = OnDrop(|| {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        });
+        if !self.hung.swap(true, Ordering::SeqCst) {
+            let _cancelled = OnDrop(|| self.cancelled.store(true, Ordering::SeqCst));
+            std::future::pending::<()>().await;
+        }
+        self.inner.insert(rows).await
+    }
+    async fn refresh_aggregate(&self, from: i64, to: i64) -> Result<(), sqlx::Error> {
+        self.inner.refresh_aggregate(from, to).await
+    }
+    async fn ping(&self) -> Result<(), sqlx::Error> {
+        self.inner.ping().await
+    }
+}
+
+/// The stream turns unsafe while a statement hangs: after `drain_timeout`
+/// the old consumer task is aborted (not detached), so once the stream is
+/// fixed the new consumer never runs alongside it, and the un-acked message
+/// is re-delivered and written exactly once.
+#[tokio::test]
+async fn a_consumer_that_does_not_drain_is_aborted_before_a_new_one_starts() {
+    let Some(env) = setup().await else { return };
+    let user = env.create_user().await;
+    let t = env.db_now().await - 600;
+    ensure_stream(&env.js, &stream_config(&env.names, &env.settings))
+        .await
+        .unwrap();
+    ensure_stream(&env.js, &dlq_config(&env.names, &env.settings))
+        .await
+        .unwrap();
+    // Short AckWait so the aborted batch is re-delivered quickly.
+    let mut c = consumer_config(&env.names);
+    c.ack_wait = Duration::from_secs(2);
+    env.js
+        .get_stream(&env.names.stream)
+        .await
+        .unwrap()
+        .create_consumer(c)
+        .await
+        .unwrap();
+
+    let store = HangingStore {
+        inner: PgStore(env.db.clone()),
+        hung: Arc::new(AtomicBool::new(false)),
+        cancelled: Arc::new(AtomicBool::new(false)),
+        active: Arc::new(AtomicI64::new(0)),
+        max_active: Arc::new(AtomicI64::new(0)),
+    };
+    let writer = spawn_writer(
+        &env,
+        store.clone(),
+        WriterConfig {
+            drain_timeout: Duration::from_millis(500),
+            progress_interval: Duration::from_millis(500),
+            ..fast_writer()
+        },
+    );
+    publish(&env, vec![row(&user, t, 70, t * US)]).await;
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            store.active.load(Ordering::SeqCst) == 1
+        })
+        .await,
+        "the first insert hangs"
+    );
+
+    let good = stream_config(&env.names, &env.settings);
+    let mut unsafe_cfg = good.clone();
+    unsafe_cfg.discard = async_nats::jetstream::stream::DiscardPolicy::Old;
+    env.js.update_stream(unsafe_cfg).await.unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            store.cancelled.load(Ordering::SeqCst)
+        })
+        .await,
+        "the consumer that did not drain was aborted"
+    );
+    assert_eq!(store.active.load(Ordering::SeqCst), 0);
+
+    env.js.update_stream(good).await.unwrap();
+    assert!(
+        wait_until(Duration::from_secs(15), || async {
+            env.count_of(std::slice::from_ref(&user)).await == 1
+        })
+        .await,
+        "the message is re-delivered to the new consumer"
+    );
+    assert_eq!(
+        store.max_active.load(Ordering::SeqCst),
+        1,
+        "the old and the new consumer never ran at the same time"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            env.stream_messages(&env.names.stream).await == 0
+        })
+        .await
+    );
     stop(writer).await;
     env.cleanup(vec![user]).await;
 }

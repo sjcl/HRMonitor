@@ -10,7 +10,7 @@ edition = "2024"
 common = { path = "../common", features = ["history", "telemetry"] }
 sqlx = { version = "0.9.0", features = ["runtime-tokio", "postgres"] }
 tokio = { version = "1.51.1", features = ["full"] }
-tokio-util = "0.7.18"
+tokio-util = { version = "0.7.18", features = ["rt"] }
 async-nats = "0.53.0"
 futures-util = "0.3.32"
 bytes = "1"

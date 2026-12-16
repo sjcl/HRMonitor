@@ -26,6 +26,7 @@ use common::history::{
     ensure_consumer, ensure_stream, jittered, next_backoff, report_mismatches, stream_config,
 };
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use consumer::{Writer, WriterConfig};
 use store::PgStore;
@@ -34,8 +35,9 @@ use store::PgStore;
 /// connections cover the backoff ping and the aggregate refresh.
 pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 3;
 
-/// Upper bound on draining at shutdown: the statement in progress plus its
-/// acks. Anything not acked by then is re-delivered after `AckWait`.
+/// Default upper bound on draining when the consumer is stopped: the
+/// statement in progress plus its acks. The consumer task is then aborted;
+/// anything not acked is re-delivered after `AckWait`.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub async fn run(shutdown: CancellationToken) {
@@ -98,7 +100,7 @@ pub async fn run_with<S: store::RowStore>(
     shutdown: CancellationToken,
 ) {
     register_zero_series();
-    let stats = tokio::spawn(supervise_stats(js.clone(), names.clone(), shutdown.clone()));
+    let mut stats = tokio::spawn(supervise_stats(js.clone(), names.clone(), shutdown.clone()));
     let mut restart_backoff = Duration::from_secs(1);
     loop {
         let Some(consumer) = setup(&js, &names, &settings, &config, &shutdown).await else {
@@ -124,13 +126,23 @@ pub async fn run_with<S: store::RowStore>(
         let Some(result) = ended else {
             // Shutdown or unsafe configuration: let the consumer finish the
             // batch in hand and ack what it committed.
-            match tokio::time::timeout(SHUTDOWN_TIMEOUT, consume).await {
+            // Keep the handle: dropping a `JoinHandle` detaches the task, and
+            // a detached consumer could still be writing when the next one
+            // starts (after the configuration is fixed).
+            match tokio::time::timeout(config.drain_timeout, &mut consume).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => tracing::error!("History writer task failed while stopping: {e}"),
-                Err(_) => tracing::error!(
-                    timeout_secs = SHUTDOWN_TIMEOUT.as_secs(),
-                    "History writer did not drain in time; un-acked messages will be re-delivered"
-                ),
+                Err(_) => {
+                    tracing::error!(
+                        timeout_ms = config.drain_timeout.as_millis() as u64,
+                        "History writer did not drain in time; aborting it. Un-acked messages \
+                         will be re-delivered"
+                    );
+                    consume.abort();
+                    // Wait until the task is really gone (cancelled at its
+                    // next await point) before a new consumer may start.
+                    let _ = consume.await;
+                }
             }
             if shutdown.is_cancelled() {
                 break;
@@ -165,13 +177,27 @@ pub async fn run_with<S: store::RowStore>(
         }
         restart_backoff = next_backoff(restart_backoff, Duration::from_secs(60));
     }
-    stats.abort();
+    // `shutdown` is cancelled: the poller returns at its next tick. Wait for
+    // it rather than abort the supervisor, which would detach the poller.
+    if tokio::time::timeout(Duration::from_secs(5), &mut stats)
+        .await
+        .is_err()
+    {
+        stats.abort();
+        let _ = stats.await;
+    }
 }
 
 /// Keep the stream gauges alive: restart the poller if it ever fails.
 async fn supervise_stats(js: jetstream::Context, names: HistoryNames, shutdown: CancellationToken) {
     loop {
-        let task = tokio::spawn(stats::run(js.clone(), names.clone(), shutdown.clone()));
+        // Aborted together with the supervisor (a plain `JoinHandle` would
+        // detach the poller instead).
+        let task = AbortOnDropHandle::new(tokio::spawn(stats::run(
+            js.clone(),
+            names.clone(),
+            shutdown.clone(),
+        )));
         match task.await {
             Ok(()) => return,
             Err(e) => {

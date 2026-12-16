@@ -48,6 +48,7 @@ DATABASE_URL=... NATS_URL=... LOAD_USERS=100 LOAD_SECONDS=200 \
 | `a_consumer_with_finite_max_deliver_is_not_used_until_fixed` | `max_deliver` が有限の Consumer は使わず、直れば再開 |
 | `the_ingest_guard_gates_publishing_on_the_stream_configuration` | ingest のガードが Memory storage の Stream で publish を止め、作り直されると再開 |
 | `messages_waiting_in_a_slow_batch_are_kept_in_progress` | 1 バッチの処理が AckWait を大きく超えても、順番待ちのメッセージが再配信されない (通知を 1 秒で止めると再配信が起きることも確認済み) |
+| `a_consumer_that_does_not_drain_is_aborted_before_a_new_one_starts` | 停止要求後に DB 処理が終わらない消費タスクは `drain_timeout` で abort され、終了を待ってから新しい Consumer が起動する (新旧が同時に動かない)。未 ACK メッセージは再配信されて 1 回だけ保存される (タイムアウト時に `JoinHandle` を drop するだけの実装ではこのテストが失敗することを確認済み) |
 | `measure_stored_bytes_per_row` | 容量見積もり用の実測 (下記) |
 
 ## 障害注入 (手動、`history_load` + 実バイナリ)
