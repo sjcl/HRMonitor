@@ -47,10 +47,52 @@ pub async fn run() {
         result.unwrap()
     };
 
-    sqlx::migrate!("./migrations")
-        .run(&pool)
-        .await
-        .expect("Failed to run migrations");
+    let migrator = sqlx::migrate!("./migrations");
+    let max_attempts = 3u32;
+    for attempt in 1..=max_attempts {
+        let mut conn = pool
+            .acquire()
+            .await
+            .expect("Failed to acquire a database connection");
+        let result = migrator.run(&mut *conn).await;
+        if result.is_err() {
+            // The migrator takes a session-level advisory lock and does not
+            // release it when a migration fails. Closing the connection (not
+            // returning it to the pool) ends the session and frees the lock,
+            // so the next attempt does not wait on ourselves.
+            let _ = conn.close().await;
+        }
+        match result {
+            Ok(()) => break,
+            Err(e) if attempt < max_attempts && is_retryable(&migrator, &e) => {
+                // On a fresh database TimescaleDB's background workers start
+                // the policies an earlier migration just added (the
+                // heart_rate_1m refresh runs right away). A job that has
+                // locked the aggregate and then reads heart_rate_records can
+                // deadlock with a later migration that ALTERs both. Postgres
+                // aborts one side; when it is ours, the migration's
+                // transaction was rolled back and nothing of it was recorded,
+                // so running the migrator again picks up from there.
+                println!(
+                    "Migration attempt {attempt}/{max_attempts} failed: {e}. Retrying in 1s..."
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            Err(e) => panic!("Failed to run migrations: {e:?}"),
+        }
+    }
 
     println!("Migrations applied successfully");
+}
+
+/// A deadlock or serialization failure inside a migration that runs in a
+/// transaction. `-- no-transaction` migrations are never retried: a failure
+/// there can leave half of the file applied.
+fn is_retryable(migrator: &sqlx::migrate::Migrator, err: &sqlx::migrate::MigrateError) -> bool {
+    let sqlx::migrate::MigrateError::ExecuteMigration(sqlx::Error::Database(db), version) = err
+    else {
+        return false;
+    };
+    let transactional = migrator.iter().any(|m| m.version == *version && !m.no_tx);
+    transactional && matches!(db.code().as_deref(), Some("40P01" | "40001"))
 }
