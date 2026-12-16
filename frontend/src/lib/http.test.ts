@@ -22,13 +22,20 @@ function res(
   } as Response;
 }
 
+/** What `fetch` returns for a redirect under `redirect: "manual"`. */
+function opaqueRedirect(): Response {
+  return { ok: false, status: 0, type: "opaqueredirect", json: async () => ({}) } as Response;
+}
+
 let assign: ReturnType<typeof vi.fn>;
+let reload: ReturnType<typeof vi.fn>;
 
 function stubLocation(pathname: string, search = "") {
   Object.defineProperty(window, "location", {
     configurable: true,
     value: {
       assign,
+      reload,
       pathname,
       search,
       href: `http://localhost:3000${pathname}${search}`,
@@ -39,7 +46,10 @@ function stubLocation(pathname: string, search = "") {
 beforeEach(() => {
   __resetHttpStateForTests();
   assign = vi.fn();
+  reload = vi.fn();
   stubLocation("/me");
+  // A tab that has been open for an hour, as in the idle-tab scenario.
+  vi.spyOn(performance, "now").mockReturnValue(3_600_000);
 });
 
 afterEach(() => {
@@ -166,7 +176,10 @@ describe("checkSession", () => {
     const fetchMock = vi.fn().mockResolvedValue(res(200, { authenticated: true, expires_at: 1 }));
     vi.stubGlobal("fetch", fetchMock);
     await expect(checkSession()).resolves.toBe("authenticated");
-    expect(fetchMock).toHaveBeenCalledWith("/api/auth/session", { cache: "no-store" });
+    expect(fetchMock).toHaveBeenCalledWith("/api/auth/session", {
+      cache: "no-store",
+      redirect: "manual",
+    });
   });
 
   it("reports 401 as unauthenticated", async () => {
@@ -185,6 +198,47 @@ describe("checkSession", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(401)));
     await checkSession();
     expect(assign).not.toHaveBeenCalled();
+  });
+});
+
+describe("authentication proxy redirect", () => {
+  // An auth proxy in front of the site (Cloudflare Access) whose own session
+  // expired answers every API call with a 302 to its login page. Followed,
+  // that is a cross-origin fetch the CSP blocks — a TypeError that looked
+  // like being offline and was retried forever.
+
+  it("does not follow redirects on API calls", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(res(200, {}));
+    vi.stubGlobal("fetch", fetchMock);
+    await fetchJson("/api/groups/g1", { method: "GET" });
+    expect(fetchMock).toHaveBeenCalledWith("/api/groups/g1", {
+      method: "GET",
+      redirect: "manual",
+    });
+  });
+
+  it("reloads the page once for a burst of redirected requests", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(opaqueRedirect()));
+    const results = await Promise.allSettled([fetchJson("/a"), fetchJson("/b"), checkSession()]);
+    expect(results[0]).toMatchObject({ status: "rejected" });
+    expect(results[2]).toEqual({ status: "fulfilled", value: "unavailable" });
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("reloads from the WebSocket's session check too", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(opaqueRedirect()));
+    await expect(checkSession()).resolves.toBe("unavailable");
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reload again right after a reload", async () => {
+    // The reload went through the proxy and the API is still redirected:
+    // reloading again would loop. Fall back to retrying as an outage.
+    vi.mocked(performance.now).mockReturnValue(5_000);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(opaqueRedirect()));
+    await expect(fetchJson("/api/users/me")).rejects.toBeInstanceOf(TransientError);
+    expect(reload).not.toHaveBeenCalled();
   });
 });
 

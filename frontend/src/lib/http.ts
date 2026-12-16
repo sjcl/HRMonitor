@@ -19,6 +19,10 @@
  *   store) is having trouble. The session is probably fine, and bouncing
  *   everyone to the login page would turn a brief outage into a mass logout,
  *   so these become {@link TransientError}, which React Query retries.
+ * - A redirect (opaque, see {@link AUTH_PROXY_REDIRECT}): an authentication
+ *   proxy in front of the site (e.g. Cloudflare Access) let its own session
+ *   expire and now bounces every request to its login page. Reload the page
+ *   so that bounce happens as a top-level navigation the user can complete.
  */
 
 export class ApiError extends Error {
@@ -70,6 +74,55 @@ export function redirectToLogin(opts?: { error?: string }): void {
   window.location.assign(`/login?${params.toString()}`);
 }
 
+/**
+ * `redirect` mode for every API `fetch`.
+ *
+ * The API never answers with a redirect itself, so one can only come from an
+ * authentication proxy in front of the site (Cloudflare Access and the like)
+ * whose session expired while the tab sat idle. Followed automatically, that
+ * redirect points at the proxy's login page on another origin, which the
+ * CSP (`connect-src 'self'`) blocks: `fetch` rejects with a bare TypeError,
+ * indistinguishable from being offline, and the app would retry it as a
+ * network blip forever. With `"manual"` the redirect is not followed and the
+ * response comes back as `type: "opaqueredirect"`, which we can recognise.
+ */
+export const AUTH_PROXY_REDIRECT: RequestRedirect = "manual";
+
+/** Whether `res` is a redirect that `fetch` did not follow (see {@link AUTH_PROXY_REDIRECT}). */
+export function isAuthProxyRedirect(res: Response): boolean {
+  return res.type === "opaqueredirect";
+}
+
+/**
+ * A document younger than this that still gets redirected is not helped by
+ * reloading: the reload already went through the proxy and the API is still
+ * redirected (for example the proxy guards `/api/` differently from `/`).
+ * Reloading again would loop, so treat it as a transient failure instead.
+ */
+const REAUTH_RELOAD_MIN_DOCUMENT_AGE_MS = 30_000;
+
+/**
+ * Reload the page so an authentication proxy can re-authenticate the user.
+ *
+ * As a top-level navigation the proxy's redirect is allowed (CSP does not
+ * restrict navigations), so the user sees its login page — or, with a still
+ * valid identity-provider session, is signed back in silently — and lands on
+ * the same URL afterwards. Shares the `redirecting` guard with
+ * {@link redirectToLogin} so simultaneous failures navigate once.
+ *
+ * Returns whether a reload was started.
+ */
+export function reloadForReauth(): boolean {
+  if (redirecting) return true;
+  if (performance.now() < REAUTH_RELOAD_MIN_DOCUMENT_AGE_MS) {
+    console.warn("API request was redirected right after page load; not reloading again");
+    return false;
+  }
+  redirecting = true;
+  window.location.reload();
+  return true;
+}
+
 async function parseError(res: Response): Promise<ApiError> {
   const body = await res.json().catch(() => ({}) as { error?: string });
   return new ApiError(res.status, body.error || `HTTP ${res.status}`);
@@ -115,9 +168,16 @@ async function fetchOk(
 ): Promise<Response> {
   let res: Response;
   try {
-    res = await fetch(url, init);
+    res = await fetch(url, { ...init, redirect: AUTH_PROXY_REDIRECT });
   } catch {
     // Offline, DNS, connection reset: nothing to say about the session.
+    throw new TransientError();
+  }
+
+  if (isAuthProxyRedirect(res)) {
+    // The page is about to reload; the error only ends this call. If the
+    // reload was refused (see reloadForReauth) it is retried like an outage.
+    reloadForReauth();
     throw new TransientError();
   }
 
@@ -152,8 +212,17 @@ export type SessionStatus = "authenticated" | "unauthenticated" | "unavailable";
 export async function checkSession(): Promise<SessionStatus> {
   let res: Response;
   try {
-    res = await fetch("/api/auth/session", { cache: "no-store" });
+    res = await fetch("/api/auth/session", {
+      cache: "no-store",
+      redirect: AUTH_PROXY_REDIRECT,
+    });
   } catch {
+    return "unavailable";
+  }
+  if (isAuthProxyRedirect(res)) {
+    // Not our session that ended but the proxy's: reload to let it sign the
+    // user back in. Until the page goes, the caller just backs off.
+    reloadForReauth();
     return "unavailable";
   }
   if (res.ok) return "authenticated";

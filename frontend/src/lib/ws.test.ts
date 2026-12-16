@@ -98,6 +98,16 @@ describe("WebSocket auth contract", () => {
   });
 });
 
+/** Mounts the hook and opens its first socket. */
+async function openSocket(onRevoked?: () => void, ...sessionStatuses: number[]) {
+  const fetchMock = sessionAnswers(200, ...sessionStatuses);
+  vi.stubGlobal("WebSocket", FakeWebSocket);
+  const hook = renderHook(() => useUserHeartRateWs("user-1", { onRevoked }));
+  await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+  act(() => FakeWebSocket.instances[0].onopen?.());
+  return { ...hook, fetchMock };
+}
+
 describe("pre-connect session check", () => {
   it("goes to login instead of connecting when the session is gone", async () => {
     // A rejected WebSocket upgrade gives the browser no status and no body, so
@@ -148,15 +158,6 @@ describe("close handling", () => {
     expect(closeAction(1001)).toBe("reconnect");
     expect(closeAction(1006)).toBe("reconnect");
   });
-
-  async function openSocket(onRevoked?: () => void, ...sessionStatuses: number[]) {
-    const fetchMock = sessionAnswers(200, ...sessionStatuses);
-    vi.stubGlobal("WebSocket", FakeWebSocket);
-    const hook = renderHook(() => useUserHeartRateWs("user-1", { onRevoked }));
-    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
-    act(() => FakeWebSocket.instances[0].onopen?.());
-    return { ...hook, fetchMock };
-  }
 
   it("goes to login after 4401 once the session check confirms it ended", async () => {
     // Logged out on another device: the gateway closes with 4401, the next
@@ -219,6 +220,74 @@ describe("close handling", () => {
       vi.useRealTimers();
     }
     await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    unmount();
+  });
+});
+
+describe("waking up", () => {
+  function setVisibility(state: DocumentVisibilityState) {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: state });
+  }
+
+  afterEach(() => setVisibility("visible"));
+
+  it("reconnects at once when the tab becomes visible, skipping the backoff", async () => {
+    const { unmount } = await openSocket();
+    vi.useFakeTimers();
+    try {
+      // Grow the backoff, as hours of failed retries in the background would.
+      for (let i = 0; i < 5; i++) {
+        FakeWebSocket.instances[FakeWebSocket.instances.length - 1].onclose?.({ code: 1006 });
+        await vi.advanceTimersByTimeAsync(30_000);
+      }
+      const before = FakeWebSocket.instances.length;
+      FakeWebSocket.instances[before - 1].onclose?.({ code: 1006 });
+
+      setVisibility("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(FakeWebSocket.instances).toHaveLength(before);
+
+      setVisibility("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(FakeWebSocket.instances).toHaveLength(before + 1);
+
+      // The pending backoff timer was dropped, not left to fire as well.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(FakeWebSocket.instances).toHaveLength(before + 1);
+    } finally {
+      vi.useRealTimers();
+      unmount();
+    }
+  });
+
+  it("leaves a live connection alone", async () => {
+    const { unmount } = await openSocket();
+    act(() => FakeWebSocket.instances[0].onopen?.());
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("online"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    unmount();
+  });
+
+  it("replaces a socket that died in the back/forward cache", async () => {
+    const { unmount } = await openSocket();
+    const dead = FakeWebSocket.instances[0] as FakeWebSocket & { readyState: number };
+    dead.readyState = 3; // CLOSED, with no close event delivered
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    unmount();
+  });
+
+  it("stays stopped after 4403", async () => {
+    const { unmount } = await openSocket(vi.fn());
+    FakeWebSocket.instances[0].onclose?.({ code: CLOSE_PERMISSION_REVOKED });
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("online"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(FakeWebSocket.instances).toHaveLength(1);
     unmount();
   });
 });

@@ -132,9 +132,12 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - Vitest + Testing Library, ESLint (typescript-eslint + react-hooks)
 - `src/lib/http.ts` が唯一の API クライアント。401 → `/login` へ。403 は権限なし。502/503/504 とネットワーク失敗は
   `TransientError` (ログアウト扱いにしない)。トークンのリフレッシュは存在しない
+  API の `fetch` はすべて `redirect: "manual"`。API 自身は 302 を返さないので、`opaqueredirect` は前段の認証プロキシ
+  (Cloudflare Access) のセッション切れとみなし、`reloadForReauth` で 1 回だけページをリロードする (追跡すると CSP
+  `connect-src 'self'` に阻まれ `TypeError` → 永久リトライになるため)。ロード後 30 秒以内の再発はリロードせず `TransientError`
 - `useHeartRateWs` 系フックで latest heart rate をリアルタイム受信。接続前に `/api/auth/session` (`checkSession`) を確認し、
   401 ならログインへ、503 ならバックオフ。close code 4401 / 1013 は再接続 (= 再度 session 確認) 経由で処理。4403 なら再接続せず `onRevoked` (React Query の invalidate) で 403/404 画面へ。
-  再接続はジッター付き指数バックオフ (遅延の 50-100%)。`status` (`connecting` / `connected` / `reconnecting`) を返し `WsStatusBadge` で表示
+  再接続はジッター付き指数バックオフ (遅延の 50-100%)。タブ復帰 (`visibilitychange` / BFCache の `pageshow` / `online`) では待機中のバックオフを捨てて即再接続。`status` (`connecting` / `connected` / `reconnecting`) を返し `WsStatusBadge` で表示
 - 最新心拍は `recorded_at` から 30 秒以上経つとグレー表示 + 「N分前」/「最終: HH:MM」(`lib/freshness.ts`, `hooks/use-now.ts` は 10 秒刻み)
 - localStorage / sessionStorage は使わない (トークンは HttpOnly Cookie)
 - nginx がすべてのプロキシ (HTTP API, WebSocket, Auth) と SPA 配信を担当
