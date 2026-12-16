@@ -7,7 +7,7 @@ use common::history::HistoryRow;
 use common::ingest::insert_samples_multi;
 use sqlx::PgPool;
 
-pub trait RowStore: Send + Sync + 'static {
+pub trait RowStore: Clone + Send + Sync + 'static {
     /// Upsert `rows` in one statement (`common::ingest::insert_samples_multi`).
     fn insert(&self, rows: &[HistoryRow]) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
 

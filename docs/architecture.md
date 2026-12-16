@@ -424,9 +424,24 @@ HTTP ingest → TimescaleDB (同期、200 = 保存済み) → ライブ経路
 Consumer: Durable `history-writer`、Pull、Filter `hr.history.v1`、AckPolicy Explicit、AckWait 30 秒、MaxDeliver 無制限、MaxAckPending 128。
 history-writer の全インスタンスがこの 1 つを共有する (インスタンスごとの Consumer は作らない)。`INGEST_SHARD_COUNT` とは独立。
 
-- **初期化**: ingest と history-writer の両方が起動時に (バックグラウンドで再試行しながら) 作成する。既存なら設定を比較して差分を
-  `error` ログと `pulsoid_history_config_mismatch{object}` gauge で報告し、**そのまま使う**。自動で削除・再作成・更新はしない
-  (未処理メッセージを失わないため)。同時起動で作成が競合しても、負けた側は既存の Stream を見つけて続行する (`STREAM_NAME_EXIST` → 再取得)。
+- **初期化**: ingest と history-writer の両方が起動時に (バックグラウンドで再試行しながら) 作成する。既存の Stream / Consumer は
+  **自動で削除・再作成・更新しない** (未処理メッセージを失わないため)。同時起動で作成が競合しても、負けた側は既存の Stream を見つけて続行する
+  (`STREAM_NAME_EXIST` → 再取得)。
+- **既存の設定との差分は重大度で扱いを分ける** (`common::history::stream_mismatches` / `consumer_mismatches`):
+
+  | 対象 | 差分 | 重大度 | 動作 |
+  |---|---|---|---|
+  | Stream | `max_bytes`、`num_replicas`、`max_message_size`、`duplicate_window`、範囲内の `max_age` | 警告 | `warn` ログ + `pulsoid_history_config_mismatch{object}` = 1、そのまま使う |
+  | Stream | `storage` が Memory、`discard` が Old、`retention` が WorkQueue 以外、`subjects` が違う、`HR_HISTORY` の `max_age` が 0 (無制限) か 24h 超 | **致命** | 使わない (下記) |
+  | DLQ Stream | `storage`、`discard`、`retention`、`subjects` | **致命** | writer は消費しない (不正データの退避先が失われるため) |
+  | Consumer | `ack_wait`、`max_ack_pending` | 警告 | そのまま使う |
+  | Consumer | `ack_policy` が Explicit 以外、`filter_subject` が違う、`max_deliver` が有限 (> 0) | **致命** | writer は消費しない |
+
+  致命的な差分があると `pulsoid_history_config_fatal{object}` = 1 と `error` ログを出し、その対象を**使わない**:
+  ingest は履歴の publish を止め (行はメモリで再試行し、前段キュー満杯後は `rows_lost_total{reason="queue_full"}`。publish エラーの
+  `reason` は `stream_unsafe`)、writer は Consumer を開始しない (Stream 内のメッセージはそのまま残る)。ingest は 60 秒ごと、writer は
+  消費中も 60 秒ごとに設定を確認し直すので、運用者が NATS CLI で直せば**再起動なしで自動的に再開**する。消費中に致命的な変更が
+  入った場合、writer は取得済みのバッチを処理し終えて消費を止める。ログの詳細は初回と状態が変わったとき (writer の再試行中は 10 回ごと) だけ出す。
 - **エラーの区別**: タイムアウト・未接続・no responders は一時障害 (1 秒からの指数バックオフ、最大 30 秒)。JetStream 無効・
   アカウント / ストレージ上限・不正な設定は設定ミス (`error` ログ、30 秒間隔で再試行)。どちらの間もライブ経路は止まらない。
 - **設定変更**: 環境変数を変えても既存 Stream は変わらない (差分がログに出る)。変える場合は NATS CLI で意図的に行う
@@ -455,14 +470,30 @@ history-writer の全インスタンスがこの 1 つを共有する (インス
   (ACK タイムアウト 2 秒、0.5 秒から倍々で最大 30 秒、ジッター付き)。ACK 前に破棄することはない。
 - 失敗の分類: `timeout` / `disconnected` / `no_stream` / `backpressure` (一時障害)、`stream_full` (DiscardNew による拒否・
   ストレージ不足。`error` ログ、再試行間隔は最低 10 秒)、`rejected` (権限・設定。`error` ログ、同上)、`too_large` (バッチを半分に分割して再送。
-  1 行でも送れない場合のみ破棄して `rows_lost_total{reason="too_large"}`)。ログは各バッチの 1 回目と 10 回ごとだけ。
+  1 行でも送れない場合のみ破棄して `rows_lost_total{reason="too_large"}`)、`stream_pending` (起動直後、Stream の確認前。一時障害扱い)、
+  `stream_unsafe` (既存 Stream の設定が致命的に違う。上記)。ログは各バッチの 1 回目と 10 回ごとだけ。
+- **監視と再起動**: 送信ループは専用タスクで動き、panic した場合は監視タスクが同じチャネルのまま再起動する (1 秒から最大 30 秒の
+  バックオフ)。ワーカーの `HistorySender` はそのまま使えるので、ライブ経路にも ingest ロールにも影響しない。ループが抱えていた
+  未 ACK の行 (封をする前・ACK 待ち) は失われ、`rows_lost_total{reason="publisher_failed"}` と
+  `pulsoid_history_publisher_restarts_total` に数える。
 
 ### history-writer (`backend/history-writer`、`hrmonitor history-writer`)
 
 ```
-fetch (≤32 メッセージ、最大 1 秒待つ) → decode + validate → ≤500 行ずつ insert_samples_multi (実行中は 10 秒ごとに +WPI)
+fetch (≤32 メッセージ、最大 1 秒待つ) → decode + validate → ≤500 行ずつ insert_samples_multi
  → コミット → [48h 窓より古い行があれば heart_rate_1m を明示リフレッシュ] → 不正行を DLQ (JetStream の ACK を確認) → 元メッセージを ACK
+ (取得したバッチの処理中は、まだ ACK / NAK していない全メッセージに 10 秒ごとに +WPI)
 ```
+
+- **処理中通知 (AckProgress)**: 1 回の fetch で最大 32 メッセージ (100 行ずつなら 3,200 行) を取り、500 行ずつ複数の文に分けて保存する。
+  処理中は INSERT 中のグループだけでなく、**順番待ちのグループ、集約のリフレッシュ、不正行の二分割、DLQ への publish の間も**、
+  まだ ACK / NAK していない全メッセージに 10 秒ごとに `+WPI` を送る。高負荷で 1 バッチが AckWait (30 秒) を超えても他の writer に
+  再配信されず、重複処理で負荷が増幅しない。ただし 5 分 (`progress_max`) を超えたら通知をやめ、文が固まったなどで止まったバッチは
+  AckWait 後に別の writer が引き取れるようにする。
+- **監視と再起動**: 消費ループは専用タスクで動き、`run_with` が終了要求と並べて監視する。ループが panic したり勝手に終了したりしたら
+  `error` ログと `pulsoid_history_writer_restarts_total{reason}` を出し、バックオフ (1 秒から最大 60 秒、5 分正常に動けばリセット) の後に
+  セットアップからやり直す。未 ACK のメッセージは AckWait 後に再配信される。ロールが「動いているのに消費していない」状態で
+  バックログが溜まり続けることはない。Stream の gauge を出すタスクも同様に再起動する。
 
 - DB コミット前に ACK しない。コミット後に ACK が失われた場合は再配信されるが、upsert は同じ `received_at` なので no-op (行も連続集約も変えない)。
 - 平常時の反映遅延: publisher の最大 200ms + fetch の最大 1 秒 + 1 文 (目標の 5 秒以内)。
@@ -583,9 +614,10 @@ fsync は `sync_interval` (既定 2 分、本構成では変更していない) 
 |---|---|---|---|
 | `pulsoid_history_queue_depth` | gauge | ingest | JetStream の ACK 前の行数 (チャネル + 封をする前 + ACK 待ち) |
 | `pulsoid_history_queue_dropped_total` | counter | ingest | 前段キューで捨てた行 (`reason` = `queue_full` / `queue_closed`) |
-| `pulsoid_history_rows_lost_total` | counter | ingest | **実際に消失した行の合計** (`reason` = `queue_full` / `queue_closed` / `too_large` / `shutdown`) |
+| `pulsoid_history_rows_lost_total` | counter | ingest | **実際に消失した行の合計** (`reason` = `queue_full` / `queue_closed` / `too_large` / `shutdown` / `publisher_failed`) |
+| `pulsoid_history_publisher_restarts_total` | counter | ingest | 送信ループの panic による再起動 |
 | `pulsoid_history_publish_total` | counter | ingest | ACK 済み publish (`result` = `stored` / `duplicate`) |
-| `pulsoid_history_publish_errors_total` | counter | ingest | publish 失敗 (`reason` = `timeout` / `disconnected` / `no_stream` / `backpressure` / `stream_full` / `rejected` / `too_large` / `other`) |
+| `pulsoid_history_publish_errors_total` | counter | ingest | publish 失敗 (`reason` = `timeout` / `disconnected` / `no_stream` / `backpressure` / `stream_full` / `rejected` / `too_large` / `stream_pending` / `stream_unsafe` / `other`) |
 | `pulsoid_history_publish_ack_seconds` | histogram | ingest | Publish ACK 遅延 (成功した試行) |
 | `pulsoid_history_publish_inflight` | gauge | ingest | ACK 待ちバッチ数 |
 | `pulsoid_history_pending_messages` | gauge | writer | 未配信 (consumer `num_pending`) |
@@ -603,14 +635,17 @@ fsync は `sync_interval` (既定 2 分、本構成では変更していない) 
 | `pulsoid_history_aggregate_refresh_total` | counter | writer | 遅延行の明示的な集約リフレッシュ (`result` = `ok` / `error`) |
 | `pulsoid_history_writer_halted` / `_backoff_seconds` | gauge | writer | スキーマ不一致による消費抑制 / 現在のバックオフ |
 | `pulsoid_history_ack_errors_total` | counter | writer | ACK / NAK の送信失敗 (`kind`) |
-| `pulsoid_history_config_mismatch` | gauge | 両方 | 既存 Stream / Consumer の設定差分あり (`object`) |
+| `pulsoid_history_writer_restarts_total` | counter | writer | 消費ループの予期しない終了による再起動 (`reason` = `panic` / `exited` / `cancelled`) |
+| `pulsoid_history_config_mismatch` | gauge | 両方 | 既存の設定と差分あり (`object` = `stream` / `dlq` / `consumer`) |
+| `pulsoid_history_config_fatal` | gauge | 両方 | 致命的な差分があり、その対象を使っていない (`object`) |
 
 - Stream / Consumer の gauge は 15 秒ごとに管理 API を 1 回ずつ呼んで更新する (心拍ごとには呼ばない)。値は Stream 全体のもので、
   writer を複数動かすと各インスタンスが同じ値を出すので **`max()` で集約し、`sum()` しない**。
 - 「未配信」(`pending`) はまだどの writer にも渡っていない数、「未 ACK」(`ack_pending`) は渡したが ACK されていない数。DB 障害中は
   NAK 待ちが `ack_pending` に積まれる。
 - アラートの目安: `rows_lost_total` の増加 (即時)、`stream_bytes / stream_max_bytes > 0.7`、`oldest_pending_seconds > 0.5 × max_age`、
-  `writer_halted == 1`、`dlq_messages > 0`、DB 復旧後に `pending + ack_pending` が減っているか。
+  `writer_halted == 1`、`config_fatal == 1`、`increase(writer_restarts_total[15m]) > 0` / `publisher_restarts_total` の増加、
+  `dlq_messages > 0`、DB 復旧後に `pending + ack_pending` が減っているか。
 - **旧 `pulsoid_batch_*` は廃止** (BatchWriter ごと削除)。対応: `pulsoid_batch_dropped_total` → `pulsoid_history_queue_dropped_total`
   (`reason` の値は `full`/`closed` → `queue_full`/`queue_closed`)、`pulsoid_batch_rows_written_total` → `pulsoid_history_flush_rows_total`、
   `pulsoid_batch_flush_errors_total` → `pulsoid_history_flush_errors_total` (破棄ではなく再試行の回数)、

@@ -408,66 +408,168 @@ pub fn consumer_config(names: &HistoryNames) -> consumer::pull::Config {
     }
 }
 
-/// Differences that matter between the stream we want and the one that exists.
-/// Empty = compatible.
-pub fn stream_mismatches(want: &stream::Config, have: &stream::Config) -> Vec<String> {
+/// How much a configuration difference of an existing stream / consumer
+/// matters. Existing objects are never deleted or re-created automatically;
+/// the severity decides whether they may be used as they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    /// A limit or timing differs (`max_bytes`, `ack_wait`, ...): reported, and
+    /// the object is used as it is.
+    Warn,
+    /// The difference breaks a durability assumption of the history path
+    /// (memory storage, `DiscardOld`, another retention, a finite
+    /// `max_deliver`, ...): the history path does not use the object until an
+    /// operator fixes it, and resumes on its own once fixed.
+    Fatal,
+}
+
+/// One configuration difference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mismatch {
+    pub field: &'static str,
+    pub severity: Severity,
+    pub detail: String,
+}
+
+impl std::fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.field, self.detail)
+    }
+}
+
+/// True if any difference is [`Severity::Fatal`].
+pub fn has_fatal(mismatches: &[Mismatch]) -> bool {
+    mismatches.iter().any(|m| m.severity == Severity::Fatal)
+}
+
+/// Which of the two streams is being compared (they differ in what is fatal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamKind {
+    History,
+    DeadLetter,
+}
+
+impl StreamKind {
+    /// Of a stream configuration built by [`stream_config`] / [`dlq_config`].
+    pub fn of(config: &stream::Config) -> Self {
+        match config.retention {
+            stream::RetentionPolicy::WorkQueue => StreamKind::History,
+            _ => StreamKind::DeadLetter,
+        }
+    }
+
+    /// Label for metrics and logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            StreamKind::History => "stream",
+            StreamKind::DeadLetter => "dlq",
+        }
+    }
+}
+
+/// Differences between the stream we want and the one that exists.
+/// Empty = identical in everything that matters.
+///
+/// | field | severity |
+/// |---|---|
+/// | `subjects`, `retention`, `storage` (Memory loses everything on restart), `discard` (Old evicts unwritten history) | Fatal |
+/// | `max_age` of `HR_HISTORY` outside `1 s ..= 24 h` (0 = unlimited) | Fatal: the 48 h aggregate window and 36 h cache boundary assume it |
+/// | `max_age` otherwise, `max_bytes`, `num_replicas`, `max_message_size`, `duplicate_window` | Warn |
+pub fn stream_mismatches(want: &stream::Config, have: &stream::Config) -> Vec<Mismatch> {
+    let kind = StreamKind::of(want);
     let mut out = Vec::new();
     macro_rules! cmp {
-        ($field:ident) => {
+        ($field:ident, $severity:expr) => {
             if want.$field != have.$field {
-                out.push(format!(
-                    "{}: want {:?}, have {:?}",
-                    stringify!($field),
-                    want.$field,
-                    have.$field
-                ));
+                out.push(Mismatch {
+                    field: stringify!($field),
+                    severity: $severity,
+                    detail: format!("want {:?}, have {:?}", want.$field, have.$field),
+                });
             }
         };
     }
-    cmp!(subjects);
-    cmp!(retention);
-    cmp!(storage);
-    cmp!(discard);
-    cmp!(num_replicas);
-    cmp!(max_bytes);
-    cmp!(max_age);
-    cmp!(max_message_size);
-    cmp!(duplicate_window);
+    cmp!(subjects, Severity::Fatal);
+    cmp!(retention, Severity::Fatal);
+    cmp!(storage, Severity::Fatal);
+    cmp!(discard, Severity::Fatal);
+    let age_supported = have.max_age > Duration::ZERO
+        && have.max_age <= Duration::from_secs(MAX_SUPPORTED_STREAM_MAX_AGE_SECS);
+    cmp!(
+        max_age,
+        if kind == StreamKind::History && !age_supported {
+            Severity::Fatal
+        } else {
+            Severity::Warn
+        }
+    );
+    cmp!(num_replicas, Severity::Warn);
+    cmp!(max_bytes, Severity::Warn);
+    cmp!(max_message_size, Severity::Warn);
+    cmp!(duplicate_window, Severity::Warn);
     out
 }
 
 /// Same for the consumer.
-pub fn consumer_mismatches(want: &consumer::pull::Config, have: &consumer::Config) -> Vec<String> {
+///
+/// | field | severity |
+/// |---|---|
+/// | `filter_subject`, `ack_policy` (anything but Explicit acks before the commit or never) | Fatal |
+/// | `max_deliver` finite (> 0): messages would be dropped after N failures | Fatal |
+/// | `ack_wait`, `max_ack_pending` | Warn |
+pub fn consumer_mismatches(
+    want: &consumer::pull::Config,
+    have: &consumer::Config,
+) -> Vec<Mismatch> {
     let mut out = Vec::new();
+    let mut push = |field, severity, detail| {
+        out.push(Mismatch {
+            field,
+            severity,
+            detail,
+        })
+    };
     if want.filter_subject != have.filter_subject {
-        out.push(format!(
-            "filter_subject: want {:?}, have {:?}",
-            want.filter_subject, have.filter_subject
-        ));
+        push(
+            "filter_subject",
+            Severity::Fatal,
+            format!(
+                "want {:?}, have {:?}",
+                want.filter_subject, have.filter_subject
+            ),
+        );
     }
     if want.ack_policy != have.ack_policy {
-        out.push(format!(
-            "ack_policy: want {:?}, have {:?}",
-            want.ack_policy, have.ack_policy
-        ));
+        push(
+            "ack_policy",
+            Severity::Fatal,
+            format!("want {:?}, have {:?}", want.ack_policy, have.ack_policy),
+        );
+    }
+    // 0 and -1 both mean unlimited.
+    if have.max_deliver > 0 {
+        push(
+            "max_deliver",
+            Severity::Fatal,
+            format!("want unlimited (-1), have {}", have.max_deliver),
+        );
     }
     if want.ack_wait != have.ack_wait {
-        out.push(format!(
-            "ack_wait: want {:?}, have {:?}",
-            want.ack_wait, have.ack_wait
-        ));
-    }
-    if want.max_deliver != have.max_deliver {
-        out.push(format!(
-            "max_deliver: want {}, have {}",
-            want.max_deliver, have.max_deliver
-        ));
+        push(
+            "ack_wait",
+            Severity::Warn,
+            format!("want {:?}, have {:?}", want.ack_wait, have.ack_wait),
+        );
     }
     if want.max_ack_pending != have.max_ack_pending {
-        out.push(format!(
-            "max_ack_pending: want {}, have {}",
-            want.max_ack_pending, have.max_ack_pending
-        ));
+        push(
+            "max_ack_pending",
+            Severity::Warn,
+            format!(
+                "want {}, have {}",
+                want.max_ack_pending, have.max_ack_pending
+            ),
+        );
     }
     out
 }
@@ -529,7 +631,7 @@ pub enum StreamStatus {
     /// Existed already. `mismatches` lists configuration differences; the
     /// stream is used as it is (never deleted or re-created to apply ours).
     Existing {
-        mismatches: Vec<String>,
+        mismatches: Vec<Mismatch>,
     },
 }
 
@@ -590,7 +692,7 @@ pub async fn ensure_stream(
 pub async fn ensure_consumer(
     js: &jetstream::Context,
     names: &HistoryNames,
-) -> Result<(consumer::Consumer<consumer::pull::Config>, Vec<String>), EnsureError> {
+) -> Result<(consumer::Consumer<consumer::pull::Config>, Vec<Mismatch>), EnsureError> {
     let stream = js
         .get_stream_no_info(&names.stream)
         .await
@@ -616,20 +718,54 @@ pub async fn ensure_consumer(
     Ok((consumer, mismatches))
 }
 
-/// Log a configuration difference loudly, once per setup.
-pub fn report_mismatches(kind: &str, name: &str, mismatches: &[String]) {
-    metrics::gauge!("pulsoid_history_config_mismatch", "object" => kind.to_owned())
+/// Publish the configuration state of one object (`object` = `stream` /
+/// `dlq` / `consumer`) as gauges, and log it when `log` is set (callers log
+/// on the first check and when the state changes, not on every re-check).
+/// Returns true if a difference is [`Severity::Fatal`].
+///
+/// * `pulsoid_history_config_mismatch{object}`: 1 if anything differs.
+/// * `pulsoid_history_config_fatal{object}`: 1 if the object is not used.
+pub fn report_mismatches(
+    object: &'static str,
+    name: &str,
+    mismatches: &[Mismatch],
+    log: bool,
+) -> bool {
+    let fatal = has_fatal(mismatches);
+    metrics::gauge!("pulsoid_history_config_mismatch", "object" => object)
         .set(if mismatches.is_empty() { 0.0 } else { 1.0 });
-    if !mismatches.is_empty() {
-        tracing::error!(
-            object = kind,
-            name,
-            differences = %mismatches.join("; "),
-            "Existing JetStream {kind} differs from this build's configuration; it is used \
-             as it is (never deleted or re-created automatically). Change it deliberately \
-             with `nats {kind} edit` or see docs/architecture.md"
-        );
+    metrics::gauge!("pulsoid_history_config_fatal", "object" => object).set(if fatal {
+        1.0
+    } else {
+        0.0
+    });
+    if log && !mismatches.is_empty() {
+        let differences = mismatches
+            .iter()
+            .map(|m| m.to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        if fatal {
+            tracing::error!(
+                object,
+                name,
+                differences = %differences,
+                "Existing JetStream {object} breaks the history path's durability assumptions; \
+                 the history path will NOT use it (it is never deleted or re-created \
+                 automatically). Fix it with the NATS CLI; history resumes on its own once it \
+                 matches. See docs/architecture.md"
+            );
+        } else {
+            tracing::warn!(
+                object,
+                name,
+                differences = %differences,
+                "Existing JetStream {object} differs from this build's configuration in limits \
+                 only; it is used as it is. Change it deliberately with the NATS CLI if needed"
+            );
+        }
     }
+    fatal
 }
 
 /// Open a NATS connection of its own for the history path.
@@ -787,6 +923,123 @@ mod tests {
         other.discard = stream::DiscardPolicy::Old;
         other.max_bytes = 5;
         assert_eq!(stream_mismatches(&c, &other).len(), 2);
+    }
+
+    fn severity_of(m: &[Mismatch], field: &str) -> Option<Severity> {
+        m.iter().find(|x| x.field == field).map(|x| x.severity)
+    }
+
+    #[test]
+    fn stream_differences_that_break_durability_are_fatal() {
+        let names = HistoryNames::production();
+        let want = stream_config(&names, &StreamSettings::default());
+        let check = |edit: &dyn Fn(&mut stream::Config), field: &str, sev: Severity| {
+            let mut have = want.clone();
+            edit(&mut have);
+            let m = stream_mismatches(&want, &have);
+            assert_eq!(severity_of(&m, field), Some(sev), "{field}: {m:?}");
+            assert_eq!(has_fatal(&m), sev == Severity::Fatal);
+        };
+        check(
+            &|h| h.storage = stream::StorageType::Memory,
+            "storage",
+            Severity::Fatal,
+        );
+        check(
+            &|h| h.discard = stream::DiscardPolicy::Old,
+            "discard",
+            Severity::Fatal,
+        );
+        check(
+            &|h| h.retention = stream::RetentionPolicy::Limits,
+            "retention",
+            Severity::Fatal,
+        );
+        check(
+            &|h| h.subjects = vec!["other".into()],
+            "subjects",
+            Severity::Fatal,
+        );
+        check(&|h| h.max_age = Duration::ZERO, "max_age", Severity::Fatal);
+        check(
+            &|h| h.max_age = Duration::from_secs(MAX_SUPPORTED_STREAM_MAX_AGE_SECS + 1),
+            "max_age",
+            Severity::Fatal,
+        );
+        check(
+            &|h| h.max_age = Duration::from_secs(3600),
+            "max_age",
+            Severity::Warn,
+        );
+        check(&|h| h.max_bytes = 2 << 30, "max_bytes", Severity::Warn);
+        check(&|h| h.num_replicas = 3, "num_replicas", Severity::Warn);
+        check(
+            &|h| h.duplicate_window = Duration::from_secs(1),
+            "duplicate_window",
+            Severity::Warn,
+        );
+
+        // The DLQ keeps dead letters 30 days by design: its max_age is a limit.
+        let dlq = dlq_config(&names, &StreamSettings::default());
+        let mut have = dlq.clone();
+        have.max_age = Duration::ZERO;
+        assert_eq!(
+            severity_of(&stream_mismatches(&dlq, &have), "max_age"),
+            Some(Severity::Warn)
+        );
+        have.discard = stream::DiscardPolicy::Old;
+        assert!(has_fatal(&stream_mismatches(&dlq, &have)));
+    }
+
+    #[test]
+    fn consumer_differences_that_break_durability_are_fatal() {
+        let want = consumer_config(&HistoryNames::production());
+        let base = consumer::Config {
+            durable_name: want.durable_name.clone(),
+            filter_subject: want.filter_subject.clone(),
+            ack_policy: want.ack_policy,
+            ack_wait: want.ack_wait,
+            max_deliver: want.max_deliver,
+            max_ack_pending: want.max_ack_pending,
+            ..Default::default()
+        };
+        assert!(consumer_mismatches(&want, &base).is_empty());
+        let check = |edit: &dyn Fn(&mut consumer::Config), field: &str, sev: Option<Severity>| {
+            let mut have = base.clone();
+            edit(&mut have);
+            assert_eq!(
+                severity_of(&consumer_mismatches(&want, &have), field),
+                sev,
+                "{field}"
+            );
+        };
+        check(
+            &|h| h.ack_policy = consumer::AckPolicy::None,
+            "ack_policy",
+            Some(Severity::Fatal),
+        );
+        check(
+            &|h| h.ack_policy = consumer::AckPolicy::All,
+            "ack_policy",
+            Some(Severity::Fatal),
+        );
+        check(
+            &|h| h.filter_subject = "x".into(),
+            "filter_subject",
+            Some(Severity::Fatal),
+        );
+        check(&|h| h.max_deliver = 5, "max_deliver", Some(Severity::Fatal));
+        check(&|h| h.max_deliver = 0, "max_deliver", None);
+        check(
+            &|h| h.ack_wait = Duration::from_secs(60),
+            "ack_wait",
+            Some(Severity::Warn),
+        );
+        check(
+            &|h| h.max_ack_pending = 1000,
+            "max_ack_pending",
+            Some(Severity::Warn),
+        );
     }
 
     #[test]

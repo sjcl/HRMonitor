@@ -31,12 +31,22 @@
 //!   channel, publishes what is left and waits for acks up to
 //!   `shutdown_timeout`; whatever is still un-acked then is logged and counted
 //!   as lost (`reason="shutdown"`). It never waits for the database.
+//! * **Supervised.** The publishing loop runs in a task of its own; if it ever
+//!   panics, a supervisor restarts it on the same channel (with backoff), so
+//!   the workers' [`HistorySender`]s keep working. Rows that were taken out of
+//!   the channel but not acked are counted as lost (`reason="publisher_failed"`)
+//!   and each restart as `pulsoid_history_publisher_restarts_total`.
+//! * **Gated.** [`JetStreamSink`] publishes only while its [`StreamGate`] is
+//!   open. ingest's stream guard keeps it closed while the existing stream
+//!   breaks a durability assumption (memory storage, `DiscardOld`, ...; see
+//!   `common::history::stream_mismatches`), and re-opens it once an operator
+//!   has fixed the stream. Rows wait (then overflow, counted) meanwhile.
 
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_nats::jetstream;
@@ -127,6 +137,45 @@ pub trait HistorySink: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<PublishOk, PublishFailure>> + Send;
 }
 
+/// Whether the history stream may be published to.
+///
+/// * `Pending` — not checked yet (startup): publishes are retried as transient.
+/// * `Open` — the stream exists and is safe to use.
+/// * `Unsafe` — the existing stream would not keep history durably (fatal
+///   configuration difference): publishes are refused and retried slowly,
+///   until the guard sees the stream fixed and opens the gate again.
+#[derive(Clone, Debug)]
+pub struct StreamGate(Arc<AtomicU8>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateState {
+    Pending,
+    Open,
+    Unsafe,
+}
+
+impl StreamGate {
+    pub fn pending() -> Self {
+        Self(Arc::new(AtomicU8::new(0)))
+    }
+    pub fn open() -> Self {
+        Self(Arc::new(AtomicU8::new(1)))
+    }
+    pub fn set_open(&self) {
+        self.0.store(1, Ordering::Relaxed);
+    }
+    pub fn set_unsafe(&self) {
+        self.0.store(2, Ordering::Relaxed);
+    }
+    pub fn state(&self) -> GateState {
+        match self.0.load(Ordering::Relaxed) {
+            0 => GateState::Pending,
+            1 => GateState::Open,
+            _ => GateState::Unsafe,
+        }
+    }
+}
+
 /// Production [`HistorySink`]: publishes to `subject` on a dedicated
 /// connection (see `common::history::connect_dedicated`) and waits for the
 /// stream's ack.
@@ -135,10 +184,28 @@ pub struct JetStreamSink {
     pub js: jetstream::Context,
     pub subject: String,
     pub ack_timeout: Duration,
+    pub gate: StreamGate,
+}
+
+impl JetStreamSink {
+    /// A sink whose gate is already open (no stream guard).
+    pub fn new(js: jetstream::Context, subject: String, ack_timeout: Duration) -> Self {
+        Self {
+            js,
+            subject,
+            ack_timeout,
+            gate: StreamGate::open(),
+        }
+    }
 }
 
 impl HistorySink for JetStreamSink {
     async fn publish(&self, msg_id: String, payload: Bytes) -> Result<PublishOk, PublishFailure> {
+        match self.gate.state() {
+            GateState::Open => {}
+            GateState::Pending => return Err(PublishFailure::Transient("stream_pending")),
+            GateState::Unsafe => return Err(PublishFailure::Rejected("stream_unsafe")),
+        }
         let publish = PublishMessage::build().payload(payload).message_id(msg_id);
         let ack_future = match tokio::time::timeout(
             self.ack_timeout,
@@ -262,9 +329,9 @@ impl HistoryPublisher {
         let depth = Arc::new(Depth::default());
         let dropping = Arc::new(AtomicBool::new(false));
         let close = CancellationToken::new();
-        let task = tokio::spawn(run(
+        let task = tokio::spawn(supervise(
             sink,
-            rx,
+            Arc::new(tokio::sync::Mutex::new(rx)),
             config,
             close.clone(),
             depth.clone(),
@@ -367,14 +434,70 @@ impl<S: HistorySink> Loop<S> {
     }
 }
 
-async fn run<S: HistorySink>(
+type SharedRx = Arc<tokio::sync::Mutex<mpsc::Receiver<HistoryRow>>>;
+
+/// Run the publishing loop; restart it (same channel, backoff 1 s → 30 s) if
+/// it panics. The channel survives because the loop only borrows it: the
+/// tokio mutex guard is released when the panicking task unwinds.
+async fn supervise<S: HistorySink>(
     sink: S,
-    mut rx: mpsc::Receiver<HistoryRow>,
+    rx: SharedRx,
     config: PublisherConfig,
     close: CancellationToken,
     depth: Arc<Depth>,
     dropping: Arc<AtomicBool>,
 ) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let task = tokio::spawn(run(
+            sink.clone(),
+            rx.clone(),
+            config.clone(),
+            close.clone(),
+            depth.clone(),
+            dropping.clone(),
+        ));
+        let started = Instant::now();
+        let err = match task.await {
+            Ok(()) => return,
+            Err(e) => e,
+        };
+        // Whatever the dead loop had taken out of the channel (its pending
+        // batch, sealed batches, publishes awaiting acks) is gone.
+        let queued = rx.lock().await.len();
+        let lost = depth.get().saturating_sub(queued);
+        depth.sub(lost);
+        metrics::counter!("pulsoid_history_rows_lost_total", "reason" => "publisher_failed")
+            .increment(lost as u64);
+        metrics::counter!("pulsoid_history_publisher_restarts_total").increment(1);
+        if started.elapsed() > Duration::from_secs(300) {
+            backoff = Duration::from_secs(1);
+        }
+        tracing::error!(
+            lost_rows = lost,
+            restart_in_ms = backoff.as_millis() as u64,
+            "History publisher task failed; restarting it (live updates are unaffected): {err}"
+        );
+        if close.is_cancelled() {
+            return;
+        }
+        tokio::select! {
+            _ = close.cancelled() => {}
+            _ = tokio::time::sleep(jittered(backoff)) => {}
+        }
+        backoff = next_backoff(backoff, Duration::from_secs(30));
+    }
+}
+
+async fn run<S: HistorySink>(
+    sink: S,
+    rx: SharedRx,
+    config: PublisherConfig,
+    close: CancellationToken,
+    depth: Arc<Depth>,
+    dropping: Arc<AtomicBool>,
+) {
+    let mut rx = rx.lock().await;
     let mut lp = Loop {
         sink,
         pending: Vec::with_capacity(config.max_rows),
@@ -578,6 +701,8 @@ mod tests {
         failure: Option<PublishFailure>,
         hang: Arc<AtomicBool>,
         max_rows: Option<usize>,
+        /// Panic in the next publish (once), like a bug in the loop.
+        panic_once: Arc<AtomicBool>,
     }
 
     impl FakeSink {
@@ -605,6 +730,9 @@ mod tests {
         ) -> Result<PublishOk, PublishFailure> {
             while self.hang.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if self.panic_once.swap(false, Ordering::Relaxed) {
+                panic!("injected publisher panic");
             }
             let batch = common::history::decode(&payload).unwrap();
             assert_eq!(
@@ -787,6 +915,60 @@ mod tests {
         assert!(
             !tx.enqueue(row("a", 99)),
             "a stopped publisher refuses rows"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panicking_publisher_is_restarted_on_the_same_channel() {
+        let sink = FakeSink {
+            panic_once: Arc::new(AtomicBool::new(true)),
+            ..FakeSink::default()
+        };
+        let (p, tx) = HistoryPublisher::spawn(sink.clone(), config());
+        // The first full batch makes the loop panic: those 3 rows are lost.
+        for t in 0..3 {
+            assert!(tx.enqueue(row("a", t)));
+        }
+        settle().await;
+        assert_eq!(sink.rows(), 0);
+        // Rows enqueued meanwhile wait in the channel (the senders still work)
+        // and are published once the supervisor has restarted the loop.
+        for t in 3..9 {
+            assert!(tx.enqueue(row("a", t)), "senders keep working");
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        settle().await;
+        assert_eq!(sink.rows(), 6);
+        assert_eq!(tx.depth.get(), 0, "lost rows leave the depth gauge");
+        p.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_gate_holds_publishes_back() {
+        let client = common::history::connect_dedicated("nats://127.0.0.1:1", "gate-test").await;
+        let sink = JetStreamSink {
+            gate: StreamGate::pending(),
+            ..JetStreamSink::new(
+                jetstream::new(client),
+                "x".into(),
+                Duration::from_millis(100),
+            )
+        };
+        let id = "id".to_string();
+        assert_eq!(
+            sink.publish(id.clone(), Bytes::new()).await,
+            Err(PublishFailure::Transient("stream_pending"))
+        );
+        sink.gate.set_unsafe();
+        assert_eq!(
+            sink.publish(id.clone(), Bytes::new()).await,
+            Err(PublishFailure::Rejected("stream_unsafe"))
+        );
+        // Open: goes to the (unreachable) server, so it times out instead.
+        sink.gate.set_open();
+        assert_eq!(
+            sink.publish(id, Bytes::new()).await,
+            Err(PublishFailure::Transient("timeout"))
         );
     }
 

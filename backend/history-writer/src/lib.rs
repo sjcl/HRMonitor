@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use async_nats::jetstream;
 use common::history::{
-    EnsureError, HistoryNames, StreamSettings, StreamStatus, dlq_config, ensure_consumer,
-    ensure_stream, jittered, next_backoff, report_mismatches, stream_config,
+    EnsureError, HistoryNames, StreamKind, StreamSettings, StreamStatus, dlq_config,
+    ensure_consumer, ensure_stream, jittered, next_backoff, report_mismatches, stream_config,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -76,8 +76,19 @@ pub async fn run(shutdown: CancellationToken) {
     tracing::info!("history-writer shut down gracefully");
 }
 
-/// Set up streams and the consumer (retrying until they exist or `shutdown`),
-/// then consume until `shutdown`. Exposed for integration tests.
+/// Set up streams and the consumer (retrying until they exist and are safe to
+/// use, or `shutdown`), then consume until `shutdown`. Exposed for
+/// integration tests.
+///
+/// Supervised: the consumer runs in a task of its own, and this function
+/// watches it alongside `shutdown`. If the task panics or returns on its own,
+/// it is logged, counted (`pulsoid_history_writer_restarts_total`) and
+/// restarted after a backoff (1 s → 60 s, reset after 5 minutes of healthy
+/// running), so a crashed consumer cannot leave the role looking healthy
+/// while the JetStream backlog grows. Messages it had not acked are
+/// re-delivered after `AckWait`. If a re-check finds a fatal configuration
+/// difference, consumption stops (drained like a shutdown) and setup waits
+/// until an operator has fixed it.
 pub async fn run_with<S: store::RowStore>(
     js: jetstream::Context,
     names: HistoryNames,
@@ -86,37 +97,138 @@ pub async fn run_with<S: store::RowStore>(
     config: WriterConfig,
     shutdown: CancellationToken,
 ) {
-    let Some(consumer) = setup(&js, &names, &settings, &shutdown).await else {
-        return;
-    };
-    let stats = tokio::spawn(stats::run(js.clone(), names.clone(), shutdown.clone()));
-    let writer = Writer::new(store, js, names, config);
-    let consume = tokio::spawn(writer.run(consumer, shutdown.clone()));
-    shutdown.cancelled().await;
-    match tokio::time::timeout(SHUTDOWN_TIMEOUT, consume).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::error!("History writer task failed: {e}"),
-        Err(_) => tracing::error!(
-            timeout_secs = SHUTDOWN_TIMEOUT.as_secs(),
-            "History writer did not drain in time; un-acked messages will be re-delivered"
-        ),
+    let stats = tokio::spawn(supervise_stats(js.clone(), names.clone(), shutdown.clone()));
+    let mut restart_backoff = Duration::from_secs(1);
+    loop {
+        let Some(consumer) = setup(&js, &names, &settings, &config, &shutdown).await else {
+            break;
+        };
+        let run_token = shutdown.child_token();
+        let writer = Writer::new(store.clone(), js.clone(), names.clone(), config.clone());
+        let mut consume = tokio::spawn(writer.run(consumer, run_token.clone()));
+        let started = std::time::Instant::now();
+
+        let ended = tokio::select! {
+            _ = shutdown.cancelled() => None,
+            reason = until_unsafe(&js, &names, &settings, config.config_recheck) => {
+                tracing::error!(
+                    "History consumption stopped: {reason}. It resumes once the configuration \
+                     is fixed"
+                );
+                run_token.cancel();
+                None
+            }
+            result = &mut consume => Some(result),
+        };
+        let Some(result) = ended else {
+            // Shutdown or unsafe configuration: let the consumer finish the
+            // batch in hand and ack what it committed.
+            match tokio::time::timeout(SHUTDOWN_TIMEOUT, consume).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::error!("History writer task failed while stopping: {e}"),
+                Err(_) => tracing::error!(
+                    timeout_secs = SHUTDOWN_TIMEOUT.as_secs(),
+                    "History writer did not drain in time; un-acked messages will be re-delivered"
+                ),
+            }
+            if shutdown.is_cancelled() {
+                break;
+            }
+            continue;
+        };
+
+        // The consumer ended although nothing asked it to.
+        let reason = match &result {
+            Ok(()) => "exited",
+            Err(e) if e.is_panic() => "panic",
+            Err(_) => "cancelled",
+        };
+        metrics::counter!("pulsoid_history_writer_restarts_total", "reason" => reason).increment(1);
+        if started.elapsed() > Duration::from_secs(300) {
+            restart_backoff = Duration::from_secs(1);
+        }
+        match result {
+            Ok(()) => tracing::error!(
+                restart_in_ms = restart_backoff.as_millis() as u64,
+                "History writer stopped unexpectedly; restarting it"
+            ),
+            Err(e) => tracing::error!(
+                restart_in_ms = restart_backoff.as_millis() as u64,
+                "History writer task failed ({e}); restarting it. Un-acked messages are \
+                 re-delivered"
+            ),
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(jittered(restart_backoff)) => {}
+        }
+        restart_backoff = next_backoff(restart_backoff, Duration::from_secs(60));
     }
     stats.abort();
+}
+
+/// Keep the stream gauges alive: restart the poller if it ever fails.
+async fn supervise_stats(js: jetstream::Context, names: HistoryNames, shutdown: CancellationToken) {
+    loop {
+        let task = tokio::spawn(stats::run(js.clone(), names.clone(), shutdown.clone()));
+        match task.await {
+            Ok(()) => return,
+            Err(e) => {
+                tracing::error!("History stream stats task failed; restarting it: {e}");
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Resolves (with a description) once a periodic re-check (every `every`,
+/// `WriterConfig::config_recheck`) finds a fatal configuration difference.
+/// Transient check failures are ignored.
+async fn until_unsafe(
+    js: &jetstream::Context,
+    names: &HistoryNames,
+    settings: &StreamSettings,
+    every: Duration,
+) -> String {
+    loop {
+        tokio::time::sleep(jittered(every)).await;
+        if let Err(EnsureError::Misconfigured(reason)) = check(js, names, settings, false).await {
+            return reason;
+        }
+    }
 }
 
 async fn setup(
     js: &jetstream::Context,
     names: &HistoryNames,
     settings: &StreamSettings,
+    config: &WriterConfig,
     shutdown: &CancellationToken,
 ) -> Option<jetstream::consumer::PullConsumer> {
     let mut backoff = Duration::from_secs(1);
+    // Log the details on the first attempt and every 10th after it, so a
+    // stream that stays misconfigured for hours does not flood the logs.
+    let mut attempt: u32 = 0;
     loop {
-        match try_setup(js, names, settings).await {
-            Ok(consumer) => return Some(consumer),
+        let log = attempt.is_multiple_of(10);
+        attempt = attempt.wrapping_add(1);
+        match check(js, names, settings, log).await {
+            Ok(consumer) => {
+                tracing::info!(
+                    stream = %names.stream,
+                    consumer = %names.consumer,
+                    "History consumer ready"
+                );
+                return Some(consumer);
+            }
             Err(EnsureError::Misconfigured(e)) => {
-                tracing::error!("History JetStream setup is misconfigured, retrying: {e}");
-                backoff = Duration::from_secs(30);
+                if log {
+                    tracing::error!("History JetStream setup is misconfigured, retrying: {e}");
+                }
+                backoff = config.misconfigured_retry;
             }
             Err(EnsureError::Transient(e)) => {
                 tracing::warn!("History JetStream setup failed, retrying: {e}");
@@ -126,30 +238,45 @@ async fn setup(
             _ = shutdown.cancelled() => return None,
             _ = tokio::time::sleep(jittered(backoff)) => {}
         }
-        backoff = next_backoff(backoff, Duration::from_secs(30));
+        backoff = next_backoff(backoff, config.misconfigured_retry);
     }
 }
 
-async fn try_setup(
+/// Create what is missing and compare what exists. A fatal difference in any
+/// of the three objects is `Misconfigured`: the consumer is not used.
+async fn check(
     js: &jetstream::Context,
     names: &HistoryNames,
     settings: &StreamSettings,
+    log: bool,
 ) -> Result<jetstream::consumer::PullConsumer, EnsureError> {
-    for (kind_name, config) in [
-        (&names.stream, stream_config(names, settings)),
-        (&names.dlq_stream, dlq_config(names, settings)),
-    ] {
-        match ensure_stream(js, &config).await? {
+    let mut fatal = Vec::new();
+    for config in [stream_config(names, settings), dlq_config(names, settings)] {
+        let kind = StreamKind::of(&config);
+        let mismatches = match ensure_stream(js, &config).await? {
             StreamStatus::Created => {
-                tracing::info!(stream = %kind_name, "Created JetStream stream")
+                tracing::info!(stream = %config.name, "Created JetStream stream");
+                Vec::new()
             }
-            StreamStatus::Existing { mismatches } => {
-                report_mismatches("stream", kind_name, &mismatches)
-            }
+            StreamStatus::Existing { mismatches } => mismatches,
+        };
+        if report_mismatches(kind.label(), &config.name, &mismatches, log) {
+            fatal.push(format!("{} {}", kind.label(), config.name));
         }
     }
+    if !fatal.is_empty() {
+        // The consumer is not even looked at: a fixed stream comes first.
+        return Err(EnsureError::Misconfigured(format!(
+            "unsafe configuration of {}",
+            fatal.join(", ")
+        )));
+    }
     let (consumer, mismatches) = ensure_consumer(js, names).await?;
-    report_mismatches("consumer", &names.consumer, &mismatches);
-    tracing::info!(stream = %names.stream, consumer = %names.consumer, "History consumer ready");
+    if report_mismatches("consumer", &names.consumer, &mismatches, log) {
+        return Err(EnsureError::Misconfigured(format!(
+            "unsafe configuration of consumer {}",
+            names.consumer
+        )));
+    }
     Ok(consumer)
 }
