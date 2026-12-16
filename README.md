@@ -241,7 +241,8 @@ PostgreSQL のデータ (ユーザー・心拍・グループ・Pulsoid 連携) 
 | `timescaledb` | `timescale/timescaledb:2.29.2-pg18` | TimescaleDB (PostgreSQL 18) |
 | `redis` | `redis:8.8.0-alpine` | 最新心拍キャッシュ + ログインセッション (AOF 有効) |
 | `nats` | `nats:2.15.4-alpine` | サービス間メッセージング + JetStream (心拍履歴の永続キュー、`nats-data` ボリューム) |
-| `migration` | `hrmonitor` と同じイメージ | `hrmonitor migrate` (起動時に一度だけ実行) |
+| `timescaledb-upgrade` | `timescaledb` と同じイメージ | 起動時に一度だけ、各 DB の TimescaleDB 拡張をイメージのバージョンへ更新 (`scripts/upgrade-timescaledb.sh`)。更新不要なら何もしない |
+| `migration` | `hrmonitor` と同じイメージ | `hrmonitor migrate` (`timescaledb-upgrade` の成功後に一度だけ実行) |
 | `hrmonitor` | ビルド: `./backend` (`backend/Dockerfile`) | `hrmonitor all`: HTTP API + 認証 (:3001)、WebSocket 配信 (:3002)、Pulsoid WS 取り込み + トークン更新、履歴の保存 (history-writer)。`/metrics` は :9090 |
 | `nginx` | ビルド: `.` (`nginx/Dockerfile`) | SPA をビルドして配信 + リバースプロキシ。上流は `API_UPSTREAM` / `WS_UPSTREAM` (既定 `hrmonitor:3001` / `hrmonitor:3002`) |
 | `cloudflared` | `cloudflare/cloudflared:latest` | Cloudflare Tunnel (prod プロファイル) |

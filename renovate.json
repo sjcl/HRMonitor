@@ -2,5 +2,29 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended"
+  ],
+  "packageRules": [
+    {
+      "description": "TimescaleDB image (docker-compose.yml timescaledb + timescaledb-upgrade, and the CI service) moves in one PR. Tags are <timescaledb>-pg<postgres>: the PostgreSQL major is the compatibility part, so a pg major change is never proposed (it needs pg_upgrade or dump/restore, not a tag bump), and pre-release tags do not match.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["timescale/timescaledb"],
+      "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-pg(?<compatibility>\\d+)$",
+      "groupName": "TimescaleDB",
+      "labels": ["timescaledb"],
+      "automerge": false,
+      "prBodyNotes": [
+        "CI の `TimescaleDB upgrade` ジョブが base の旧イメージで作った DB (圧縮チャンク・連続集約あり) をこのイメージで起動し、`timescaledb-upgrade` → migration → 整合性検証まで実行します。デプロイ前にバックアップを取ってください (docs/architecture.md「TimescaleDB の更新」)。"
+      ]
+    },
+    {
+      "description": "TimescaleDB major: timescaledb-upgrade refuses it on purpose. Only open the PR when asked from the Dependency Dashboard.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["timescale/timescaledb"],
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true,
+      "prBodyNotes": [
+        "**TimescaleDB のメジャー更新です。** `timescaledb-upgrade` は自動更新を拒否します (データは変更されません)。リリースノートを確認し、バックアップを取ったうえで計画的に移行してください。"
+      ]
+    }
   ]
 }
