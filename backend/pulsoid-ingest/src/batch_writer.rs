@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::ingest::{BatchRow, insert_samples_multi};
+use common::ingest::{HistoryRow, insert_samples_multi};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -63,7 +63,7 @@ impl Default for BatchConfig {
 pub trait RowSink: Send + 'static {
     fn insert(
         &mut self,
-        rows: &[BatchRow],
+        rows: &[HistoryRow],
     ) -> impl Future<Output = Result<u64, sqlx::Error>> + Send;
 }
 
@@ -71,7 +71,7 @@ pub trait RowSink: Send + 'static {
 pub struct PgSink(pub PgPool);
 
 impl RowSink for PgSink {
-    async fn insert(&mut self, rows: &[BatchRow]) -> Result<u64, sqlx::Error> {
+    async fn insert(&mut self, rows: &[HistoryRow]) -> Result<u64, sqlx::Error> {
         insert_samples_multi(&self.0, rows).await
     }
 }
@@ -79,7 +79,7 @@ impl RowSink for PgSink {
 /// Cheap, clonable handle the workers enqueue through.
 #[derive(Clone)]
 pub struct BatchSender {
-    tx: mpsc::Sender<BatchRow>,
+    tx: mpsc::Sender<HistoryRow>,
     /// Set while rows are being dropped, so a sustained overload logs one
     /// warning instead of one per row. Cleared by the next successful flush.
     dropping: Arc<AtomicBool>,
@@ -88,7 +88,7 @@ pub struct BatchSender {
 impl BatchSender {
     /// Hand a row to the writer without waiting. Returns `false` if it was
     /// dropped (channel full, or the writer has stopped).
-    pub fn enqueue(&self, row: BatchRow) -> bool {
+    pub fn enqueue(&self, row: HistoryRow) -> bool {
         match self.tx.try_send(row) {
             Ok(()) => true,
             Err(e) => {
@@ -139,12 +139,12 @@ impl BatchWriter {
 
 async fn run<S: RowSink>(
     mut sink: S,
-    mut rx: mpsc::Receiver<BatchRow>,
+    mut rx: mpsc::Receiver<HistoryRow>,
     config: BatchConfig,
     close: CancellationToken,
     dropping: Arc<AtomicBool>,
 ) {
-    let mut buf: Vec<BatchRow> = Vec::with_capacity(config.max_rows);
+    let mut buf: Vec<HistoryRow> = Vec::with_capacity(config.max_rows);
     // When the oldest buffered row must be flushed by. `None` while empty.
     let mut deadline: Option<tokio::time::Instant> = None;
 
@@ -199,7 +199,7 @@ async fn sleep_until(deadline: Option<tokio::time::Instant>) {
 /// Insert `buf` (then clear it), retrying a few times before giving up.
 async fn flush<S: RowSink>(
     sink: &mut S,
-    buf: &mut Vec<BatchRow>,
+    buf: &mut Vec<HistoryRow>,
     config: &BatchConfig,
     dropping: &AtomicBool,
 ) {
@@ -251,12 +251,12 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    fn row(user: &str, t: i64) -> BatchRow {
-        BatchRow {
+    fn row(user: &str, t: i64) -> HistoryRow {
+        HistoryRow {
             user_id: user.into(),
             bpm: 60,
             recorded_at: t,
-            received_at: t,
+            received_at_us: t * 1_000_000,
         }
     }
 
@@ -264,7 +264,7 @@ mod tests {
     /// attempts.
     #[derive(Clone, Default)]
     struct FakeSink {
-        batches: Arc<Mutex<Vec<Vec<BatchRow>>>>,
+        batches: Arc<Mutex<Vec<Vec<HistoryRow>>>>,
         attempts: Arc<Mutex<u32>>,
         fail: u32,
     }
@@ -276,7 +276,7 @@ mod tests {
                 ..Default::default()
             }
         }
-        fn batches(&self) -> Vec<Vec<BatchRow>> {
+        fn batches(&self) -> Vec<Vec<HistoryRow>> {
             self.batches.lock().unwrap().clone()
         }
         fn attempts(&self) -> u32 {
@@ -285,7 +285,7 @@ mod tests {
     }
 
     impl RowSink for FakeSink {
-        async fn insert(&mut self, rows: &[BatchRow]) -> Result<u64, sqlx::Error> {
+        async fn insert(&mut self, rows: &[HistoryRow]) -> Result<u64, sqlx::Error> {
             let n = {
                 let mut a = self.attempts.lock().unwrap();
                 *a += 1;

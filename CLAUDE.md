@@ -44,7 +44,9 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - DB: TimescaleDB (PostgreSQL)、マイグレーションは専用 migration crate が実行
 - Redis: latest heart rate キャッシュ (`latest_bpm:{user_id}`) + ログインセッション (`auth:session:v2:{sha256}` HASH + `auth:user_sessions:v2:{user_id}` ZSET、唯一の保存先)
 - heart_rate_records は TimescaleDB hypertable (recorded_at でパーティション、1 日 chunk)。`(user_id, recorded_at)` は UNIQUE
-  (`idx_hr_user_time`) で、書き込みは `common::ingest` の冪等 upsert (バッチ内の同じ秒は最後の 1 件、同値の再送は no-op)。7 日経過した chunk は
+  (`idx_hr_user_time`) で、書き込みは `common::ingest` の冪等 upsert。`received_at` (マイクロ秒、受信時に 1 回だけ確定) が行のバージョンで、
+  `EXCLUDED.received_at > 既存` のときだけ更新 (同じ書き込みの再配信は no-op、古い書き込みは巻き戻さない、同じ bpm でも新しければ前進)。
+  バッチ内の同じ秒は `received_at` 最大 → 配列の後ろ。Pulsoid ワーカーは `common::time::ReceiveClock` でユーザーごとに狭義単調増加。7 日経過した chunk は
   columnstore 圧縮 (segmentby `user_id`, orderby `recorded_at DESC`)。直近 1 週間は非圧縮のまま。
   連続集約 `heart_rate_1m` も同様に 7 日経過で圧縮 (segmentby `user_id`, orderby `bucket DESC`)
 - Redis 接続は `common::redis_conn` の `ConnectionManager` (自動再接続)。**Redis 再起動でサービスの再起動は不要**。

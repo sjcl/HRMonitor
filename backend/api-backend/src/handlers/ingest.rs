@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use common::auth::AuthenticatedUser;
 use common::error::AppError;
 use common::ingest::{HeartRateSample, LatestOutcome, RecordOutcome, record_samples};
-use common::time::unix_now_secs;
+use common::time::{micros_to_secs, unix_now_micros, unix_now_secs};
 
 use crate::AppState;
 use crate::ingest_token_cache::{CachedToken, IngestTokenCache, LAST_USED_BUMP_INTERVAL, Lookup};
@@ -399,8 +399,10 @@ pub async fn ingest_heart_rates(
         Err(rejection) => return Ok(json_rejection(rejection)),
     };
 
-    let now = unix_now_secs();
-    let samples = validate_samples(&body.samples, now)?;
+    // One receive time for the whole request (microseconds): the version of
+    // every row it writes. Validation works in whole seconds of the same instant.
+    let received_at_us = unix_now_micros();
+    let samples = validate_samples(&body.samples, micros_to_secs(received_at_us))?;
 
     let mut redis = state.redis.clone();
     let result = record_samples(
@@ -409,7 +411,7 @@ pub async fn ingest_heart_rates(
         &mut redis,
         &auth_user.id,
         &samples,
-        now,
+        received_at_us,
     )
     .await;
     metrics::counter!(

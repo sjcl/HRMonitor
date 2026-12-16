@@ -10,9 +10,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::{Bytes, Message, Utf8Bytes};
 
-use common::ingest::{BatchRow, HeartRateSample, record_live};
+use common::ingest::{HeartRateSample, HistoryRow, record_live};
 use common::pulsoid_state::ConnectionState;
-use common::time::unix_now_secs;
+use common::time::{ReceiveClock, micros_to_secs, unix_now_micros, unix_now_secs};
 use common::token_encryption::TokenEncryption;
 
 use crate::batch_writer::BatchSender;
@@ -67,6 +67,9 @@ pub async fn run_worker(
     let _active = GaugeGuard::new("pulsoid_workers_active");
     let mut backoff = Duration::from_secs(1);
     let max_backoff = Duration::from_secs(60);
+    // This user's receive times, strictly increasing for the worker's whole
+    // life (across reconnects), so two readings never tie on `received_at`.
+    let mut clock = ReceiveClock::new();
 
     loop {
         // Fetch connection from DB
@@ -250,12 +253,14 @@ pub async fn run_worker(
                     redis: redis.clone(),
                     batch: batch.clone(),
                     user_id: user_id.clone(),
+                    clock,
                 };
 
                 let reason = {
                     let _connected = GaugeGuard::new("pulsoid_ws_connected");
                     run_ws_session(&mut write, &mut read, &mut handler).await
                 };
+                clock = handler.clock;
                 metrics::counter!("pulsoid_disconnects_total", "reason" => reason.as_label())
                     .increment(1);
                 match &reason {
@@ -415,6 +420,7 @@ struct IngestTextHandler {
     redis: redis::aio::ConnectionManager,
     batch: BatchSender,
     user_id: String,
+    clock: ReceiveClock,
 }
 
 impl TextHandler for IngestTextHandler {
@@ -424,6 +430,7 @@ impl TextHandler for IngestTextHandler {
             &mut self.redis,
             &self.batch,
             &self.user_id,
+            &mut self.clock,
             &text,
         )
         .await
@@ -576,17 +583,22 @@ async fn persist_terminal_error_best_effort(
     let _ = persist_state_best_effort(db, user_id, revision, ConnectionState::Error, error).await;
 }
 
-/// One Pulsoid frame: live path now, history later.
+/// One Pulsoid frame: history queued first, then the live path.
 ///
-/// 1. **Live** — `latest_bpm` compare-and-set and `hr.received`, via the same
+/// 0. **Receive time** — taken once, as soon as the frame is parsed and
+///    validated, from the worker's [`ReceiveClock`] (microseconds, strictly
+///    increasing per user). It is the row's version in history and is never
+///    regenerated downstream; the live path uses its whole seconds.
+/// 1. **History** — queued for the shared [`BatchSender`] with a non-blocking
+///    `try_send`, *before* the live path, so a slow Redis cannot delay it.
+///    Queued whatever the live path does: Redis being down does not make the
+///    measurement any less real.
+/// 2. **Live** — `latest_bpm` compare-and-set and `hr.received`, via the same
 ///    [`record_live`] the HTTP ingest uses, so staleness and ordering rules
 ///    stay in one place. Done inline: viewers see the reading as fast as
 ///    before. Bounded in time and infallible: a slow or failing Redis only
 ///    downgrades the cache (logged and counted inside `record_live`) and the
 ///    reading is still published, so it is not an error of this frame.
-/// 2. **History** — queued for the shared [`BatchSender`]; never waits on the
-///    database. Queued whatever step 1 did: Redis being down does not make
-///    the measurement any less real.
 ///
 /// `Err` only for a frame that could not be parsed or validated.
 async fn handle_message(
@@ -594,20 +606,22 @@ async fn handle_message(
     redis: &mut redis::aio::ConnectionManager,
     batch: &BatchSender,
     user_id: &str,
+    clock: &mut ReceiveClock,
     text: &str,
 ) -> Result<(), String> {
-    let now = unix_now_secs();
-    let sample = parse_message(text, now)?;
+    let now_us = unix_now_micros();
+    let sample = parse_message(text, micros_to_secs(now_us))?;
+    let received_at_us = clock.tick_at(now_us);
     metrics::counter!("pulsoid_samples_received_total").increment(1);
 
-    record_live(nats, redis, user_id, sample, now).await;
-
-    batch.enqueue(BatchRow {
+    batch.enqueue(HistoryRow {
         user_id: user_id.to_owned(),
-        bpm: sample.bpm,
         recorded_at: sample.recorded_at,
-        received_at: now,
+        received_at_us,
+        bpm: sample.bpm,
     });
+
+    record_live(nats, redis, user_id, sample, micros_to_secs(received_at_us)).await;
 
     Ok(())
 }

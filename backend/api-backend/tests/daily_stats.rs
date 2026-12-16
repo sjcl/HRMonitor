@@ -3,12 +3,13 @@
 //! Also exercises `common::ingest::insert_samples_multi` (several users in one
 //! statement), which is how pulsoid-ingest now writes history.
 //!
-//! Runs only when `DATABASE_URL` points at a migrated database; inserts and
+//! Needs `DATABASE_URL` pointing at a migrated database (skipped locally,
+//! required in CI); inserts and
 //! removes its own users and rows.
 
 use api_backend::handlers::heart_rates::DAILY_STATS_SQL;
 use api_backend::models::DailyStatsResponse;
-use common::ingest::{BatchRow, insert_samples_multi};
+use common::ingest::{HistoryRow, insert_samples_multi};
 
 /// The query `daily_stats` used before it moved to the aggregate: the
 /// reference the new one must match.
@@ -33,6 +34,10 @@ async fn db() -> Option<sqlx::PgPool> {
     let url = match std::env::var("DATABASE_URL") {
         Ok(u) if !u.trim().is_empty() => u,
         _ => {
+            assert!(
+                std::env::var("CI").is_err(),
+                "DATABASE_URL must be set in CI: daily-stats must match the raw rows"
+            );
             eprintln!(
                 "SKIP: DATABASE_URL is not set. Point it at a migrated database to \
                  run the daily-stats equivalence tests."
@@ -87,12 +92,12 @@ async fn stats(
         .unwrap()
 }
 
-fn row(user: &str, recorded_at: i64, bpm: i32) -> BatchRow {
-    BatchRow {
+fn row(user: &str, recorded_at: i64, bpm: i32) -> HistoryRow {
+    HistoryRow {
         user_id: user.to_owned(),
         bpm,
         recorded_at,
-        received_at: recorded_at,
+        received_at_us: recorded_at * 1_000_000,
     }
 }
 
