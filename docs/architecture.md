@@ -37,7 +37,7 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
 | `hrmonitor` | バックエンド全ロール (`hrmonitor all`)。下表のロールを 1 プロセスで並列起動 |
 | `migration` | `hrmonitor` と同じイメージで `hrmonitor migrate` を一度だけ実行 |
 | `timescaledb` | 心拍時系列 (hypertable) とユーザー / グループ |
-| `redis` | 最新心拍キャッシュ + リフレッシュセッション (AOF 有効) |
+| `redis` | 最新心拍キャッシュ + ログインセッション (唯一の保存先、AOF 有効) |
 | `nats` | サービス間メッセージング (Core NATS、JetStream 不使用) |
 
 `nginx` 以外はすべて Docker 内部ネットワークのみ (`expose` のみで `ports` なし)。本番に Node.js プロセスは存在しない — SPA は nginx イメージのビルド段階で生成される。
@@ -50,11 +50,10 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
 | コマンド | ロール crate | 内容 | ポート |
 |---|---|---|---|
 | `hrmonitor all` | 下 3 つ | api + ws + ingest を 1 プロセスで並列起動 | 3001, 3002, 9090 |
-| `hrmonitor api` | `api-backend` | REST API、Discord OAuth、JWT 発行、リフレッシュセッション、自前クライアント ingest | 3001, 9090 |
-| `hrmonitor ws` | `ws-gateway` | WebSocket 配信専用。`JWT_PRIVATE_KEY` を読まない | 3002, 9090 |
+| `hrmonitor api` | `api-backend` | REST API、Discord OAuth、セッションの発行・失効、自前クライアント ingest | 3001, 9090 |
+| `hrmonitor ws` | `ws-gateway` | WebSocket 配信専用。セッションは検証のみ (発行・失効しない) | 3002, 9090 |
 | `hrmonitor ingest` | `pulsoid-ingest` | Pulsoid WS ワーカー + トークンリフレッシャー + BatchWriter | 9090 |
 | `hrmonitor migrate` | `migration` | マイグレーションを適用して終了 | — |
-| `hrmonitor gen-keys` / `gen-jwt-key --kid <kid>` | `api-backend` | 鍵の生成 (標準出力のみ、リスナーを開かない) | — |
 
 - **プロセス共通の初期化は `hrmonitor` だけが行う**: ログ初期化、Prometheus recorder、`:9090` 管理リスナー、
   SIGTERM/SIGINT の受信。各ロールは `run(shutdown: CancellationToken)` を公開し、トークンが cancel されたら
@@ -72,8 +71,8 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
   ingest 5 (`INGEST_DB_MAX_CONNECTIONS`) + リフレッシュ用 `2 × REFRESH_CONCURRENCY + 4`。`all` の既定合計は 44 本で、
   PostgreSQL 既定の `max_connections` (100) に収まる。互いにプールを食い合わない。
 - **Cargo feature**: `hrmonitor` は `api` / `ws` / `ingest` / `migrate` の feature を持ち、既定は全部入り (Docker イメージもこれ)。
-  `--no-default-features --features ws` でビルドすると `api-backend` がリンクされず `common` も `jwt-issue` 無しでコンパイルされるので、
-  署名コードがバイナリに存在しない (下記「鍵の分離」)。CI がこれを検査する。
+  `--no-default-features --features ws` でビルドすると `api-backend` がリンクされず `common` も `session-issue` 無しでコンパイルされるので、
+  セッションを作成・失効させるコードがバイナリに存在しない (下記「feature の分離」)。CI がこれを検査する。
 
 ## 認証アーキテクチャ
 
@@ -81,38 +80,74 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
 
 認証 (このリクエストは誰か) と認可 (この人はこれを見てよいか) を分離している。
 
-- **認証**は Ed25519 JWT のローカル署名検証のみ。データベースにも Redis にも触れない。
-- **認可**は毎回データベースを参照する。グループ所属や心拍公開範囲は変わりうるので、最長 30 分有効なトークンの内容を信用してはならない。
+- **認証**は Redis に保存したサーバーサイドセッション。Cookie には意味を持たない不透明なトークンだけが載り、**毎リクエスト Redis を引く**
+  (プロセス内キャッシュなし)。Redis がセッションの唯一の保存先で、PostgreSQL には複製しない。
+- **認可**は毎回データベースを参照する。グループ所属や心拍公開範囲は変わりうるため、セッションには権限情報を持たせない。
 
-この分離のため、JWT には `iss` / `aud` / `sub` / `sid` / `iat` / `exp` / `jti` しか入らない。メール、Discord トークン、権限、心拍データは**含めない**。
+以前の Ed25519 JWT (30 分) + Redis リフレッシュセッション (ローテーション / grace / 再利用検知) は廃止した。
+ログアウトや全端末ログアウトが**即時に**効くこと (JWT は最大 30 分残った) と、鍵管理・ローテーションの運用をなくすことが目的である。
 
-### トークン
+### セッショントークンと Cookie
 
-| | アクセストークン | リフレッシュトークン |
-|---|---|---|
-| 形式 | Ed25519 (EdDSA) JWS | CSPRNG 32 バイト |
-| Cookie | `__Host-hrmonitor_session` | `__Host-hrmonitor_refresh` |
-| 値 | JWT | `{sid}.{secret}` |
-| 有効期限 | 30 分 | 30 日 (ローテーションで延長されない) |
-| サーバー側の保存 | なし | Redis に HMAC-SHA256 のみ |
+| 項目 | 内容 |
+|---|---|
+| 生成 | OS の CSPRNG から 32 バイト (256 bit) |
+| 形式 | base64url、パディングなし (43 文字)。それ以外の形はすべて Redis を引く前に 401 |
+| Cookie | `__Host-hrmonitor_session`。`Secure; HttpOnly; SameSite=Lax; Path=/`、`Domain` なし |
+| サーバー側 | Redis にトークン (デコード後の 32 バイト) の **SHA-256 (hex)** だけを保存。平文は保存しない |
+| 有効期限 | ログインから **30 日の絶対期限**。アクセスで延長しない。アイドルタイムアウトなし |
+| 期限判定 | サーバー側で `now < expires_at`。Redis の `EXPIREAT` は掃除用で、判定には依存しない |
 
-Cookie は本番で `Secure; HttpOnly; SameSite=Lax; Path=/`、`Domain` なし。開発時は `__Host-` が平文 HTTP で使えないため別名 (`hrmonitor_session_dev` など) に切り替わるが、これは明示的な `AUTH_INSECURE_DEV_COOKIES=1` と、`PUBLIC_ORIGIN` がループバックであることの両方を満たす場合に限られる。それ以外では起動を拒否する。ビルドプロファイル (debug/release) では判定しない — Dockerfile は開発用 compose でも `--release` でビルドするためである。
+- ログインのたびに**必ず新しいトークン**を発行する (セッション固定攻撃対策)。Cookie に旧セッションがあれば失効させる (best effort)。
+- `Max-Age` は `expires_at - now`。セッションより長く Cookie が残ることはない。
+- トークンはログ・トレース・メトリクス・エラーメッセージに出さない。`SessionId` (ハッシュ) の `Debug` も伏せ字にしてある。
+- 旧リフレッシュ Cookie (`__Host-hrmonitor_refresh`) は読まない。ログイン・ログアウト・`/api/auth/session` の応答で削除する。
+- セッション Cookie を削除するのは logout / logout-all の 204 だけ。`/api/auth/session` を含む受動的な 401 では消さない。
+  複数タブで、古いセッションに対する遅れた 401 が、別タブのログインで入ったばかりの新しい Cookie を消してしまうためである。
 
-### 鍵配布
+開発時は `__Host-` が平文 HTTP で使えないため別名 (`hrmonitor_session_dev` など) に切り替わるが、これは明示的な `AUTH_INSECURE_DEV_COOKIES=1` と、`PUBLIC_ORIGIN` がループバックであることの両方を満たす場合に限られる。それ以外では起動を拒否する。ビルドプロファイル (debug/release) では判定しない — Dockerfile は開発用 compose でも `--release` でビルドするためである。
 
-`JWT_PUBLIC_KEYS` は標準の JWK Set (`kty=OKP`, `crv=Ed25519`, `alg=EdDSA`, `use=sig`)。起動時に検証し、`kid` の重複・空文字・秘密要素 `d` の混入をすべて拒否する。
+### Redis のデータ構造
 
-- 秘密鍵 (`JWT_PRIVATE_KEY`) を読むのは api ロールのみ。`hrmonitor ws` は秘密鍵が未設定でも起動する。
-- ws-gateway crate は `common` の `jwt` feature だけを有効にするため、crate として署名コードに依存できない。
-  - 既定の `hrmonitor` バイナリ (全ロール入り) には api ロール経由で署名コードが含まれるので、ws 分離デプロイでの保証は
-    「`hrmonitor ws` は秘密鍵を読まない + 環境変数に渡さない」という実行時の分離になる。
-  - コンパイル時の保証が欲しい場合は `cargo build -p hrmonitor --no-default-features --features ws` で ws 専用バイナリを作る。
-    このバイナリには**署名側のコードが存在しない** (CI で `cargo tree` により検査)。
-- api-backend は起動時に、秘密鍵から導出した公開鍵が `JWT_ACTIVE_KID` の JWK と一致することを確認する。
+| キー | 型 | 内容 | TTL |
+|---|---|---|---|
+| `auth:session:v2:{hash}` | HASH | `user_id`, `created_at`, `expires_at` | `EXPIREAT expires_at` |
+| `auth:user_sessions:v2:{user_id}` | ZSET | member = `{hash}`、score = `expires_at` | `EXPIREAT` = 最大 score |
 
-`kid` はメモリ上の `HashMap` のキーとしてのみ使い、ファイルパス・URL・DB クエリには使わない。
+操作はすべて Lua スクリプト 1 往復 (`common::session`)。`KEYS` や全件 `SCAN` は使わない。
 
-検証時には RFC 8725 に沿って、`alg` を `EdDSA` に固定 (`kid` を見る前に確認)、ヘッダの未知パラメータ (`crit` / `b64` / `jku` / `jwk` など) を一括拒否、トークンとセグメントの長さ上限、`iat` が未来すぎないこと、`iat <= exp`、最大有効期間の超過を確認する。`exp` の判定は RFC 7519 §4.1.4 に従い `now >= exp + leeway` (境界を含めて失効)。
+- **作成** (`CREATE_SCRIPT`): 同じハッシュが既にあれば作らない (衝突時は新しいトークンで 1 回だけやり直す)。HASH を書いて `EXPIREAT`、
+  索引から期限切れを `ZREMRANGEBYSCORE -inf now` で掃除してから `ZADD`、索引の `EXPIREAT` を最大 score に合わせる。
+  索引は書き込みのたびに掃除され、最後のセッションが切れた時点で索引キーごと消えるので、期限切れエントリが溜まらない。
+  さらに有効なセッションが `MAX_SESSIONS_PER_USER` (30) を超えたら、score の小さい順 (= ログインが古い順) に超過分を
+  `DEL` + `ZREM` し、まとめて `PUBLISH` する (その端末の WebSocket も 4401 で閉じる)。同じ秒に作られたセッションは score が並ぶが、
+  候補を 1 件多く取り新しいセッション自身は飛ばすので、作ったばかりのセッションが追い出されることはない。
+  これで索引の大きさ、つまり全失効の Lua ループと Pub/Sub ペイロードは常に 30 件以内に収まる。
+- **失効** (`REVOKE_SCRIPT`): HASH から `user_id` を読み、`DEL` + 索引から `ZREM` + 掃除 + `PUBLISH`。冪等 (既に無ければ何もしない)。
+- **全失効** (`REVOKE_ALL_SCRIPT`): 索引の全 member の HASH を `DEL`、索引を `DEL`、1 件以上あれば `PUBLISH`。
+
+Lua は Redis 上で直列に実行されるので、作成と全失効が競合しても「全失効より前に作られて消える」か「後に作られて残る」のどちらかになり、
+索引に載らない孤児セッション (全失効を逃れるもの) は生じない。失効と通知は同じスクリプト内なので、「消えたのに WebSocket に通知されない」状態もない。
+
+### 検証とステータスコード
+
+`common::auth::require_auth` が Cookie → 形式チェック → SHA-256 → `HMGET user_id expires_at` を行う。
+
+| 結果 | 応答 |
+|---|---|
+| Cookie なし / 形式不正 / 存在しない / 期限切れ | **401** |
+| Redis エラー・タイムアウト | **503**。Cookie は変更せず、リクエストは通さない |
+| 認証済みだが権限なし | **403** (存在を隠す場合は 404) |
+
+Redis の障害を失効として扱わない (Cookie を消さない) のが要点である。SPA も 503 をログアウト扱いにせず、一時障害として表示・再試行する。
+
+### feature の分離
+
+- セッションを**作成・失効**させるコード (`generate_token` / `create` / `revoke` / `revoke_all` と Lua) は `common` の `session-issue` feature の中にある。
+  有効にするのは api-backend だけで、ws-gateway は検証 (`lookup`) だけを使う。
+- `cargo build -p hrmonitor --no-default-features --features ws` の ws 専用バイナリには発行側のコードが存在しない (CI で `cargo tree` により検査)。
+  既定の `hrmonitor` (全ロール入り) には api ロール経由で含まれる。
+- 鍵の設定は不要になった。`JWT_*` / `REFRESH_*` 環境変数と `gen-keys` / `gen-jwt-key` サブコマンドは削除した。
 
 ### Discord OAuth フロー
 
@@ -120,18 +155,19 @@ Cookie は本番で `Secure; HttpOnly; SameSite=Lax; Path=/`、`Domain` なし�
 GET /api/auth/login/discord
   ├─ PKCE verifier / challenge (S256) を生成
   ├─ state と nonce を CSPRNG で生成
-  ├─ Redis: auth:oauth:discord:v1:{state} = {verifier, HMAC(nonce), return_to, tz}  TTL 5分
+  ├─ Redis: auth:oauth:discord:v1:{state} = {verifier, SHA-256(nonce), return_to, tz}  TTL 5分
   ├─ Set-Cookie: __Host-hrmonitor_oauth = nonce  (Max-Age 300)
   └─ 302 → Discord
 
 GET /api/auth/callback/discord?code&state
   ├─ nonce Cookie を読む (無ければ失敗)
   ├─ Redis: GETDEL で state を 1 回限り消費
-  ├─ nonce の HMAC を定数時間で照合 ← ここが login CSRF 対策 (RFC 9700 §2.1)
+  ├─ nonce のハッシュを定数時間で照合 ← ここが login CSRF 対策 (RFC 9700 §2.1)
   ├─ code + verifier を交換 → identify で Discord プロフィール取得
   ├─ users / accounts を upsert (advisory lock で同時初回ログインを直列化)
-  ├─ Redis にリフレッシュセッションを作成
-  └─ 302 → return_to  (アクセス / リフレッシュ Cookie を発行、oauth Cookie を削除)
+  ├─ Cookie に旧セッションがあれば失効 (best effort)
+  ├─ 新しいトークンを生成し Redis にセッションを作成 (CREATE_SCRIPT)
+  └─ 302 → return_to  (セッション Cookie を発行、旧リフレッシュ Cookie と oauth Cookie を削除)
 ```
 
 Discord のアクセストークンは `identify` 呼び出し後に破棄し、保存しない。スコープは `identify` のみで、メールアドレスは要求しない。
@@ -140,49 +176,41 @@ Discord のアクセストークンは `identify` 呼び出し後に破棄し、
 
 初回ログイン時のみ、クエリ `?tz=` で渡された IANA タイムゾーンを検証して `users.timezone` に設定する (不正・欠落なら `UTC`)。既存ユーザーのタイムゾーンはログインで上書きしない。
 
-### リフレッシュのローテーション
-
-`POST /api/auth/refresh` は Lua スクリプト 1 往復でアトミックに処理する。
-
-```
-current_hash と一致            → ローテーション           (200, 新 Cookie)
-previous_hash と一致 & grace内 → 正当な並行アクセス       (200, 勝者と同じ Cookie)
-previous_hash と一致 & grace外 → 再利用検知、セッション削除 (401)
-どれとも一致しない             → セッションは残す          (401)
-```
-
-grace 窓 (10 秒) が必要な理由は 2 つある。複数タブの同時リフレッシュと、**ローテーションは成功したがレスポンスが届かなかった**場合である。後者に対応するため、新しい secret の AES-256-GCM 暗号文を grace と同じ寿命の Redis キーに置き、grace 経路で復号して勝者と同一のトークンを返す。AAD は `(version, sid, new_current_hash)` — いずれも Lua 実行前に確定するため、1 往復・原子的という性質を壊さずに済む (新しい `rotation` 値は Lua 内でしか決まらないので AAD には使えない)。
-
-「未知の secret ではセッションを消さない」のは意図的である。`sid` は JWT にもリフレッシュ Cookie にも入っており秘密ではないため、任意の不正値で失効できると他人を強制ログアウトさせられてしまう。代償として、2 世代以上前のトークンの遅い再生はファミリー失効まで至らず 401 のみになる。
-
-リフレッシュ Cookie の `Max-Age` はセッションの残り時間 (`exp - now`) に合わせ、ローテーションで 30 日にリセットしない。
-
 ### ログアウト
 
-`POST /api/auth/logout` は有効なアクセストークンを要求しない。期限切れのタブからでもログアウトできる必要があるためである。ただし `sid` を名乗るだけでは失効させない。失効の根拠になるのは次のいずれかで、どちらも「そのセッションを保持している証明」である:
-
-1. **有効なアクセス JWT** — 署名検証済みなので、その `sid` クレームをそのまま権限として扱う。
-2. **リフレッシュ Cookie** — secret の HMAC が Redis 上の `current_hash` / `previous_hash` と一致した場合のみ。判定と削除は Lua (`REVOKE_SCRIPT`) で原子的に行うので、同時実行中のローテーションに割り込まれない。
-
-これは上の「未知の secret ではセッションを消さない」と同じ理由による。`sid` の提示だけで消せると、`sid` を知った者が誰でも対象ユーザーを強制ログアウトさせられる。どちらの根拠も無い場合は Redis に触れず、それでも 204 を返して Cookie を消す (セッションの存在を探る手掛かりを与えないため)。
-
-なお失効側では `previous_hash` を grace 窓の期限に関係なく受け付ける。失効は fail-safe 方向の操作であり、ローテーション直後にログアウトしたタブを取り残さないためである (grace 経過後の旧世代提示はリフレッシュ側でも再利用検知として失効するので、結果は一致する)。
-
-Redis の削除に失敗した場合は **503 を返し、認証 Cookie を残す**。成功したように見せるとリフレッシュトークンが最大 30 日生き残るためで、SPA は成功するまで再試行する。
+- `POST /api/auth/logout`: Cookie のセッションを `REVOKE_SCRIPT` で削除 (索引からも除去し、`PUBLISH` で WebSocket に通知) して Cookie を消す。
+  `require_auth` の外にあり冪等: Cookie なし・形式不正・既に失効済みでも 204 で Cookie を消す。トークンそのものを持っていなければ
+  ハッシュが一致しないので、他人のセッションを消すことはできない。
+- `POST /api/auth/logout-all`: 認証必須。現在のユーザーの全セッション (自分を含む) を `REVOKE_ALL_SCRIPT` で削除し、そのユーザーの全 WebSocket を切る。
+  他ユーザーの索引には触れない。設定画面に確認ダイアログ付きのボタンがある (端末一覧 UI は持たない)。
+  このブラウザのセッションが既に切れていると認証ミドルウェアが 401 を返し、**何も失効しない**。SPA はこれを成功扱いせず、
+  「完了していない」旨をログイン画面に表示し、再ログイン後に設定画面へ戻す。
+- どちらも Redis の失敗時は **503 を返し、セッション Cookie を残す**。成功したように見せると、Cookie だけ消えてセッションが最大 30 日残るためである。
 
 ### 障害時の挙動
 
-Redis が落ちている間も、既存のアクセス JWT は最大 30 分そのまま有効である (ローカル検証のため)。リフレッシュとログインだけが 503 で失敗し、SPA はログイン画面へ飛ばさずに再試行する。
-
-AOF (`appendfsync everysec`) を有効にしているため Redis の再起動でセッションは概ね残るが、直近 1 秒以内に作成・回転されたものは失われうる。
+| 状況 | 挙動 |
+|---|---|
+| Redis 停止・タイムアウト | 認証必須の API / `/api/auth/session` / logout / logout-all は 503 (ログインは開始できず、コールバックは `/login?error=unavailable`)。新規 WebSocket は 503、既存 WebSocket は再確認 2 回連続失敗で 1013。Cookie はどこでも消さない |
+| Redis 再起動 (AOF `appendfsync everysec`) | セッションは残る。ただしクラッシュ時は最悪 1 秒分の書き込みが失われる: **直前に作成されたセッションは消え** (再ログイン)、**直前に失効させたセッションは復活しうる** (期限まで有効。必要なら再度ログアウト / 全端末ログアウト) |
+| Redis データ全損 | 全ユーザーが再ログイン。PostgreSQL のデータには影響しない |
 
 Redis 接続は `redis::aio::ConnectionManager` (`common::redis_conn`) で、接続断を検出すると背後で再接続する。**Redis を再起動してもサービスの再起動は不要**である。以前使っていた `MultiplexedConnection` には自動再接続が無く、Redis 再起動後はプロセスを再起動するまで Redis 処理が失敗し続けていた (`/healthz` は静的な `"ok"` なので、その間もコンテナは正常扱いだった)。
 
-失敗したコマンドは再実行せず呼び出し元に返す。ローテーションの Lua スクリプトを盲目的に再適用しないためであり、再試行は本来それを持つべき層 — 503 を再試行する SPA、10 秒ごとの WS self-heal、次の Pulsoid フレーム — が担う。再接続の再試行回数を既定の 6 回から 1 回に絞っているのも同じ理由で、この再試行予算は待っているコマンドのレイテンシにそのまま乗るため、Redis 断中の `/api/auth/refresh` は粘らず数秒で 503 を返す。
+失敗したコマンドは再実行せず呼び出し元に返す。セッション作成・失効の Lua スクリプトを盲目的に再適用しないためであり、再試行は本来それを持つべき層 — 503 を再試行する SPA、WS の再確認、次の Pulsoid フレーム — が担う。再接続の再試行回数を既定の 6 回から 1 回に絞っているのも同じ理由で、この再試行予算は待っているコマンドのレイテンシにそのまま乗るため、Redis 断中は全リクエストが粘らず数秒で 503 を返す。
 
 `/healthz` が Redis を見ないのは意図的である。manager が自力で復帰する以上、復帰中の窓でコンテナを unhealthy にするのは何もしないより悪い。接続の確立自体も遅延評価なので、Redis が落ちている状態でも各サービスは起動する。
 
-アクセス JWT は即時失効できない。ログアウトや再利用検知の後も、発行済みの JWT は最大 30 分間有効である。
+### 旧方式からの移行
+
+後方互換はない。デプロイ後は全ユーザーが一度再ログインする。
+
+1. api と ws を**同時に**入れ替える (`hrmonitor all` なら 1 回の再起動)。新旧が混在すると、片方が発行した Cookie をもう片方が検証できず
+   WebSocket の upgrade が 401 になり続ける。分割デプロイでは旧 api / ws を止めてから新しいものを起動する。
+2. 旧 JWT Cookie は形式不正として 401 → SPA がログイン画面へ。旧リフレッシュ Cookie は応答で削除される。
+3. Redis の名前空間は v2 に分けたので、旧キー (`auth:session:v1:*`, `auth:rotation:v1:*`) とは衝突しない。旧キーは読まれず、TTL で最長 30 日以内に消える。
+   すぐ消す場合は `SCAN` + `UNLINK` でプレフィックスを限定して削除する。**`FLUSHALL` / `FLUSHDB` は使わない**。
+4. `.env` の `JWT_*` / `REFRESH_*` は読まれないので削除してよい。`TOKEN_ENCRYPTION_KEY` (Pulsoid トークン暗号化) と Discord / Pulsoid の OAuth 設定はそのまま使う。
 
 ## CSRF / Origin
 
@@ -293,9 +321,25 @@ NATS 側も同じ単位で絞る。サブジェクトはユーザーごと (`hr.
 - 購読開始が NATS サーバーに届くまでの間の更新は取りこぼしうるが、ソケットは Redis スナップショットから始まり 10 秒ごとに self-heal する。
 - ペイロードの `user_id` がサブジェクトと違うメッセージは破棄する (他人の視聴者に届けない)。
 
-WebSocket はアップグレード時に一度だけ認証されるため、トークンの `exp` に達したら close code **4401** で切断する。SPA はリフレッシュしてから再接続する。
+#### セッションの失効と WebSocket
 
-他人のデータやグループを見る接続の再認可は、api-backend が DB コミット後に publish する `perm.changed` を契機に即時に行う。イベントは「何が変わったか」だけを伝えるヒントで、ws-gateway は必ず DB を引き直して判断する (イベント自体が権限を与えたり奪ったりすることはない)。権限を失っていれば close code **4403** で切断する。NATS は at-most-once なので、30 秒ごとの再認可もセーフティネットとして残している。
+- アップグレード時に `require_auth` がセッションを Redis で検証し、`AuthSession` (ユーザー・セッション ID・期限) を接続に結び付ける。
+- 失効は Redis Pub/Sub チャネル `auth:session_revoked:v2` で届く (ペイロードは `{user_id, sessions: [hash...]}`、トークンは含まない)。
+  各 gateway インスタンスは専用の Pub/Sub 接続 (`src/session_events.rs`) で購読し、プロセス内 `broadcast` で全接続に配る。
+  各接続は自分のセッション ID が含まれるときだけ close code **4401** で閉じる。イベントはセッション ID 単位なので、
+  古いセッションの失効イベントが同じユーザーの新しいセッションを切ることはない。
+- 絶対期限 (`expires_at`) に達した接続も 4401 で閉じる。
+- 約 30 秒ごとに Redis でセッションを再確認する (`/api/ws/me` を含む全エンドポイント)。Pub/Sub は at-most-once なので、通知を取りこぼしても最長 30 秒で閉じる。
+  Pub/Sub の再購読 (切断からの復帰) のたびにも全接続へ再確認を促す。`broadcast` の lag も同様に再確認で補う。
+- **接続と失効の競合**: upgrade 時の検証から失効イベントの購読開始までの間に失効が publish されると取りこぼす。
+  そのため購読を開始した**直後に**もう一度セッションを読み直す。
+- 再確認が Redis 障害で **2 回連続**失敗したら **1013** (Try Again Later) で閉じる。障害中に検証できないまま配信を続けない。障害中の新規 upgrade は 503。
+- SPA は 4401 を受けると `/api/auth/session` を確認し、401 ならログイン画面へ、503 ならバックオフして再接続する (無限の認証リトライはしない)。
+
+他人のデータやグループを見る接続の再認可は、api-backend が DB コミット後に publish する `perm.changed` を契機に即時に行う。イベントは「何が変わったか」だけを伝えるヒントで、ws-gateway は必ず DB を引き直して判断する (イベント自体が権限を与えたり奪ったりすることはない)。権限を失っていれば close code **4403** で切断する。NATS は at-most-once なので、定期の再認可もセーフティネットとして残している。間隔は `WS_REAUTH_INTERVAL_SECS` (既定 300 秒)。
+`perm.changed` による即時再認可と、イベント取りこぼし (`Lagged`) 時の全件再認可があるため、定期分は NATS でイベントが失われた場合と
+「公開範囲の変更でグループに表示されるメンバーが増える」場合 (`affects_group_view` が定期分に任せている) だけを拾えばよく、
+30 秒から 5 分に延ばして定常時の権限クエリを 1/10 にした。セッションの再確認 (Redis) はこれとは別の 30 秒周期のまま。
 
 | イベント (`kind`) | 発生元 | 単一ユーザー接続 | グループ接続 |
 |---|---|---|---|
@@ -305,7 +349,7 @@ WebSocket はアップグレード時に一度だけ認証されるため、ト�
 
 ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒間何も届かなければ (Pong 含む) 切断する。1 ユーザーの同時接続数は `WS_MAX_CONNECTIONS_PER_USER` (既定 10) で制限し、超過時はアップグレード前に 429 を返す。
 
-ブラウザは失敗した WebSocket アップグレードのステータスや本文を読めないため、SPA は接続前に `GET /api/auth/session` でトークンの鮮度を確認する。
+ブラウザは失敗した WebSocket アップグレードのステータスや本文を読めないため、SPA は接続前に `GET /api/auth/session` でセッションを確認する (401 → ログイン画面、503 → バックオフ)。
 
 ## 日別統計と `heart_rate_1m`
 
@@ -377,9 +421,11 @@ mod(abs(hashtext(user_id)::bigint), shard_count) = shard_index
 | キー | 内容 | TTL |
 |---|---|---|
 | `latest_bpm:v2:{user_id}` | 最新心拍 (JSON) | 6 時間 |
-| `auth:session:v1:{sid}` | リフレッシュセッション (JSON) | 30 日 |
-| `auth:rotation:v1:{sid}` | 直近発行 secret の AEAD 暗号文 | 10 秒 |
+| `auth:session:v2:{sha256(token)}` | ログインセッション (HASH: `user_id`, `created_at`, `expires_at`) | 30 日 (絶対期限) |
+| `auth:user_sessions:v2:{user_id}` | ユーザーのセッション索引 (ZSET、score = `expires_at`) | 最大 score まで |
 | `auth:oauth:discord:v1:{state}` | OAuth チケット (JSON) | 5 分 |
+
+Pub/Sub チャネル: `auth:session_revoked:v2` (セッション失効通知。api → 全 ws-gateway)。
 
 ## 可観測性
 
@@ -409,12 +455,13 @@ mod(abs(hashtext(user_id)::bigint), shard_count) = shard_index
 | api-backend | `ingest_samples_total` | counter (サンプル数) | `source="http"`, `outcome` = `accepted` / `cache_degraded` / `stale` / `superseded` / `db_error` |
 | api-backend / pulsoid-ingest | `latest_bpm_cache_failures_total` | counter | `reason` = `error` / `timeout` (latest_bpm CAS の失敗。ライブ配信は続行) |
 | api-backend | `ingest_auth_failures_total` | counter | `reason` = `missing` / `invalid` / `revoked` / `expired` |
+| api-backend | `ingest_token_cache_total` | counter | `result` = `hit` / `miss` (ingest トークンのプロセス内キャッシュ。hit は DB 参照なし) |
 | ws-gateway | `ws_active_connections` | gauge | `endpoint` = `me` / `users` / `groups` |
 | ws-gateway | `ws_hub_watched_users` | gauge | — (`HrHub` のマップサイズ) |
 | ws-gateway | `ws_nats_hr_subscriptions` | gauge | — (保持中の `hr.received.<user_id>` 購読数。反映遅延ぶんを除き `ws_hub_watched_users` と一致) |
 | ws-gateway | `ws_connections_rejected_total` | counter | `reason` = `rate_limit_429` / `auth` / `origin` / `forbidden` |
-| ws-gateway | `ws_disconnects_total` | counter | `endpoint`, `reason` = `client_close` / `shutdown` / `token_expired_4401` / `perm_revoked_4403` / `idle_timeout` / `write_timeout` / `error` |
-| ws-gateway | `ws_broadcast_lagged_total` / `ws_broadcast_lagged_messages_total` | counter | `channel` = `hr` / `perm` (発生回数 / 欠落件数) |
+| ws-gateway | `ws_disconnects_total` | counter | `endpoint`, `reason` = `client_close` / `shutdown` / `session_expired_4401` / `session_revoked_4401` / `session_unverified_1013` / `perm_revoked_4403` / `idle_timeout` / `write_timeout` / `error` |
+| ws-gateway | `ws_broadcast_lagged_total` / `ws_broadcast_lagged_messages_total` | counter | `channel` = `hr` / `perm` / `session` (発生回数 / 欠落件数) |
 | ws-gateway | `ws_rollback_suppressed_total` | counter | `source` = `hub` / `self_heal` (送信済みより古い `recorded_at` を送らなかった回数) |
 | pulsoid-ingest | `pulsoid_workers_active` | gauge | — |
 | pulsoid-ingest | `pulsoid_ingest_shard_index` / `pulsoid_ingest_shard_count` | gauge | — (このプロセスの `INGEST_SHARD_INDEX` / `INGEST_SHARD_COUNT`) |
@@ -441,7 +488,13 @@ mod(abs(hashtext(user_id)::bigint), shard_count) = shard_index
 
 - `/assets/*` — Vite のハッシュ付き成果物なので `immutable`、365 日。
 - `/` (index.html) — `no-cache`。ハッシュ付きアセットを指すため常に再検証が必要。
-- `/api/auth/*`, `/api/*` (WS 以外) — `no-store`。心拍履歴などユーザー固有データをブラウザ・中間プロキシに残さない。api-backend も認証必須ルート全体に `no-store` を付ける (二重の防御)。
+- `/api/auth/*`, `/api/ingest/*` — 常に `no-store` (資格情報。api-backend も付ける二重の防御)。
+- `/api/*` (WS 以外) — api-backend の `Cache-Control` をそのまま通し、**上流が何も返さなかったときだけ** nginx が `no-store` を補う
+  (`map $upstream_http_cache_control $api_cache_control`)。無条件の `add_header` だと `Cache-Control` が 2 行になり、
+  最も厳しい `no-store` が勝ってキャッシュ可能な応答を作れないため。nginx 自身の 429 / 502 / 504 は上流ヘッダが無いので `no-store`。
+  api-backend は認証必須ルート全体で `no-store` を既定にし (`cache_control::no_store`、ハンドラが `Cache-Control` を決めた応答だけは上書きしない)、
+  例外は 24h10m より前に終わる確定済み過去データ (`cache_control::finalized_json`: `private, max-age=3600` + `ETag` / 304 + `Vary: Cookie`) のみ。
+  logout / logout-all の 204 は `Clear-Site-Data: "cache"` で共有端末にも残さない。詳細は docs/api.md「確定済み過去データのキャッシュ」。
 - CSP の `connect-src` は `'self'` のみ (同一ホストの `ws:`/`wss:` を含む)。任意ホストへの WebSocket は許可しない。
 - レート制限 (クライアント IP 単位、超過は **429**): `/api/auth/` 30 req/分 (burst 20)、`/api/` 10 req/秒 (burst 40)、
   `/api/ingest/` 5 req/秒 (burst 10, `client_max_body_size 16k`)、`/api/ws/` 同時接続 10。クライアント IP は cloudflared 経由の `CF-Connecting-IP` を、プライベートアドレスからの

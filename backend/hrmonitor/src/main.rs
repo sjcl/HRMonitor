@@ -23,13 +23,11 @@ usage: hrmonitor <command>
 Long-running roles (each also serves /metrics and /healthz on :9090):
   all                     api + ws + ingest in one process
   api                     HTTP API and token-authenticated ingest (:3001)
-  ws                      WebSocket fan-out (:3002); never reads JWT_PRIVATE_KEY
+  ws                      WebSocket fan-out (:3002); validates sessions, never issues them
   ingest                  Pulsoid WebSocket workers, token refresher, batch writer
 
 One-shot commands:
   migrate                 apply database migrations and exit
-  gen-keys                print a fresh set of secrets for .env
-  gen-jwt-key --kid <kid> print a new JWT signing key (for rotation)
 ";
 
 /// A long-running role. Several can share one process (`all`).
@@ -105,8 +103,6 @@ impl Role {
 enum Command {
     Serve(Vec<Role>),
     Migrate,
-    GenKeys,
-    GenJwtKey { kid: String },
     Help,
 }
 
@@ -120,15 +116,6 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         Some("ws") => Command::Serve(vec![Role::Ws]),
         Some("ingest") => Command::Serve(vec![Role::Ingest]),
         Some("migrate") => Command::Migrate,
-        Some("gen-keys") => Command::GenKeys,
-        Some("gen-jwt-key") => {
-            return match rest {
-                [flag, kid] if flag == "--kid" && !kid.is_empty() => {
-                    Ok(Command::GenJwtKey { kid: kid.clone() })
-                }
-                _ => Err("gen-jwt-key needs --kid <kid>".into()),
-            };
-        }
         Some("help" | "-h" | "--help") => Command::Help,
         Some(other) => return Err(format!("unknown command {other:?}")),
         None => return Err("missing command".into()),
@@ -166,8 +153,8 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Serve(roles) => serve(&roles).await,
-        // One-shot commands run before any logging or listener setup so their
-        // output is paste-ready and they never bind :9090.
+        // One-shot commands run before any logging or listener setup so they
+        // never bind :9090.
         Command::Migrate => {
             #[cfg(feature = "migrate")]
             {
@@ -176,27 +163,6 @@ async fn main() -> ExitCode {
             }
             #[cfg(not(feature = "migrate"))]
             not_compiled_in("migrate", "migrate")
-        }
-        Command::GenKeys => {
-            #[cfg(feature = "api")]
-            {
-                api_backend::keygen::gen_keys();
-                ExitCode::SUCCESS
-            }
-            #[cfg(not(feature = "api"))]
-            not_compiled_in("gen-keys", "api")
-        }
-        Command::GenJwtKey { kid } => {
-            #[cfg(feature = "api")]
-            {
-                api_backend::keygen::gen_jwt_key(&kid);
-                ExitCode::SUCCESS
-            }
-            #[cfg(not(feature = "api"))]
-            {
-                let _ = kid;
-                not_compiled_in("gen-jwt-key", "api")
-            }
         }
     }
 }
@@ -262,8 +228,8 @@ async fn serve(roles: &[Role]) -> ExitCode {
 }
 
 /// Pick rustls' process-wide `CryptoProvider` before any role opens a TLS
-/// connection. Called once at the top of `serve`; the one-shot commands
-/// (`migrate`, `gen-keys`, `gen-jwt-key`) open no TLS connection.
+/// connection. Called once at the top of `serve`; the one-shot `migrate`
+/// command opens no TLS connection.
 ///
 /// Linking the roles into one binary unifies their dependencies' features,
 /// and that turns on both of rustls' backends: `reqwest`'s default TLS brings
@@ -316,19 +282,7 @@ mod tests {
         assert_eq!(parse(&["ws"]), Ok(Command::Serve(vec![Role::Ws])));
         assert_eq!(parse(&["ingest"]), Ok(Command::Serve(vec![Role::Ingest])));
         assert_eq!(parse(&["migrate"]), Ok(Command::Migrate));
-        assert_eq!(parse(&["gen-keys"]), Ok(Command::GenKeys));
         assert_eq!(parse(&["--help"]), Ok(Command::Help));
-    }
-
-    #[test]
-    fn gen_jwt_key_requires_kid() {
-        assert_eq!(
-            parse(&["gen-jwt-key", "--kid", "k2"]),
-            Ok(Command::GenJwtKey { kid: "k2".into() })
-        );
-        assert!(parse(&["gen-jwt-key"]).is_err());
-        assert!(parse(&["gen-jwt-key", "--kid"]).is_err());
-        assert!(parse(&["gen-jwt-key", "--kid", ""]).is_err());
     }
 
     #[test]
@@ -336,6 +290,9 @@ mod tests {
         assert!(parse(&[]).is_err());
         assert!(parse(&["serve"]).is_err());
         assert!(parse(&["all", "--verbose"]).is_err());
+        // The JWT key generators went away with JWTs.
+        assert!(parse(&["gen-keys"]).is_err());
+        assert!(parse(&["gen-jwt-key", "--kid", "k2"]).is_err());
     }
 
     #[test]

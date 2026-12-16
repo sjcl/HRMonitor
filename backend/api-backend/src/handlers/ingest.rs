@@ -16,6 +16,7 @@
 //! add nothing, and an unkeyed one survives rotation of every other key.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Extension;
 use axum::Json;
@@ -36,6 +37,7 @@ use common::ingest::{HeartRateSample, LatestOutcome, RecordOutcome, record_sampl
 use common::time::unix_now_secs;
 
 use crate::AppState;
+use crate::ingest_token_cache::{CachedToken, IngestTokenCache, LAST_USED_BUMP_INTERVAL, Lookup};
 
 /// Every token starts with this, so a leaked one is recognisable (secret
 /// scanners, logs) and a cookie or JWT can never be mistaken for one.
@@ -62,11 +64,15 @@ const MAX_EXPIRES_IN_DAYS: i64 = 365;
 /// the router composition can be tested without building a full `AppState`.
 pub trait IngestTokenContext: Send + Sync + 'static {
     fn db(&self) -> &sqlx::PgPool;
+    fn ingest_token_cache(&self) -> &IngestTokenCache;
 }
 
 impl IngestTokenContext for AppState {
     fn db(&self) -> &sqlx::PgPool {
         &self.db
+    }
+    fn ingest_token_cache(&self) -> &IngestTokenCache {
+        &self.ingest_tokens
     }
 }
 
@@ -168,10 +174,15 @@ fn reject(failure: IngestAuthFailure) -> Response {
     unauthorized(failure != IngestAuthFailure::Missing)
 }
 
-/// `(id, user_id, last_used_at is stale, revoked, expired)`.
-type TokenRow = (String, String, bool, bool, bool);
+/// `(id, user_id, expires_at, seconds since last_used_at, revoked, expired)`.
+type TokenRow = (String, String, Option<i64>, Option<i64>, bool, bool);
 
 /// Authenticates a request by ingest token. Never reads cookies.
+///
+/// A token found valid is remembered in the process-local
+/// [`IngestTokenCache`] for 30 s, so a client posting every few seconds
+/// normally costs no query here at all (see `crate::ingest_token_cache` for
+/// what that does and does not delay).
 pub async fn require_ingest_token<S: IngestTokenContext>(
     State(state): State<Arc<S>>,
     mut req: Request,
@@ -186,49 +197,91 @@ pub async fn require_ingest_token<S: IngestTokenContext>(
         return reject(failure);
     };
 
-    // Revoked and expired rows are fetched too (instead of filtered out in
-    // SQL) only so the failure metric can tell them apart from unknown tokens.
-    // The decision below is the same as before.
-    let row: Result<Option<TokenRow>, sqlx::Error> = sqlx::query_as(
-        "SELECT id, user_id,
-                (last_used_at IS NULL OR last_used_at < now() - INTERVAL '5 minutes') AS stale,
-                revoked_at IS NOT NULL AS revoked,
-                (expires_at IS NOT NULL AND expires_at <= now()) AS expired
-         FROM ingest_tokens
-         WHERE token_hash = $1",
-    )
-    .bind(hash_token(token))
-    .fetch_optional(state.db())
-    .await;
+    let token_hash = hash_token(token);
+    let cache = state.ingest_token_cache();
 
-    let (token_id, user_id, touch) = match row {
-        Ok(Some((_, _, _, true, _))) => return reject(IngestAuthFailure::Revoked),
-        Ok(Some((_, _, _, _, true))) => return reject(IngestAuthFailure::Expired),
-        Ok(Some((id, user_id, stale, false, false))) => (id, user_id, stale),
-        Ok(None) => return reject(IngestAuthFailure::Invalid),
-        Err(e) => return AppError::from(e).into_response(),
+    let (token_id, user_id) = match cache.get(&token_hash, unix_now_secs()) {
+        Lookup::Hit {
+            token,
+            bump_last_used,
+        } => {
+            if bump_last_used {
+                touch_last_used(state.db(), &token.token_id).await;
+            }
+            (token.token_id, token.user_id)
+        }
+        Lookup::Miss { generation } => {
+            // Revoked and expired rows are fetched too (instead of filtered
+            // out in SQL) only so the failure metric can tell them apart from
+            // unknown tokens.
+            let row: Result<Option<TokenRow>, sqlx::Error> = sqlx::query_as(
+                "SELECT id, user_id,
+                        EXTRACT(EPOCH FROM expires_at)::BIGINT AS expires_at,
+                        EXTRACT(EPOCH FROM now() - last_used_at)::BIGINT AS last_used_age,
+                        revoked_at IS NOT NULL AS revoked,
+                        (expires_at IS NOT NULL AND expires_at <= now()) AS expired
+                 FROM ingest_tokens
+                 WHERE token_hash = $1",
+            )
+            .bind(&token_hash)
+            .fetch_optional(state.db())
+            .await;
+
+            let (id, user_id, expires_at, last_used_age) = match row {
+                Ok(Some((_, _, _, _, true, _))) => return reject(IngestAuthFailure::Revoked),
+                Ok(Some((_, _, _, _, _, true))) => return reject(IngestAuthFailure::Expired),
+                Ok(Some((id, user_id, expires_at, age, false, false))) => {
+                    (id, user_id, expires_at, age)
+                }
+                Ok(None) => return reject(IngestAuthFailure::Invalid),
+                Err(e) => return AppError::from(e).into_response(),
+            };
+
+            let last_used_age = match last_used_age {
+                Some(age) if age < LAST_USED_BUMP_INTERVAL.as_secs() as i64 => Some(age),
+                // Never used, or due: write it now.
+                _ => {
+                    touch_last_used(state.db(), &id).await;
+                    Some(0)
+                }
+            };
+
+            cache.insert(
+                &token_hash,
+                CachedToken {
+                    token_id: id.clone(),
+                    user_id: user_id.clone(),
+                    expires_at,
+                },
+                generation,
+                last_used_age.map(|s| Duration::from_secs(s.max(0) as u64)),
+            );
+            (id, user_id)
+        }
     };
-
-    // Throttled: a client posting every second would otherwise turn every
-    // request into a write. The condition is repeated in the UPDATE so two
-    // concurrent requests do not both write.
-    if touch
-        && let Err(e) = sqlx::query(
-            "UPDATE ingest_tokens SET last_used_at = now()
-             WHERE id = $1
-               AND (last_used_at IS NULL OR last_used_at < now() - INTERVAL '5 minutes')",
-        )
-        .bind(&token_id)
-        .execute(state.db())
-        .await
-    {
-        tracing::warn!(token_id = %token_id, "Failed to update ingest token last_used_at: {e}");
-    }
 
     req.extensions_mut()
         .insert(AuthenticatedUser { id: user_id });
     req.extensions_mut().insert(IngestTokenId(token_id));
     next.run(req).await
+}
+
+/// Throttled `last_used_at` write: a client posting every second would
+/// otherwise turn every request into a write. The condition is in the UPDATE
+/// itself, so concurrent requests and other api-backend instances do not all
+/// write. Best-effort: a failure only leaves the "last used" display behind.
+async fn touch_last_used(db: &sqlx::PgPool, token_id: &str) {
+    if let Err(e) = sqlx::query(
+        "UPDATE ingest_tokens SET last_used_at = now()
+         WHERE id = $1
+           AND (last_used_at IS NULL OR last_used_at < now() - INTERVAL '5 minutes')",
+    )
+    .bind(token_id)
+    .execute(db)
+    .await
+    {
+        tracing::warn!(token_id = %token_id, "Failed to update ingest token last_used_at: {e}");
+    }
 }
 
 // --- POST /api/ingest/heart-rates -----------------------------------------
@@ -512,6 +565,9 @@ pub async fn revoke_ingest_token(
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound("Ingest token not found".into()));
     }
+    // Committed (autocommit), so this process stops accepting it now. Other
+    // api-backend instances notice within the cache TTL (30 s).
+    state.ingest_tokens.invalidate(&token_id);
     tracing::info!(user_id = %auth_user.id, token_id = %token_id, "Ingest token revoked");
     Ok(StatusCode::NO_CONTENT)
 }

@@ -18,8 +18,12 @@ pub enum DisconnectReason {
     ClientClose,
     /// The gateway is shutting down (1001).
     Shutdown,
-    /// The access token the socket was opened with expired (4401).
-    TokenExpired,
+    /// The session reached its absolute expiry (4401).
+    SessionExpired,
+    /// The session was logged out, here or everywhere (4401).
+    SessionRevoked,
+    /// The session could not be re-checked (Redis down) for too long (1013).
+    SessionUnverified,
     /// Re-authorization found the viewer lost access (4403).
     PermRevoked,
     /// Nothing at all arrived from the client for `IDLE_TIMEOUT`.
@@ -35,7 +39,9 @@ impl DisconnectReason {
         match self {
             Self::ClientClose => "client_close",
             Self::Shutdown => "shutdown",
-            Self::TokenExpired => "token_expired_4401",
+            Self::SessionExpired => "session_expired_4401",
+            Self::SessionRevoked => "session_revoked_4401",
+            Self::SessionUnverified => "session_unverified_1013",
             Self::PermRevoked => "perm_revoked_4403",
             Self::IdleTimeout => "idle_timeout",
             Self::WriteTimeout => "write_timeout",
@@ -87,7 +93,8 @@ impl Drop for ConnectionMetrics {
 pub enum RejectReason {
     /// Per-user connection cap (429).
     RateLimit,
-    /// Missing, expired or invalid access token.
+    /// Missing, invalid, expired or revoked session — or the session store
+    /// could not be reached (503).
     Auth,
     /// `Origin` header missing or not `PUBLIC_ORIGIN`.
     Origin,
@@ -273,12 +280,12 @@ mod tests {
         metrics::with_local_recorder(&recorder, || {
             let mut a = ConnectionMetrics::open("me");
             let _b = ConnectionMetrics::open("me");
-            a.set_reason(DisconnectReason::TokenExpired);
+            a.set_reason(DisconnectReason::SessionRevoked);
             drop(a);
         });
         let text = handle.render();
         assert!(
-            text.contains(r#"ws_disconnects_total{endpoint="me",reason="token_expired_4401"} 1"#),
+            text.contains(r#"ws_disconnects_total{endpoint="me",reason="session_revoked_4401"} 1"#),
             "{text}"
         );
         // `_b` dropped at the end of the closure with the default reason.

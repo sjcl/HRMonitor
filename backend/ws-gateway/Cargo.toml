@@ -27,3 +27,8 @@ futures-channel = { version = "0.3", features = ["sink"] }
 reqwest = "0.13.2"
 metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 tower = { version = "0.5.3", features = ["util"] }
+# Session revocation tests: a real WebSocket client against a real Redis, and
+# the session-issuing half of `common` to create and revoke sessions with.
+# Dev-only, so a `hrmonitor --features ws` build still has no `session-issue`.
+tokio-tungstenite = "0.30.0"
+common = { path = "../common", features = ["session-issue"] }

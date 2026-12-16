@@ -17,10 +17,11 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # Redis now holds refresh sessions as well as the latest-BPM cache, so it is
-  # no longer purely disposable: losing it logs every user out. AOF with
-  # per-second fsync keeps sessions across restarts and redeploys, at the cost
-  # of at most ~1s of writes.
+  # Redis is the only store of login sessions (auth:session:v2:*) as well as
+  # the latest-BPM cache, so it is not disposable: losing it logs every user
+  # out. AOF with per-second fsync keeps sessions across restarts and
+  # redeploys; a crash can lose up to ~1s of writes (a just-created session
+  # may vanish, a just-revoked one may come back until it expires).
   redis:
     image: redis:8.12.2-alpine
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
@@ -37,7 +38,7 @@ services:
     restart: unless-stopped
 
   nats:
-    image: nats:2.15.3-alpine
+    image: nats:2.15.4-alpine
     expose:
       - "4222"
     restart: unless-stopped
@@ -75,16 +76,6 @@ services:
       # json for log shipping; pretty (default) for reading by eye.
       - LOG_FORMAT=${LOG_FORMAT:-pretty}
       - PUBLIC_ORIGIN=${PUBLIC_ORIGIN:?PUBLIC_ORIGIN must be set}
-      # Ed25519 keys. Only the `api` role reads JWT_PRIVATE_KEY / JWT_ACTIVE_KID;
-      # a separate `hrmonitor ws` container should be given the public keys only.
-      - JWT_ISSUER=${JWT_ISSUER:?JWT_ISSUER must be set}
-      - JWT_AUDIENCE=${JWT_AUDIENCE:?JWT_AUDIENCE must be set}
-      - JWT_ACTIVE_KID=${JWT_ACTIVE_KID:?JWT_ACTIVE_KID must be set}
-      - JWT_PRIVATE_KEY=${JWT_PRIVATE_KEY:?JWT_PRIVATE_KEY must be set}
-      - JWT_PUBLIC_KEYS=${JWT_PUBLIC_KEYS:?JWT_PUBLIC_KEYS must be set}
-      # Never rotate on a live deployment: every refresh session is keyed by it.
-      - REFRESH_TOKEN_HMAC_KEY=${REFRESH_TOKEN_HMAC_KEY:?REFRESH_TOKEN_HMAC_KEY must be set}
-      - REFRESH_SEAL_KEY=${REFRESH_SEAL_KEY:?REFRESH_SEAL_KEY must be set}
       - DISCORD_CLIENT_ID=${DISCORD_CLIENT_ID:?DISCORD_CLIENT_ID must be set}
       - DISCORD_CLIENT_SECRET=${DISCORD_CLIENT_SECRET:?DISCORD_CLIENT_SECRET must be set}
       - DISCORD_REDIRECT_URI=${DISCORD_REDIRECT_URI:?DISCORD_REDIRECT_URI must be set}

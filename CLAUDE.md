@@ -1,16 +1,16 @@
 # HRMonitor
 
-Pulsoid WebSocket から心拍数データを収集し、TimescaleDB に保存、React SPA でグラフ表示する心拍モニタリングシステム。認証は Rust バックエンドに集約 (Discord OAuth + Ed25519 JWT + Redis リフレッシュセッション)。
+Pulsoid WebSocket から心拍数データを収集し、TimescaleDB に保存、React SPA でグラフ表示する心拍モニタリングシステム。認証は Rust バックエンドに集約 (Discord OAuth + Redis の不透明サーバーサイドセッション)。
 
 ## プロジェクト構成
 
 ```
 backend/
-  hrmonitor/          単一バイナリ。サブコマンド all / api / ws / ingest / migrate / gen-keys / gen-jwt-key でロールを選ぶ。
+  hrmonitor/          単一バイナリ。サブコマンド all / api / ws / ingest / migrate でロールを選ぶ。
                       ログ初期化・Prometheus recorder・:9090 管理リスナー・シグナル受信はここだけが行う
   Dockerfile          全ロール共通イメージ (cargo build -p hrmonitor 1 回、スタブ不要)
   common/             共有 crate (NATS メッセージ型, TokenEncryption, PulsoidOAuthConfig / DiscordOAuthConfig,
-                      jwt feature で Claims/JwtVerifier/JwtSigner, web feature で auth/access/error/origin,
+                      web feature で auth/access/error/origin/session (検証), session-issue feature でセッション作成・失効,
                       redis-conn feature で redis_conn (ConnectionManager 構築 — 再接続/タイムアウト設定の一元管理),
                       ingest feature で ingest (心拍書き込みパイプライン: DB → latest_bpm CAS → hr.received),
                       telemetry feature で telemetry (ログ初期化 LOG_FORMAT=json|pretty, Prometheus recorder, :9090 管理リスナー),
@@ -35,30 +35,37 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - DB プールはロールごとに独立: api 5 (`API_DB_MAX_CONNECTIONS`)、ws 10 (`WS_DB_MAX_CONNECTIONS`)、
   ingest 5 (`INGEST_DB_MAX_CONNECTIONS`) + `2 × REFRESH_CONCURRENCY + 4`
 - Cargo feature `api` / `ws` / `ingest` / `migrate` (既定は全部)。`--no-default-features --features ws` の ws 専用ビルドは
-  `common/jwt-issue` を含まない (CI が `cargo tree` で検査)。既定ビルドの `hrmonitor ws` は実行時に秘密鍵を読まないだけ
+  `common/session-issue` を含まない (CI が `cargo tree` で検査)。既定ビルドの `hrmonitor ws` はセッションを検証するだけ
 
 ## 技術スタック
 
 ### Backend (api-backend)
 - Rust (edition 2024), axum 0.8, tokio, sqlx (PostgreSQL), async-nats, redis
 - DB: TimescaleDB (PostgreSQL)、マイグレーションは専用 migration crate が実行
-- Redis: latest heart rate キャッシュ (`latest_bpm:{user_id}`) + リフレッシュセッション (`auth:session:v1:{sid}`)
+- Redis: latest heart rate キャッシュ (`latest_bpm:{user_id}`) + ログインセッション (`auth:session:v2:{sha256}` HASH + `auth:user_sessions:v2:{user_id}` ZSET、唯一の保存先)
 - heart_rate_records は TimescaleDB hypertable (recorded_at でパーティション、1 日 chunk)。`(user_id, recorded_at)` は UNIQUE
   (`idx_hr_user_time`) で、書き込みは `common::ingest` の冪等 upsert (バッチ内の同じ秒は最後の 1 件、同値の再送は no-op)。7 日経過した chunk は
   columnstore 圧縮 (segmentby `user_id`, orderby `recorded_at DESC`)。直近 1 週間は非圧縮のまま。
   連続集約 `heart_rate_1m` も同様に 7 日経過で圧縮 (segmentby `user_id`, orderby `bucket DESC`)
 - Redis 接続は `common::redis_conn` の `ConnectionManager` (自動再接続)。**Redis 再起動でサービスの再起動は不要**。
-  失敗したコマンドは再実行せず呼び出し元に返すので、ローテーションの Lua が盲目的に再適用されることはない
+  失敗したコマンドは再実行せず呼び出し元に返すので、セッション作成・失効の Lua が盲目的に再適用されることはない
 - NATS publish 専用: `pulsoid.connection.changed` (OAuth callback / manual token PUT/DELETE 時)、
   `perm.changed` (公開範囲・グループ所属/共有・グループ削除の DB コミット後、100ms タイムアウトの fire-and-forget)、
   `hr.received.<user_id>` (`POST /api/ingest/heart-rates` 経由、`common::ingest` が publish)
+- **確定済み過去データのキャッシュ**: by-date / minute-stats by-date / daily-stats / minute-stats は範囲の終端が
+  `now - FINALIZED_AFTER_SECS` (24h バックフィル上限 + 10 分) より前のときだけ `cache_control::finalized_json` で
+  `private, max-age=3600` + `ETag` (304) + `Vary: Cookie`。それ以外は `no_store` ミドルウェア (ハンドラが `Cache-Control` を付けた応答は上書きしない)。
+  日付系はタイムゾーンを引かず「翌日 0 時 UTC + 14h」で判定。nginx の `/api/` は上流が `Cache-Control` を返さないときだけ `no-store` を補う。
+  logout / logout-all の 204 は `Clear-Site-Data: "cache"`
 - **自前クライアント ingest**: `POST /api/ingest/heart-rates` は `Authorization: Bearer hrm_...` のみで認証 (Cookie を読まない)。
   そのため Origin 検証の外に置く。`compose_app` が browser_routes (Origin 検証) と ingest_routes (Bearer + 16 KiB 上限 + no-store)
   に別々にガードを付けてから merge する。トークンは `ingest_tokens` テーブルに SHA-256 のみ保存、1 ユーザー有効 10 本まで
+- ingest トークンの認証は `ingest_token_cache` (プロセス内、TTL 30 秒、上限 10,000 件、有効なトークンのみ) を先に見て、ヒット時は DB を引かない。
+  `last_used_at` の UPDATE は従来どおり 5 分に 1 回 (キャッシュが前回の書き込み時刻を覚える)。失効 API 成功時に `invalidate` で即時削除し、
+  世代番号で「失効と並行して走っていた DB 参照」の結果も捨てる。他の api-backend インスタンスの失効は最長 30 秒遅れる
 - OAuth 初回認可 (code 交換) と manual token PUT は api-backend が担当。token refresh は pulsoid-ingest (refresher モジュール) が所有
 - WebSocket 配信には関与しない (ws-gateway に分離)
-- **認証の所有者**: Discord OAuth (PKCE + nonce 束縛)、Ed25519 JWT 発行、Redis リフレッシュセッションの回転・失効
-- `gen-keys` / `gen-jwt-key --kid` サブコマンドで鍵を生成できる
+- **認証の所有者**: Discord OAuth (PKCE + nonce 束縛)、セッションの発行・失効 (`logout` / `logout-all`)
 
 ### WS Gateway (ws-gateway)
 - axum 0.8 (ws feature) WebSocket 配信専用プロセス。HTTP API の再起動で WS が切れないよう分離
@@ -66,17 +73,20 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   `HrHub` が `0 → 1` / `1 → 0` の遷移で `user_id` を unbounded mpsc に送り、単一タスクの `HrSubscriptionManager` (`src/hr_subscriptions.rs`) が
   `is_watched` をレベルで読み直して購読タスク (`run_nats_subscriber` + `CancellationToken`) を起動 / 停止する (同期 Drop × 非同期 unsubscribe のレースを避けるため)
   チャネルは最後の購読ガード drop でマップから削除。グループ接続は `StreamMap` でメンバー別購読を動的に insert / remove
-- NATS `perm.changed` を subscribe → 他人/グループを見る接続が即時に DB で再認可し、失っていれば close code `4403`。30 秒周期の再認可はセーフティネットとして残置
+- NATS `perm.changed` を subscribe → 他人/グループを見る接続が即時に DB で再認可し、失っていれば close code `4403`。
+  定期の再認可 (DB) はセーフティネットで `WS_REAUTH_INTERVAL_SECS` (既定 300 秒)。セッション再確認 (Redis) の 30 秒周期とは別のタイマー
 - 巻き戻り防止: ソケットごとに最後に送った `recorded_at` より厳密に古い値は送らない (同じ秒は通す。NATS 更新と self-heal の両方)。
   self-heal がキー欠落で「値なし」を送るのは、最後に送った値が TTL (6h) を過ぎたときだけ (Redis 障害中に表示を消さない)
 - 30 秒ごとに Ping、クライアントから 90 秒何も届かなければ切断。1 ユーザーの同時接続は `WS_MAX_CONNECTIONS_PER_USER` (既定 10) まで、超過は 429
 - 起動時に DB から `latest_bpm:*` を `SET NX EX` で warm-up (pulsoid-ingest 書き込みを上書きしない)
 - `/api/ws/me`, `/api/ws/users/{id}`, `/api/ws/groups/{id}` を配信
-- `PUBLIC_ORIGIN` 由来の Origin allowlist (`common::origin`) と `require_auth` (Cookie → JWT ローカル検証) を api-backend と共有
-- `common` の feature は `jwt` のみ有効。`jwt-issue` を付けないので crate として秘密鍵を読めない。
-  `hrmonitor ws` は `JWT_PRIVATE_KEY` 未設定で起動する。**バイナリに署名コードが無いことの保証**は ws 専用ビルド
+- `PUBLIC_ORIGIN` 由来の Origin allowlist (`common::origin`) と `require_auth` (Cookie → Redis のセッション検証。未認証 401 / Redis 障害 503) を api-backend と共有
+- `common` の `session-issue` を付けないので crate としてセッションを作成・失効できない (検証のみ)。
+  **バイナリに発行コードが無いことの保証**は ws 専用ビルド
   (`cargo build -p hrmonitor --no-default-features --features ws`) でのみ成り立つ (既定ビルドは api ロールを含むため)
-- アクセストークンの `exp` に達したら close code `4401` で切断する (SPA がリフレッシュして再接続)
+- セッション失効は Redis Pub/Sub `auth:session_revoked:v2` で全インスタンスに届き (`src/session_events.rs`)、該当セッションの接続だけ close code `4401`。
+  絶対期限到達も `4401`。30 秒ごとに Redis で再確認 (`/me` 含む)。購読開始直後にも再確認して connect-vs-revoke の競合を塞ぐ。
+  再確認が Redis 障害で 2 回連続失敗したら `1013`
 
 ### Pulsoid Ingest (pulsoid-ingest)
 - Pulsoid WS ワーカー: ユーザーごとに1つ spawned、指数バックオフでリトライ
@@ -120,10 +130,10 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   ← / → (ボタン・チャートフォーカス時のキー) で半画面、Shift で 1 画面送り。チャートの横ドラッグでも任意量パンできる (`useChartNav`、ドラッグ中は CSS transform のみ、離した時点で `shiftBy`)。過去窓は WS 追記・定期再取得を止め、queryKey に `windowEnd ?? "live"` を含めてキャッシュする
 - ナビ: デスクトップは 1 段トップバー、モバイル (`md` 未満) は下部固定タブバー (`components/app-shell.tsx`)
 - Vitest + Testing Library, ESLint (typescript-eslint + react-hooks)
-- `src/lib/http.ts` が唯一の API クライアント。401 → single-flight リフレッシュ → 1 回だけ再試行。
-  リフレッシュが 401 のときだけ `/login` へ、5xx / ネットワーク失敗は一時障害として再試行する
-- `useHeartRateWs` 系フックで latest heart rate をリアルタイム受信。接続前に `/api/auth/session` で鮮度を確認し、
-  close code 4401 を受けたらリフレッシュしてから再接続。4403 なら再接続せず `onRevoked` (React Query の invalidate) で 403/404 画面へ。
+- `src/lib/http.ts` が唯一の API クライアント。401 → `/login` へ。403 は権限なし。502/503/504 とネットワーク失敗は
+  `TransientError` (ログアウト扱いにしない)。トークンのリフレッシュは存在しない
+- `useHeartRateWs` 系フックで latest heart rate をリアルタイム受信。接続前に `/api/auth/session` (`checkSession`) を確認し、
+  401 ならログインへ、503 ならバックオフ。close code 4401 / 1013 は再接続 (= 再度 session 確認) 経由で処理。4403 なら再接続せず `onRevoked` (React Query の invalidate) で 403/404 画面へ。
   再接続はジッター付き指数バックオフ (遅延の 50-100%)。`status` (`connecting` / `connected` / `reconnecting`) を返し `WsStatusBadge` で表示
 - 最新心拍は `recorded_at` から 30 秒以上経つとグレー表示 + 「N分前」/「最終: HH:MM」(`lib/freshness.ts`, `hooks/use-now.ts` は 10 秒刻み)
 - localStorage / sessionStorage は使わない (トークンは HttpOnly Cookie)
@@ -138,15 +148,14 @@ cd backend && cargo run -p hrmonitor -- all
 
 # api ロール (HTTP API + 認証 + 自前クライアント ingest)
 cd backend && cargo run -p hrmonitor -- api
-# DATABASE_URL, REDIS_URL, NATS_URL, PUBLIC_ORIGIN, JWT_*, REFRESH_*, DISCORD_*, PULSOID_*, TOKEN_ENCRYPTION_KEY 環境変数
+# DATABASE_URL, REDIS_URL, NATS_URL, PUBLIC_ORIGIN, DISCORD_*, PULSOID_*, TOKEN_ENCRYPTION_KEY 環境変数
 # 任意: API_DB_MAX_CONNECTIONS (既定 5)
-# 鍵生成: cargo run -p hrmonitor -- gen-keys
-# 鍵ローテーション: cargo run -p hrmonitor -- gen-jwt-key --kid k2
 
 # ws ロール
 cd backend && cargo run -p hrmonitor -- ws
-# DATABASE_URL, REDIS_URL, NATS_URL, PUBLIC_ORIGIN, JWT_ISSUER, JWT_AUDIENCE, JWT_PUBLIC_KEYS 環境変数 (JWT_PRIVATE_KEY は不要)
-# 任意: WS_MAX_CONNECTIONS_PER_USER (既定 10、正の整数以外は起動時 panic), WS_DB_MAX_CONNECTIONS (既定 10)
+# DATABASE_URL, REDIS_URL, NATS_URL, PUBLIC_ORIGIN 環境変数
+# 任意: WS_MAX_CONNECTIONS_PER_USER (既定 10、正の整数以外は起動時 panic), WS_DB_MAX_CONNECTIONS (既定 10),
+#       WS_REAUTH_INTERVAL_SECS (既定 300。権限の定期再認可。正の整数以外は起動時 panic)
 # PUBLIC_ORIGIN は Origin ヘッダ検証と Cookie 属性の決定に使用。未設定なら起動時 panic (fail-closed)
 
 # ingest ロール (Pulsoid WS + token refresher + BatchWriter)
@@ -172,7 +181,7 @@ docker compose up --build
 ## API エンドポイント
 
 - `GET /api/auth/login/discord?return_to=&tz=`, `GET /api/auth/callback/discord`
-- `POST /api/auth/refresh`, `POST /api/auth/logout`, `GET /api/auth/session`
+- `POST /api/auth/logout`, `POST /api/auth/logout-all`, `GET /api/auth/session`
 - `GET /api/users/{id}` (閲覧、`{id}` に `me` 可), `PATCH /api/users/me`
 - `GET/PUT/DELETE /api/users/me/pulsoid-token`
 - `GET /api/users/{id}/heart-rates?period=&to=`, `GET /api/users/{id}/heart-rates/by-date?date=` (`{id}` に `me` 可)
@@ -189,17 +198,20 @@ docker compose up --build
   (nginx が `$request_id` を付与、無ければ UUID) を span に載せ全ログに付与し、レスポンスにも返す。
   メトリクスのラベル値は固定文字列のみ (ユーザー ID・生パス禁止。route は `MatchedPath`)。一覧は docs/architecture.md「可観測性」
 
-- 認証: Rust に集約。Discord OAuth (Authorization Code + PKCE S256) → Ed25519 JWT + Redis リフレッシュセッション
-  - アクセス JWT: 30 分、`__Host-hrmonitor_session`。**検証はローカル署名検証のみで DB/Redis を参照しない**
-  - リフレッシュ: 30 日、`__Host-hrmonitor_refresh`、値は `{sid}.{secret}`。Redis には HMAC のみ保存
+- 認証: Rust に集約。Discord OAuth (Authorization Code + PKCE S256) → Redis の不透明サーバーサイドセッション
+  - トークン: CSPRNG 256 bit、base64url (パディングなし 43 文字)。Cookie `__Host-hrmonitor_session` (Secure / HttpOnly / SameSite=Lax / Path=/、Domain なし)
+  - Redis にはトークンの SHA-256 のみ保存。**毎リクエスト Redis を参照** (プロセス内キャッシュなし)。30 日の絶対期限、延長なし、アイドルタイムアウトなし
+  - 401 = 未認証 (Cookie なし / 不正 / 不在 / 期限切れ)、403 = 権限なし、503 = Redis 障害 (Cookie を消さず、リクエストも通さない)
+  - ログインごとに必ず新トークン (セッション固定対策)。旧リフレッシュ Cookie `__Host-hrmonitor_refresh` は読まずに削除するだけ
   - `/api/auth/*` も含め全 `/api/*` (WS 以外) は nginx が backend にプロキシ、`/api/ws/*` は ws-gateway
   - OAuth `state` はブラウザ nonce Cookie (`__Host-hrmonitor_oauth`) と束縛 (RFC 9700 §2.1、login CSRF 対策)
-  - リフレッシュは毎回ローテーション。直前世代には 10 秒の grace 窓があり、勝者の secret を AEAD 封印して
-    Redis に置くことで「回転成功・レスポンス消失」からも復旧できる
-  - grace を過ぎた旧世代の提示のみ再利用検知として失効。未知の secret は失効させない (sid は秘密ではないため DoS になる)
-  - ログアウトは有効な JWT を要求しないが、`sid` を名乗るだけでは失効させない。有効な JWT が無い場合は
-    リフレッシュ secret の HMAC 照合を経てから Lua (`REVOKE_SCRIPT`) で原子的に失効させる (同じ DoS 対策)。
-    Redis 削除に失敗したら 503 を返し Cookie を残す
+  - 作成 / 失効 / 全失効は `common::session` の Lua (`CREATE_SCRIPT` / `REVOKE_SCRIPT` / `REVOKE_ALL_SCRIPT`)。失効は同じスクリプト内で PUBLISH。
+    索引 ZSET は書き込みごとに期限切れを掃除。KEYS / 全件 SCAN / FLUSH は使わない
+  - 1 ユーザー最大 `MAX_SESSIONS_PER_USER` (30)。超過分は CREATE_SCRIPT 内で古い順に失効 + PUBLISH (新規セッション自身は対象外)
+  - logout は冪等 (204)、logout-all は自分の全セッション。どちらも Redis 失敗時は 503 で Cookie を残す。
+    logout-all の 401 は「何も失効していない」ので SPA は成功扱いせず、`/login?error=logout_all_incomplete` へ
+  - セッション Cookie を消すのは logout / logout-all の 204 だけ (`/api/auth/session` の 401 でも消さない。複数タブの競合対策)
+  - AOF everysec: クラッシュで最悪 1 秒分の作成・失効が失われうる (docs/architecture.md)
   - **認可** (グループ所属・心拍公開範囲) は従来どおりリクエストごとに DB を参照する
   - users (1:N) accounts のリレーション。`accounts (provider, provider_account_id)` で既存ユーザーを引き当てる
   - `sessions` テーブルは未使用のまま残置 (削除は別 PR)
@@ -223,8 +235,8 @@ docker compose up --build
 - DB マイグレーション: migration crate を `hrmonitor migrate` で実行。Compose の `migration` サービスは `hrmonitor` と同じイメージ
   (`pull_policy: never`、自前のビルド無し) で、`hrmonitor` は service_completed_successfully で依存
 - 共通 web コード (error / auth / access / origin) は `common` crate の `web` feature 配下。`AppError` / `AuthConfig` / `require_auth` / `AuthContext` / `UserIdParam` / `ensure_can_view_user` / `ensure_active_member` / `OriginContext` を api-backend と ws-gateway が共有利用
-- `common` の feature 分割: `jwt` (検証のみ) と `jwt-issue` (署名)。ws-gateway crate は前者だけを有効にするため、
-  ws 専用ビルドの `hrmonitor` には秘密鍵を扱うコードが含まれない (規約ではなくコンパイル時の保証。CI で検査)
+- `common` の feature 分割: `web` (セッション検証) と `session-issue` (作成・失効)。ws-gateway crate は前者だけを有効にするため、
+  ws 専用ビルドの `hrmonitor` にはセッションを発行するコードが含まれない (規約ではなくコンパイル時の保証。CI で検査)
 
 ## 実装状況
 
@@ -238,10 +250,9 @@ docker compose up --build
 - [x] Frontend: ユーザー詳細ページ (/users/[id]) — グラフ、トークン管理、WS
 - [x] nginx: リバースプロキシ (HTTP API, WebSocket) + 静的ファイル配信
 - [x] Docker: Dockerfile (backend 1 本 + nginx), docker-compose.yml, cloudflared, redis (AOF), nats
-- [x] 単一バイナリ `hrmonitor` (all / api / ws / ingest / migrate / gen-keys / gen-jwt-key)、ロール crate のライブラリ化、nginx 上流の環境変数化
+- [x] 単一バイナリ `hrmonitor` (all / api / ws / ingest / migrate)、ロール crate のライブラリ化、nginx 上流の環境変数化
 - [x] Auth: Discord OAuth (PKCE + nonce 束縛) を Rust に集約
-- [x] Auth: Ed25519 JWT 発行・ローカル検証 (JWK Set 配布、起動時に鍵の整合性を検証)
-- [x] Auth: Redis リフレッシュセッション (回転 / grace / 再利用検知 / レスポンス消失からの復旧)
+- [x] Auth: JWT + リフレッシュ回転を廃止し、Redis の不透明サーバーサイドセッションへ移行 (logout-all、WS の Pub/Sub 失効)
 - [x] Auth: ログインページ、ナビバー、ルート保護 (SPA 側は UI 制御のみ)
 - [x] Auth: nginx /api/auth/ を backend へルーティング + セキュリティヘッダ
 - [x] Frontend: Next.js → Vite SPA 移行 (本番から Node.js を排除)

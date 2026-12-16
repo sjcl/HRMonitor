@@ -1,6 +1,6 @@
 # One image for every backend role. The role is picked by the command:
 #
-#   hrmonitor all | api | ws | ingest | migrate | gen-keys | gen-jwt-key --kid <kid>
+#   hrmonitor all | api | ws | ingest | migrate
 #
 # Every workspace member is a real crate here, so there are no stub sources to
 # fake the workspace graph, and one `cargo build` produces the only binary.

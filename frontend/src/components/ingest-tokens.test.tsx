@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { __resetRefreshStateForTests } from "../lib/http";
+import { __resetHttpStateForTests } from "../lib/http";
 import { ConfirmDialogProvider } from "./confirm-dialog";
 import { IngestTokens, curlExample } from "./ingest-tokens";
 
@@ -34,7 +34,7 @@ function renderIt() {
 let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
-  __resetRefreshStateForTests();
+  __resetHttpStateForTests();
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
 });

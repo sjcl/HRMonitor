@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { __resetRefreshStateForTests } from "../lib/http";
+import { __resetHttpStateForTests } from "../lib/http";
 import { LoginPage } from "./login";
 
 function res(status: number, body: unknown = {}, ok = status >= 200 && status < 300) {
@@ -12,7 +12,7 @@ function res(status: number, body: unknown = {}, ok = status >= 200 && status < 
 let assign: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
-  __resetRefreshStateForTests();
+  __resetHttpStateForTests();
   assign = vi.fn();
   Object.defineProperty(window, "location", {
     configurable: true,
@@ -66,6 +66,16 @@ describe("LoginPage", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent(/キャンセル/);
     expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("says an interrupted logout-all did not log the other devices out", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(401)));
+
+    renderAt("/login?error=logout_all_incomplete&return_to=%2Fsettings");
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /すべての端末からのログアウトは完了していません/,
+    );
   });
 
   it("sends an already signed-in visitor to their return_to", async () => {

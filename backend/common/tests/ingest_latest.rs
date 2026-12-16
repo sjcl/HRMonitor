@@ -3,7 +3,7 @@
 //! The rule that matters — a back-filled (older) sample never rolls the live
 //! value backwards — lives in a Lua script, so it can only be tested by Redis
 //! executing it. Skipped with a message when `REDIS_URL` is unset; required in
-//! CI, like `api-backend/tests/refresh_rotation.rs`.
+//! CI, like `api-backend/tests/sessions.rs`.
 #![cfg(feature = "ingest")]
 
 use common::ingest::{HeartRateSample, LatestWrite, newest_sample, update_latest};

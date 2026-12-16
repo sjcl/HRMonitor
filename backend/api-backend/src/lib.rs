@@ -1,18 +1,16 @@
 //! HRMonitor HTTP API (`hrmonitor api`, or part of `hrmonitor all`).
 //!
 //! A library only: the `hrmonitor` binary owns process-wide setup (logging,
-//! the metrics recorder, the `:9090` admin listener, signal handling) and the
-//! `gen-keys` / `gen-jwt-key` subcommands, and calls [`run`]. Integration
-//! tests drive the session-rotation logic against a real Redis through the
-//! same library.
+//! the metrics recorder, the `:9090` admin listener, signal handling) and
+//! calls [`run`]. Integration tests drive the session endpoints against a
+//! real Redis through the same library.
 
 pub mod cache_control;
 pub mod cookies;
 pub mod db;
 pub mod handlers;
-pub mod keygen;
+pub mod ingest_token_cache;
 pub mod models;
-pub mod sessions;
 pub mod telemetry;
 pub mod validation;
 
@@ -28,21 +26,16 @@ use tokio_util::sync::CancellationToken;
 
 use common::auth::{AuthConfig, AuthContext};
 use common::discord_oauth::DiscordOAuthConfig;
-use common::jwt::{JwtSigner, JwtVerifier};
 use common::origin::OriginContext;
 use common::pulsoid_oauth::PulsoidOAuthConfig;
 use common::token_encryption::TokenEncryption;
 
-use crate::sessions::SessionKeys;
-
 pub struct AppState {
     pub db: sqlx::PgPool,
+    /// Sessions, OAuth tickets and the latest-BPM cache.
     pub redis: redis::aio::ConnectionManager,
     pub nats: async_nats::Client,
     pub auth_config: AuthConfig,
-    pub jwt_verifier: JwtVerifier,
-    pub jwt_signer: JwtSigner,
-    pub session_keys: SessionKeys,
     pub discord_oauth: DiscordOAuthConfig,
     pub pulsoid_oauth: PulsoidOAuthConfig,
     pub token_encryption: TokenEncryption,
@@ -50,6 +43,9 @@ pub struct AppState {
     /// `return_to` validation, so the two can never disagree.
     pub public_origin: url::Url,
     pub allowed_origin: String,
+    /// Valid ingest tokens, so `POST /api/ingest/heart-rates` usually skips
+    /// the token query. Process-local; see `ingest_token_cache`.
+    pub ingest_tokens: ingest_token_cache::IngestTokenCache,
 }
 
 impl AuthContext for AppState {
@@ -59,8 +55,8 @@ impl AuthContext for AppState {
     fn auth_config(&self) -> &AuthConfig {
         &self.auth_config
     }
-    fn jwt_verifier(&self) -> &JwtVerifier {
-        &self.jwt_verifier
+    fn session_store(&self) -> &redis::aio::ConnectionManager {
+        &self.redis
     }
 }
 
@@ -122,7 +118,8 @@ where
 /// Serve the HTTP API on `:3001` until `shutdown` is cancelled, then drain
 /// in-flight requests and flush NATS.
 ///
-/// Reads the signing key (`JWT_PRIVATE_KEY`); `ws_gateway::run` never does.
+/// The only role that creates or revokes sessions; `ws_gateway::run` only
+/// validates them.
 pub async fn run(shutdown: CancellationToken) {
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://hrmonitor:hrmonitor@localhost:5432/hrmonitor".into());
@@ -148,21 +145,14 @@ pub async fn run(shutdown: CancellationToken) {
     let pulsoid_oauth = PulsoidOAuthConfig::from_env_full();
     let discord_oauth = DiscordOAuthConfig::from_env();
     let token_encryption = TokenEncryption::from_env();
-    let session_keys = SessionKeys::from_env();
 
     let allowed_origin = common::origin::load_allowed_origin();
     let public_origin = url::Url::parse(&allowed_origin).expect("canonical origin must parse");
     let auth_config = AuthConfig::from_env(&public_origin);
 
-    let jwt_verifier = JwtVerifier::from_env();
-    // Cross-checks the private key against the published JWK for the active
-    // kid, so a half-finished key rotation fails here rather than as a wave of
-    // 401s that nothing can explain.
-    let jwt_signer = JwtSigner::from_env(&jwt_verifier);
-
     tracing::info!(
         origin = %allowed_origin,
-        access_cookie = %auth_config.access_cookie_name,
+        session_cookie = %auth_config.session_cookie_name,
         secure = auth_config.cookie_secure,
         "Auth config loaded"
     );
@@ -172,14 +162,12 @@ pub async fn run(shutdown: CancellationToken) {
         redis,
         nats: nats.clone(),
         auth_config,
-        jwt_verifier,
-        jwt_signer,
-        session_keys,
         discord_oauth,
         pulsoid_oauth,
         token_encryption,
         public_origin,
         allowed_origin,
+        ingest_tokens: ingest_token_cache::IngestTokenCache::default(),
     });
 
     // Periodic cleanup. Sessions are no longer stored in Postgres — Redis
@@ -226,25 +214,26 @@ pub async fn run(shutdown: CancellationToken) {
             "/api/auth/callback/discord",
             get(handlers::auth::callback_discord),
         )
-        // Local token check only — no DB, no Redis. Used by the SPA before
-        // opening a WebSocket, where a failed upgrade is otherwise opaque.
-        .route("/api/auth/session", get(handlers::auth::session));
-
-    // Credential actions. Origin-checked (POST), but deliberately *not* behind
-    // `require_auth`: refresh exists precisely for when the access token has
-    // expired, and logout must still revoke a session for an idle tab.
-    let auth_action_routes = Router::new()
+        // Session lookup (Redis). Used by the SPA before opening a
+        // WebSocket, where a failed upgrade is otherwise opaque.
         .route(
-            "/api/auth/refresh",
-            axum::routing::post(handlers::auth::refresh),
-        )
-        .route(
-            "/api/auth/logout",
-            axum::routing::post(handlers::auth::logout),
+            "/api/auth/session",
+            get(handlers::auth::session::<AppState>),
         );
+
+    // Origin-checked (POST), but deliberately *not* behind `require_auth`:
+    // logout must answer the same whether or not the session is still valid.
+    let auth_action_routes = Router::new().route(
+        "/api/auth/logout",
+        axum::routing::post(handlers::auth::logout::<AppState>),
+    );
 
     // Protected routes (auth required)
     let protected_routes = Router::new()
+        .route(
+            "/api/auth/logout-all",
+            axum::routing::post(handlers::auth::logout_all::<AppState>),
+        )
         .route(
             "/api/users/me",
             get(handlers::users::get_self_user).patch(handlers::users::update_user),

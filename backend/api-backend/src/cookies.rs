@@ -11,13 +11,14 @@
 
 use axum::http::HeaderValue;
 use common::auth::AuthConfig;
-use common::jwt::ACCESS_TOKEN_TTL_SECS;
 
 /// Which cookie a builder call refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CookieKind {
-    Access,
-    Refresh,
+    /// The opaque session token.
+    Session,
+    /// The JWT era's refresh cookie. Only ever cleared, never set.
+    LegacyRefresh,
     /// Binds an in-flight OAuth `state` to the browser that started it.
     OAuth,
 }
@@ -25,19 +26,24 @@ pub enum CookieKind {
 impl CookieKind {
     fn name(self, cfg: &AuthConfig) -> &str {
         match self {
-            CookieKind::Access => &cfg.access_cookie_name,
-            CookieKind::Refresh => &cfg.refresh_cookie_name,
+            CookieKind::Session => &cfg.session_cookie_name,
+            CookieKind::LegacyRefresh => &cfg.legacy_refresh_cookie_name,
             CookieKind::OAuth => &cfg.oauth_cookie_name,
         }
     }
 }
 
-/// All three cookies, for the paths that clear everything.
-pub const ALL_KINDS: [CookieKind; 3] = [CookieKind::Access, CookieKind::Refresh, CookieKind::OAuth];
+/// Every cookie this service has ever set, for the paths that clear everything.
+pub const ALL_KINDS: [CookieKind; 3] = [
+    CookieKind::Session,
+    CookieKind::LegacyRefresh,
+    CookieKind::OAuth,
+];
 
-/// Default lifetime of the access cookie: the token's own lifetime.
-pub fn access_max_age() -> i64 {
-    ACCESS_TOKEN_TTL_SECS
+/// Lifetime of a session cookie: whatever is left of the session, so the
+/// cookie can never outlive the record it names.
+pub fn session_max_age(expires_at: i64, now: i64) -> i64 {
+    expires_at - now
 }
 
 fn build(cfg: &AuthConfig, kind: CookieKind, value: &str, max_age: i64) -> String {
@@ -64,7 +70,7 @@ fn build(cfg: &AuthConfig, kind: CookieKind, value: &str, max_age: i64) -> Strin
 /// delete-immediately, silently logging the user out mid-request).
 pub fn set(cfg: &AuthConfig, kind: CookieKind, value: &str, max_age: i64) -> HeaderValue {
     let cookie = build(cfg, kind, value, max_age.max(0));
-    HeaderValue::from_str(&cookie).expect("cookie values are base64url/JWT, always header-safe")
+    HeaderValue::from_str(&cookie).expect("cookie values are base64url, always header-safe")
 }
 
 /// A deletion cookie: same name and attributes, empty value, `Max-Age=0`.
@@ -90,9 +96,9 @@ mod tests {
     }
 
     #[test]
-    fn production_access_cookie_has_every_required_attribute() {
+    fn production_session_cookie_has_every_required_attribute() {
         let cfg = secure_cfg();
-        let c = set(&cfg, CookieKind::Access, "token123", 1800);
+        let c = set(&cfg, CookieKind::Session, "token123", 1800);
         let s = as_str(&c);
         assert!(s.starts_with("__Host-hrmonitor_session=token123;"), "{s}");
         assert!(s.contains("; Path=/"), "{s}");
@@ -106,7 +112,7 @@ mod tests {
     #[test]
     fn development_cookies_drop_secure_and_the_host_prefix() {
         let cfg = dev_cfg();
-        let s = as_str(&set(&cfg, CookieKind::Access, "t", 60)).to_string();
+        let s = as_str(&set(&cfg, CookieKind::Session, "t", 60)).to_string();
         assert!(s.starts_with("hrmonitor_session_dev=t;"), "{s}");
         assert!(!s.contains("Secure"), "{s}");
         assert!(!s.contains("Domain"), "{s}");
@@ -119,10 +125,11 @@ mod tests {
     fn each_kind_uses_its_own_name() {
         let cfg = secure_cfg();
         assert!(
-            as_str(&set(&cfg, CookieKind::Access, "v", 1)).starts_with("__Host-hrmonitor_session=")
+            as_str(&set(&cfg, CookieKind::Session, "v", 1))
+                .starts_with("__Host-hrmonitor_session=")
         );
         assert!(
-            as_str(&set(&cfg, CookieKind::Refresh, "v", 1))
+            as_str(&set(&cfg, CookieKind::LegacyRefresh, "v", 1))
                 .starts_with("__Host-hrmonitor_refresh=")
         );
         assert!(
@@ -157,7 +164,7 @@ mod tests {
     #[test]
     fn deletion_also_matches_in_development_mode() {
         let cfg = dev_cfg();
-        let c = as_str(&clear(&cfg, CookieKind::Refresh)).to_string();
+        let c = as_str(&clear(&cfg, CookieKind::LegacyRefresh)).to_string();
         assert!(c.starts_with("hrmonitor_refresh_dev=;"), "{c}");
         assert!(!c.contains("Secure"), "{c}");
         assert!(c.contains("; Max-Age=0"), "{c}");
@@ -168,13 +175,29 @@ mod tests {
         // An already-expired session must not silently become a delete cookie
         // on a path that meant to set one.
         let cfg = secure_cfg();
-        let s = as_str(&set(&cfg, CookieKind::Refresh, "v", -50)).to_string();
+        let s = as_str(&set(&cfg, CookieKind::Session, "v", -50)).to_string();
         assert!(s.contains("; Max-Age=0"), "{s}");
         assert!(!s.contains("-50"), "{s}");
     }
 
     #[test]
-    fn access_cookie_lifetime_tracks_the_token_lifetime() {
-        assert_eq!(access_max_age(), ACCESS_TOKEN_TTL_SECS);
+    fn session_cookie_lifetime_is_what_is_left_of_the_session() {
+        let now = 1_800_000_000;
+        let thirty_days = common::session::SESSION_TTL_SECS;
+        assert_eq!(session_max_age(now + thirty_days, now), thirty_days);
+        assert_eq!(session_max_age(now + 60, now), 60);
+    }
+
+    #[test]
+    fn production_session_cookie_lasts_thirty_days() {
+        let cfg = secure_cfg();
+        let now = 1_800_000_000;
+        let c = set(
+            &cfg,
+            CookieKind::Session,
+            "t",
+            session_max_age(now + common::session::SESSION_TTL_SECS, now),
+        );
+        assert!(as_str(&c).ends_with("; Max-Age=2592000"), "{}", as_str(&c));
     }
 }

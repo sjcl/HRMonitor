@@ -8,14 +8,16 @@ use futures_util::{Sink, SinkExt, StreamExt};
 use redis::{AsyncCommands, RedisError};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::broadcast;
-use tokio::time::{Duration, Instant, Interval, MissedTickBehavior, interval, interval_at};
+use tokio::time::{Duration, Instant, Interval, MissedTickBehavior, Sleep, interval, interval_at};
 use tokio_stream::StreamMap;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
 use crate::WsState;
 use crate::hub::{ConnectionPermit, UserSubscription};
+use crate::session_events::SessionSignal;
 use crate::telemetry::{
     ConnectionMetrics, DisconnectReason, RejectReason, record_lagged, record_rejection,
     record_rollback_suppressed,
@@ -25,9 +27,9 @@ use common::access::ViewableUserId;
 use common::access::{ensure_active_member, ensure_can_view_user};
 use common::auth::AuthenticatedUser;
 use common::error::AppError;
-use common::jwt::Claims;
 use common::messages::{HeartRateReceived, PermissionChangeEvent};
 use common::redis_keys::{latest_bpm_key, latest_bpm_ttl_secs};
+use common::session::{self, AuthSession};
 use common::time::unix_now_secs;
 use common::visibility::values::PRIVATE;
 
@@ -44,10 +46,11 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// whole socket loop would stall inside that write — including the idle check,
 /// which only runs between writes — and the task would never end.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
-/// Periodic re-authorization for sockets that watch someone else. Since
-/// `perm.changed` makes revocation immediate, this is only the safety net for
-/// a lost NATS event.
-const REAUTH_INTERVAL: Duration = Duration::from_secs(30);
+/// Consecutive session checks that may fail (Redis unreachable) before the
+/// socket stops streaming. With the 30 s re-check that is about a minute: long
+/// enough to ride out a Redis restart, short enough that a session nobody can
+/// vouch for does not keep receiving data indefinitely.
+const MAX_FAILED_SESSION_CHECKS: u32 = 2;
 /// Redis re-read that repairs anything a lagged channel or a warm-up race made
 /// us miss.
 const SELF_HEAL_INTERVAL: Duration = Duration::from_secs(10);
@@ -61,16 +64,28 @@ pub(crate) fn shutdown_close_frame() -> Message {
     }))
 }
 
-/// Application close code meaning "your access token expired".
+/// Application close code meaning "the session behind this socket ended":
+/// logged out (here or everywhere) or past its 30-day expiry.
 ///
 /// In the 4000-4999 private range, and distinct from the shutdown code so the
-/// SPA can tell "refresh and reconnect" apart from "the server went away".
-pub(crate) const CLOSE_TOKEN_EXPIRED: u16 = 4401;
+/// SPA knows to re-check its session (and go to the login page) rather than
+/// simply reconnect.
+pub(crate) const CLOSE_SESSION_ENDED: u16 = 4401;
 
-pub(crate) fn token_expired_close_frame() -> Message {
+pub(crate) fn session_ended_close_frame() -> Message {
     Message::Close(Some(CloseFrame {
-        code: CLOSE_TOKEN_EXPIRED,
-        reason: Utf8Bytes::from_static("access token expired"),
+        code: CLOSE_SESSION_ENDED,
+        reason: Utf8Bytes::from_static("session ended"),
+    }))
+}
+
+/// Sent when the session could not be verified for
+/// [`MAX_FAILED_SESSION_CHECKS`] checks in a row: 1013 Try Again Later. Says
+/// nothing about the session itself; the client backs off and reconnects.
+pub(crate) fn session_unverifiable_close_frame() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: close_code::AGAIN,
+        reason: Utf8Bytes::from_static("session store unavailable"),
     }))
 }
 
@@ -78,7 +93,7 @@ pub(crate) fn token_expired_close_frame() -> Message {
 ///
 /// Sent when re-authorization finds the viewer lost access (visibility set
 /// to private, sharing turned off, someone left, or the group was deleted).
-/// Distinct from 4401: refreshing the token will not bring access back.
+/// Distinct from 4401: logging in again will not bring access back.
 pub(crate) const CLOSE_PERMISSION_REVOKED: u16 = 4403;
 
 pub(crate) fn permission_revoked_close_frame() -> Message {
@@ -88,14 +103,112 @@ pub(crate) fn permission_revoked_close_frame() -> Message {
     }))
 }
 
-/// How long this connection may stay open on its current token.
+/// How long this connection may stay open on its session.
 ///
-/// A WebSocket is authenticated once, at the upgrade; without this the socket
-/// would outlive its credential indefinitely. Saturates at zero so an
-/// already-expired token closes immediately rather than wrapping into a long
-/// wait.
+/// Sessions have an absolute expiry; without this a socket opened on day 29
+/// would outlive its session. Saturates at zero so an already-expired session
+/// closes immediately rather than wrapping into a long wait.
 pub(crate) fn time_until_expiry(exp: i64, now: i64) -> Duration {
     Duration::from_secs(exp.saturating_sub(now).max(0) as u64)
+}
+
+/// Keeps an open socket tied to the session it was opened with.
+///
+/// The upgrade validated the session once. From then on it can end three ways,
+/// each of which closes the socket with 4401:
+///
+/// * a revocation event naming it (logout / logout-all, via Redis Pub/Sub);
+/// * its absolute expiry;
+/// * a periodic re-read finding it gone — the safety net for a lost event.
+///
+/// A re-read that *fails* (Redis down) is not an ending; but after
+/// [`MAX_FAILED_SESSION_CHECKS`] in a row the socket closes with 1013 rather
+/// than stream indefinitely on a session nobody can vouch for.
+pub(crate) struct SessionWatch {
+    session: AuthSession,
+    events: broadcast::Receiver<SessionSignal>,
+    deadline: Pin<Box<Sleep>>,
+    failed_checks: u32,
+}
+
+/// What [`SessionWatch::next_cue`] observed.
+pub(crate) enum SessionCue {
+    /// The session is over: close with 4401.
+    Ended(DisconnectReason),
+    /// Events may have been missed: [`SessionWatch::verify`] now.
+    Recheck,
+    /// An event about some other session.
+    Unrelated,
+}
+
+impl SessionWatch {
+    /// Subscribes to revocations immediately. Call [`Self::verify`] right
+    /// after: a revocation published between the upgrade's check and this
+    /// subscription would otherwise only be noticed at the periodic re-check.
+    pub(crate) fn new(state: &WsState, session: AuthSession) -> Self {
+        let deadline = Box::pin(tokio::time::sleep(time_until_expiry(
+            session.expires_at,
+            unix_now_secs(),
+        )));
+        Self {
+            events: state.session_events.subscribe(),
+            session,
+            deadline,
+            failed_checks: 0,
+        }
+    }
+
+    /// Resolves when something happened to sessions. Cancel-safe, so it can
+    /// sit in a `select!` arm.
+    pub(crate) async fn next_cue(&mut self) -> SessionCue {
+        tokio::select! {
+            _ = &mut self.deadline => SessionCue::Ended(DisconnectReason::SessionExpired),
+            ev = self.events.recv() => match ev {
+                Ok(SessionSignal::Revoked(ev)) if ev.covers(&self.session) => {
+                    SessionCue::Ended(DisconnectReason::SessionRevoked)
+                }
+                Ok(SessionSignal::Revoked(_)) => SessionCue::Unrelated,
+                Ok(SessionSignal::Resync) => SessionCue::Recheck,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    record_lagged("session", n);
+                    tracing::warn!("session revocation broadcast lagged by {n} events; re-checking");
+                    SessionCue::Recheck
+                }
+                // The sender lives in WsState for the whole process, so this
+                // only happens during teardown. The periodic re-check still runs.
+                Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+            },
+        }
+    }
+
+    /// Re-read the session from Redis. `Some` is the close to send.
+    pub(crate) async fn verify(&mut self, state: &WsState) -> Option<(DisconnectReason, Message)> {
+        let mut redis = state.redis.clone();
+        match session::lookup(&mut redis, &self.session.id, unix_now_secs()).await {
+            Ok(Some(_)) => {
+                self.failed_checks = 0;
+                None
+            }
+            Ok(None) => Some((
+                DisconnectReason::SessionRevoked,
+                session_ended_close_frame(),
+            )),
+            Err(e) => {
+                self.failed_checks += 1;
+                tracing::warn!(
+                    error = %e,
+                    failed_checks = self.failed_checks,
+                    "WebSocket session re-check failed"
+                );
+                (self.failed_checks >= MAX_FAILED_SESSION_CHECKS).then(|| {
+                    (
+                        DisconnectReason::SessionUnverified,
+                        session_unverifiable_close_frame(),
+                    )
+                })
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -137,27 +250,26 @@ fn too_many_connections() -> Response {
 }
 
 // ---------------------------------------------------------------------------
-// /api/ws/me — own heart rate (no reauth needed)
+// /api/ws/me — own heart rate (session re-check only)
 // ---------------------------------------------------------------------------
 
 pub async fn my_heart_rate_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<WsState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
-    Extension(claims): Extension<Claims>,
+    Extension(session): Extension<AuthSession>,
 ) -> Response {
     let Some(permit) = acquire_connection_slot(&state, &auth_user) else {
         return too_many_connections();
     };
     let user_id = auth_user.id.clone();
-    let token_exp = claims.exp;
     ws.on_upgrade(move |socket| {
-        handle_single_user_ws(socket, state, "me", user_id, None, token_exp, permit)
+        handle_single_user_ws(socket, state, "me", user_id, None, session, permit)
     })
 }
 
 // ---------------------------------------------------------------------------
-// /api/ws/users/{id} — specific user's heart rate (reauth on perm.changed + every 30s)
+// /api/ws/users/{id} — specific user's heart rate (reauth on perm.changed + every WS_REAUTH_INTERVAL_SECS, default 5 min)
 // ---------------------------------------------------------------------------
 
 pub async fn user_heart_rate_ws(
@@ -165,7 +277,7 @@ pub async fn user_heart_rate_ws(
     ViewableUserId(target_id): ViewableUserId,
     State(state): State<Arc<WsState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
-    Extension(claims): Extension<Claims>,
+    Extension(session): Extension<AuthSession>,
 ) -> Response {
     let Some(permit) = acquire_connection_slot(&state, &auth_user) else {
         return too_many_connections();
@@ -175,14 +287,13 @@ pub async fn user_heart_rate_ws(
     } else {
         Some(auth_user)
     };
-    let token_exp = claims.exp;
     ws.on_upgrade(move |socket| {
-        handle_single_user_ws(socket, state, "users", target_id, reauth, token_exp, permit)
+        handle_single_user_ws(socket, state, "users", target_id, reauth, session, permit)
     })
 }
 
 // ---------------------------------------------------------------------------
-// /api/ws/groups/{id} — group heart rates (reauth on perm.changed + every 30s)
+// /api/ws/groups/{id} — group heart rates (reauth on perm.changed + every WS_REAUTH_INTERVAL_SECS, default 5 min)
 // ---------------------------------------------------------------------------
 
 pub async fn group_heart_rate_ws(
@@ -190,15 +301,14 @@ pub async fn group_heart_rate_ws(
     Path(group_id): Path<String>,
     State(state): State<Arc<WsState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
-    Extension(claims): Extension<Claims>,
+    Extension(session): Extension<AuthSession>,
 ) -> Result<Response, AppError> {
     ensure_active_member(&state.db, &group_id, &auth_user.id).await?;
     let Some(permit) = acquire_connection_slot(&state, &auth_user) else {
         return Ok(too_many_connections());
     };
-    let token_exp = claims.exp;
     Ok(ws.on_upgrade(move |socket| {
-        handle_group_ws(socket, state, auth_user, group_id, token_exp, permit)
+        handle_group_ws(socket, state, auth_user, group_id, session, permit)
     }))
 }
 
@@ -212,12 +322,18 @@ async fn handle_single_user_ws(
     endpoint: &'static str,
     target_user_id: String,
     reauth: Option<AuthenticatedUser>, // None = self, skip reauth
-    token_exp: i64,
+    session: AuthSession,
     // Held for the life of the socket; dropping it frees the slot.
     _permit: ConnectionPermit,
 ) {
     let mut conn = ConnectionMetrics::open(endpoint);
     let (mut sender, mut receiver) = socket.split();
+    let mut session = SessionWatch::new(&state, session);
+    if let Some((reason, frame)) = session.verify(&state).await {
+        conn.set_reason(reason);
+        send_close(&mut sender, frame).await;
+        return;
+    }
     // Subscribe before reading the snapshot so no update falls in between.
     let mut hr_sub = state.hr_hub.subscribe(&target_user_id);
     let mut perm_rx = reauth.as_ref().map(|_| state.perm_broadcast.subscribe());
@@ -252,19 +368,18 @@ async fn handle_single_user_ws(
         return;
     }
 
-    let (mut reauth_interval, mut self_heal_interval) = make_ws_intervals().await;
+    let WsIntervals {
+        mut session_check,
+        reauth: mut reauth_tick,
+        mut self_heal,
+    } = WsIntervals::new(&state).await;
     let mut keepalive = Keepalive::new();
 
-    // The upgrade authenticated this socket once; close it when that token
-    // would have expired so a long-lived connection cannot outlive its
-    // credential. The SPA refreshes and reconnects on 4401.
-    let token_deadline = tokio::time::sleep(time_until_expiry(token_exp, unix_now_secs()));
-    tokio::pin!(token_deadline);
-
     loop {
-        // Set by the two re-authorization branches; acted on below so the
-        // close handling lives in one place.
+        // Set by the re-check branches; acted on below so the close handling
+        // lives in one place.
         let mut recheck = false;
+        let mut check_session = false;
 
         tokio::select! {
             biased;
@@ -273,11 +388,15 @@ async fn handle_single_user_ws(
                 send_close(&mut sender, shutdown_close_frame()).await;
                 break;
             }
-            _ = &mut token_deadline => {
-                conn.set_reason(DisconnectReason::TokenExpired);
-                send_close(&mut sender, token_expired_close_frame()).await;
-                break;
-            }
+            cue = session.next_cue() => match cue {
+                SessionCue::Ended(reason) => {
+                    conn.set_reason(reason);
+                    send_close(&mut sender, session_ended_close_frame()).await;
+                    break;
+                }
+                SessionCue::Recheck => check_session = true,
+                SessionCue::Unrelated => {}
+            },
             // Read and Ping are separate arms so that the Ping write runs in
             // an arm body, which select! never cancels. Nested inside one
             // branch future, a Ping still pending when another arm became
@@ -322,10 +441,13 @@ async fn handle_single_user_ws(
                     Err(BroadcastStreamRecvError::Lagged(n)) => warn_lagged(n),
                 }
             }
-            _ = reauth_interval.tick() => {
-                recheck = reauth.is_some();
+            _ = session_check.tick() => {
+                check_session = true;
             }
-            _ = self_heal_interval.tick() => {
+            _ = reauth_tick.tick(), if reauth.is_some() => {
+                recheck = true;
+            }
+            _ = self_heal.tick() => {
                 let snap = match read_snapshot(&state, std::slice::from_ref(&target_user_id)).await {
                     Ok(snap) => snap,
                     Err(e) => {
@@ -362,6 +484,12 @@ async fn handle_single_user_ws(
                     }
                 }
             }
+        }
+
+        if check_session && let Some((reason, frame)) = session.verify(&state).await {
+            conn.set_reason(reason);
+            send_close(&mut sender, frame).await;
+            break;
         }
 
         if recheck && let Some(ref auth_user) = reauth {
@@ -439,12 +567,18 @@ async fn handle_group_ws(
     state: Arc<WsState>,
     auth_user: AuthenticatedUser,
     group_id: String,
-    token_exp: i64,
+    session: AuthSession,
     // Held for the life of the socket; dropping it frees the slot.
     _permit: ConnectionPermit,
 ) {
     let mut conn = ConnectionMetrics::open("groups");
     let (mut sender, mut receiver) = socket.split();
+    let mut session = SessionWatch::new(&state, session);
+    if let Some((reason, frame)) = session.verify(&state).await {
+        conn.set_reason(reason);
+        send_close(&mut sender, frame).await;
+        return;
+    }
     // Before the membership read, so no permission change can slip between
     // the read and the subscription.
     let mut perm_rx = Some(state.perm_broadcast.subscribe());
@@ -488,17 +622,16 @@ async fn handle_group_ws(
         return;
     }
 
-    let (mut reauth_interval, mut self_heal_interval) = make_ws_intervals().await;
+    let WsIntervals {
+        mut session_check,
+        reauth: mut reauth_tick,
+        mut self_heal,
+    } = WsIntervals::new(&state).await;
     let mut keepalive = Keepalive::new();
-
-    // The upgrade authenticated this socket once; close it when that token
-    // would have expired so a long-lived connection cannot outlive its
-    // credential. The SPA refreshes and reconnects on 4401.
-    let token_deadline = tokio::time::sleep(time_until_expiry(token_exp, unix_now_secs()));
-    tokio::pin!(token_deadline);
 
     loop {
         let mut resync = false;
+        let mut check_session = false;
 
         tokio::select! {
             biased;
@@ -507,11 +640,15 @@ async fn handle_group_ws(
                 send_close(&mut sender, shutdown_close_frame()).await;
                 break;
             }
-            _ = &mut token_deadline => {
-                conn.set_reason(DisconnectReason::TokenExpired);
-                send_close(&mut sender, token_expired_close_frame()).await;
-                break;
-            }
+            cue = session.next_cue() => match cue {
+                SessionCue::Ended(reason) => {
+                    conn.set_reason(reason);
+                    send_close(&mut sender, session_ended_close_frame()).await;
+                    break;
+                }
+                SessionCue::Recheck => check_session = true,
+                SessionCue::Unrelated => {}
+            },
             // Read and Ping are separate arms so that the Ping write runs in
             // an arm body, which select! never cancels. Nested inside one
             // branch future, a Ping still pending when another arm became
@@ -551,10 +688,13 @@ async fn handle_group_ws(
                     Err(BroadcastStreamRecvError::Lagged(n)) => warn_lagged(n),
                 }
             }
-            _ = reauth_interval.tick() => {
+            _ = session_check.tick() => {
+                check_session = true;
+            }
+            _ = reauth_tick.tick() => {
                 resync = true;
             }
-            _ = self_heal_interval.tick() => {
+            _ = self_heal.tick() => {
                 let user_ids: Vec<String> = members.iter().cloned().collect();
                 let snap = match read_snapshot(&state, &user_ids).await {
                     Ok(snap) => snap,
@@ -592,6 +732,12 @@ async fn handle_group_ws(
                         }
                 }
             }
+        }
+
+        if check_session && let Some((reason, frame)) = session.verify(&state).await {
+            conn.set_reason(reason);
+            send_close(&mut sender, frame).await;
+            break;
         }
 
         if resync {
@@ -747,12 +893,32 @@ fn may_blank(last_sent: Option<&HeartRateReceived>, now: i64) -> bool {
     last_sent.is_some_and(|last| latest_bpm_ttl_secs(now, last.recorded_at).is_none())
 }
 
-async fn make_ws_intervals() -> (Interval, Interval) {
-    let mut reauth = interval(REAUTH_INTERVAL);
-    reauth.tick().await;
-    let mut self_heal = interval(SELF_HEAL_INTERVAL);
-    self_heal.tick().await;
-    (reauth, self_heal)
+/// The periodic work of one socket. Every interval starts one period from
+/// now (the first, immediate tick is consumed here).
+struct WsIntervals {
+    /// Session still valid in Redis ([`crate::RECHECK_INTERVAL`]).
+    session_check: Interval,
+    /// Permission still granted in Postgres ([`crate::DEFAULT_REAUTH_INTERVAL`]).
+    /// Only polled by sockets that watch someone else.
+    reauth: Interval,
+    /// Latest values re-read from Redis.
+    self_heal: Interval,
+}
+
+impl WsIntervals {
+    async fn new(state: &WsState) -> Self {
+        let mut session_check = interval(state.recheck_interval);
+        session_check.tick().await;
+        let mut reauth = interval(state.reauth_interval);
+        reauth.tick().await;
+        let mut self_heal = interval(SELF_HEAL_INTERVAL);
+        self_heal.tick().await;
+        Self {
+            session_check,
+            reauth,
+            self_heal,
+        }
+    }
 }
 
 /// Writes one frame, giving up after [`SEND_TIMEOUT`]. `Ok` only if the frame
@@ -986,18 +1152,26 @@ mod tests {
     }
 
     #[test]
-    fn token_expired_close_frame_uses_the_private_4401_code() {
-        // The SPA keys "refresh and reconnect" off this exact code, so it must
+    fn session_ended_close_frame_uses_the_private_4401_code() {
+        // The SPA keys "re-check the session" off this exact code, so it must
         // stay distinct from the 1001 shutdown close.
-        match token_expired_close_frame() {
+        match session_ended_close_frame() {
             Message::Close(Some(cf)) => {
-                assert_eq!(cf.code, CLOSE_TOKEN_EXPIRED);
+                assert_eq!(cf.code, CLOSE_SESSION_ENDED);
                 assert_eq!(cf.code, 4401);
-                assert_eq!(&*cf.reason, "access token expired");
+                assert_eq!(&*cf.reason, "session ended");
             }
             other => panic!("expected Close(Some(_)), got {other:?}"),
         }
-        assert_ne!(CLOSE_TOKEN_EXPIRED, close_code::AWAY);
+        assert_ne!(CLOSE_SESSION_ENDED, close_code::AWAY);
+    }
+
+    #[test]
+    fn an_unverifiable_session_closes_with_1013() {
+        match session_unverifiable_close_frame() {
+            Message::Close(Some(cf)) => assert_eq!(cf.code, 1013),
+            other => panic!("expected Close(Some(_)), got {other:?}"),
+        }
     }
 
     #[test]
@@ -1010,8 +1184,8 @@ mod tests {
             }
             other => panic!("expected Close(Some(_)), got {other:?}"),
         }
-        // Must not be mistaken for "refresh and reconnect".
-        assert_ne!(CLOSE_PERMISSION_REVOKED, CLOSE_TOKEN_EXPIRED);
+        // Must not be mistaken for "log in again".
+        assert_ne!(CLOSE_PERMISSION_REVOKED, CLOSE_SESSION_ENDED);
     }
 
     #[test]
@@ -1321,7 +1495,7 @@ mod tests {
     }
 
     #[test]
-    fn expiry_deadline_is_the_remaining_token_lifetime() {
+    fn expiry_deadline_is_the_remaining_session_lifetime() {
         let now = 1_800_000_000;
         assert_eq!(
             time_until_expiry(now + 1800, now),
@@ -1331,7 +1505,7 @@ mod tests {
     }
 
     #[test]
-    fn an_already_expired_token_closes_immediately() {
+    fn an_already_expired_session_closes_immediately() {
         // Must not wrap around into a very long wait.
         let now = 1_800_000_000;
         assert_eq!(time_until_expiry(now, now), Duration::ZERO);

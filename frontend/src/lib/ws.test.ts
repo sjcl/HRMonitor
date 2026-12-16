@@ -2,17 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import {
   CLOSE_PERMISSION_REVOKED,
-  CLOSE_TOKEN_EXPIRED,
+  CLOSE_SESSION_ENDED,
+  CLOSE_TRY_AGAIN_LATER,
   closeAction,
   jitterDelay,
   useUserHeartRateWs,
 } from "./ws";
-import { __resetRefreshStateForTests } from "./http";
+import { __resetHttpStateForTests } from "./http";
 
 /**
  * Mostly pins the contract the hook and the gateway share: the close codes and
- * the pre-connect freshness check. The "close handling" block also mounts the
- * hook, because "stop reconnecting on 4403" is only observable through it.
+ * the pre-connect session check. The "close handling" block also mounts the
+ * hook, because "stop reconnecting on 4403" and "go to login after 4401" are
+ * only observable through it.
  */
 
 class FakeWebSocket {
@@ -33,7 +35,7 @@ class FakeWebSocket {
 }
 
 beforeEach(() => {
-  __resetRefreshStateForTests();
+  __resetHttpStateForTests();
   FakeWebSocket.instances = [];
 });
 
@@ -42,90 +44,155 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("WebSocket auth contract", () => {
-  it("uses the same 4401 close code the gateway sends", () => {
-    // ws-gateway emits this on token expiry; if the two ever disagree the
-    // client would back off instead of refreshing, and the socket would stay
-    // dead until the next manual reload.
-    expect(CLOSE_TOKEN_EXPIRED).toBe(4401);
-  });
+let assign: ReturnType<typeof vi.fn>;
 
-  it("is distinct from the 1001 shutdown close", () => {
-    expect(CLOSE_TOKEN_EXPIRED).not.toBe(1001);
-  });
-
-  it("sits in the private 4000-4999 range", () => {
-    expect(CLOSE_TOKEN_EXPIRED).toBeGreaterThanOrEqual(4000);
-    expect(CLOSE_TOKEN_EXPIRED).toBeLessThanOrEqual(4999);
+beforeEach(() => {
+  assign = vi.fn();
+  Object.defineProperty(window, "location", {
+    configurable: true,
+    value: {
+      assign,
+      pathname: "/users/user-1",
+      search: "",
+      host: "localhost:3000",
+      protocol: "http:",
+      href: "http://localhost:3000/users/user-1",
+    },
   });
 });
 
-describe("pre-connect freshness check", () => {
-  it("refreshes before connecting when the token has expired", async () => {
-    // A rejected WebSocket upgrade gives the browser no status and no body, so
-    // an expired token has to be detected over HTTP first.
-    const calls: string[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockImplementation((url: string) => {
-        calls.push(url);
-        if (url === "/api/auth/session") {
-          return Promise.resolve({ ok: false, status: 401, json: async () => ({}) });
-        }
-        return Promise.resolve({ ok: true, status: 204, json: async () => ({}) });
-      }),
-    );
+/** `fetch` stub answering `/api/auth/session` with `status`. */
+function sessionAnswers(...statuses: number[]) {
+  const fetchMock = vi.fn();
+  for (const status of statuses) {
+    fetchMock.mockResolvedValueOnce({
+      ok: status === 200,
+      status,
+      json: async () => ({ authenticated: status === 200, expires_at: 0 }),
+    });
+  }
+  // Anything after the listed answers: still signed in.
+  fetchMock.mockResolvedValue({
+    ok: true,
+    status: 200,
+    json: async () => ({ authenticated: true, expires_at: 0 }),
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
+}
 
-    const { ensureFreshToken } = await import("./http");
-    await expect(ensureFreshToken()).resolves.toEqual({ status: "refreshed" });
-
-    expect(calls).toEqual(["/api/auth/session", "/api/auth/refresh"]);
+describe("WebSocket auth contract", () => {
+  it("uses the same close codes the gateway sends", () => {
+    // ws-gateway emits 4401 when the session ends, 4403 when the view is no
+    // longer allowed and 1013 when it cannot verify the session. If the two
+    // ever disagree the client would misread one for another.
+    expect(CLOSE_SESSION_ENDED).toBe(4401);
+    expect(CLOSE_PERMISSION_REVOKED).toBe(4403);
+    expect(CLOSE_TRY_AGAIN_LATER).toBe(1013);
   });
 
-  it("does not refresh when the token is still good", async () => {
-    const expires = Math.floor(Date.now() / 1000) + 900;
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ authenticated: true, expires_at: expires }),
-    });
-    vi.stubGlobal("fetch", fetchMock);
+  it("keeps the session code distinct from shutdown and in the private range", () => {
+    expect(CLOSE_SESSION_ENDED).not.toBe(1001);
+    expect(CLOSE_SESSION_ENDED).toBeGreaterThanOrEqual(4000);
+    expect(CLOSE_SESSION_ENDED).toBeLessThanOrEqual(4999);
+  });
+});
 
-    const { ensureFreshToken } = await import("./http");
-    await ensureFreshToken();
-
+describe("pre-connect session check", () => {
+  it("goes to login instead of connecting when the session is gone", async () => {
+    // A rejected WebSocket upgrade gives the browser no status and no body, so
+    // an ended session has to be detected over HTTP first.
+    const fetchMock = sessionAnswers(401);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const { unmount } = renderHook(() => useUserHeartRateWs("user-1"));
+    await vi.waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+    expect(FakeWebSocket.instances).toHaveLength(0);
     expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/auth/session"]);
+    unmount();
+  });
+
+  it("backs off without logging out while the session store is down", async () => {
+    const fetchMock = sessionAnswers(503);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.useFakeTimers();
+    try {
+      const { result, unmount } = renderHook(() => useUserHeartRateWs("user-1"));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(FakeWebSocket.instances).toHaveLength(0);
+      expect(result.current.status).toBe("reconnecting");
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      expect(assign).not.toHaveBeenCalled();
+      expect(fetchMock.mock.calls.every((c) => c[0] === "/api/auth/session")).toBe(true);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never requests the removed refresh endpoint", async () => {
+    const fetchMock = sessionAnswers(200);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const { unmount } = renderHook(() => useUserHeartRateWs("user-1"));
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/auth/session"]);
+    unmount();
   });
 });
 
 describe("close handling", () => {
-  it("uses the same 4403 close code the gateway sends", () => {
-    expect(CLOSE_PERMISSION_REVOKED).toBe(4403);
-    expect(CLOSE_PERMISSION_REVOKED).not.toBe(CLOSE_TOKEN_EXPIRED);
-  });
-
-  it("stops on 4403, reconnects at once on 4401, backs off otherwise", () => {
+  it("stops on 4403 and otherwise reconnects through a session check", () => {
     expect(closeAction(4403)).toBe("stop");
-    expect(closeAction(4401)).toBe("reconnect-now");
+    expect(closeAction(4401)).toBe("reconnect");
+    expect(closeAction(1013)).toBe("reconnect");
     expect(closeAction(1001)).toBe("reconnect");
     expect(closeAction(1006)).toBe("reconnect");
   });
 
-  async function openSocket(onRevoked?: () => void) {
-    const expires = Math.floor(Date.now() / 1000) + 900;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => ({ authenticated: true, expires_at: expires }),
-      }),
-    );
+  async function openSocket(onRevoked?: () => void, ...sessionStatuses: number[]) {
+    const fetchMock = sessionAnswers(200, ...sessionStatuses);
     vi.stubGlobal("WebSocket", FakeWebSocket);
     const hook = renderHook(() => useUserHeartRateWs("user-1", { onRevoked }));
     await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
-    return hook;
+    act(() => FakeWebSocket.instances[0].onopen?.());
+    return { ...hook, fetchMock };
   }
+
+  it("goes to login after 4401 once the session check confirms it ended", async () => {
+    // Logged out on another device: the gateway closes with 4401, the next
+    // session check answers 401, and the hook stops instead of looping.
+    const { unmount, fetchMock } = await openSocket(undefined, 401);
+    vi.useFakeTimers();
+    try {
+      FakeWebSocket.instances[0].onclose?.({ code: CLOSE_SESSION_ENDED });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(assign).toHaveBeenCalledTimes(1);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      // One check before the first socket, one after the 4401. No more.
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      unmount();
+    }
+  });
+
+  it("backs off (does not spin) when the gateway keeps closing with 1013", async () => {
+    const { unmount } = await openSocket();
+    vi.useFakeTimers();
+    try {
+      for (let i = 0; i < 5; i++) {
+        const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+        ws.onclose?.({ code: CLOSE_TRY_AGAIN_LATER });
+        await vi.advanceTimersByTimeAsync(30_000);
+      }
+      // One reconnect per close, each after a growing delay; never a burst.
+      expect(FakeWebSocket.instances.length).toBe(6);
+      expect(assign).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      unmount();
+    }
+  });
 
   it("does not reconnect after 4403, and reports it once", async () => {
     const onRevoked = vi.fn();
@@ -158,15 +225,7 @@ describe("close handling", () => {
 
 describe("connection status", () => {
   it("goes connecting → connected → reconnecting → connected", async () => {
-    const expires = Math.floor(Date.now() / 1000) + 900;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => ({ authenticated: true, expires_at: expires }),
-      }),
-    );
+    sessionAnswers();
     vi.stubGlobal("WebSocket", FakeWebSocket);
 
     const { result, unmount } = renderHook(() => useUserHeartRateWs("user-1"));
