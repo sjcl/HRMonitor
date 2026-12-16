@@ -47,8 +47,27 @@ jobs:
     env:
       REDIS_URL: redis://127.0.0.1:6379
       DATABASE_URL: postgres://hrmonitor:hrmonitor@127.0.0.1:5432/hrmonitor
+      NATS_URL: nats://127.0.0.1:4222
     steps:
       - uses: actions/checkout@v7
+      # The history-writer tests (history-writer/tests/jetstream.rs) need a real
+      # JetStream: WorkQueue retention, DiscardNew, Nats-Msg-Id dedup and
+      # redelivery are server behaviour. Service containers cannot take a
+      # command (`-js`), so it is started here. Same image as Compose. The
+      # tests fail rather than skip when CI is set but NATS_URL is not.
+      - name: start NATS with JetStream
+        working-directory: .
+        run: |
+          docker run -d --name nats -p 4222:4222 -p 8222:8222 \
+            nats:2.15.4-alpine -js -sd /data -m 8222
+          for i in $(seq 1 30); do
+            if curl -fsS 'http://127.0.0.1:8222/healthz?js-enabled-only=true' >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs nats
+          exit 1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -69,9 +88,14 @@ jobs:
       # must not be able to mint or revoke login sessions: the code that
       # writes sessions lives behind common/session-issue, which only the api
       # role enables.
+      # Each role must still build on its own (split deployments).
+      - name: single-role builds
+        run: |
+          for role in api ws ingest history-writer migrate; do
+            cargo check --locked -p hrmonitor --no-default-features --features "$role"
+          done
       - name: ws-only build has no session-issuing code
         run: |
-          cargo check --locked -p hrmonitor --no-default-features --features ws
           if cargo tree --locked -p hrmonitor --no-default-features --features ws -e features -i common \
               | grep -q 'common feature "session-issue"'; then
             echo "hrmonitor --features ws pulls in common/session-issue" >&2

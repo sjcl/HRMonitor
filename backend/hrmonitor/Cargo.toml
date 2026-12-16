@@ -14,10 +14,14 @@ edition = "2024"
 # `session-issue`, so no code that can create or revoke a session exists in it
 # (checked in CI).
 [features]
-default = ["api", "ws", "ingest", "migrate"]
+default = ["api", "ws", "ingest", "history-writer", "migrate"]
 api = ["dep:api-backend", "dep:rustls"]
 ws = ["dep:ws-gateway", "dep:rustls"]
 ingest = ["dep:pulsoid-ingest", "dep:rustls"]
+# JetStream → TimescaleDB history consumer, and the `history-dlq` tool. No
+# TLS of its own (NATS and Postgres are reached in plain text on the Docker
+# network), so no rustls provider is needed for it alone.
+history-writer = ["dep:history-writer"]
 migrate = ["dep:migration"]
 
 [dependencies]
@@ -25,6 +29,7 @@ common = { path = "../common", features = ["signal", "telemetry"] }
 api-backend = { path = "../api-backend", optional = true }
 ws-gateway = { path = "../ws-gateway", optional = true }
 pulsoid-ingest = { path = "../pulsoid-ingest", optional = true }
+history-writer = { path = "../history-writer", optional = true }
 migration = { path = "../migration", optional = true }
 # Only to install the process-wide crypto provider (see `install_crypto_provider`).
 # aws-lc-rs rather than ring: rustls deprecated its ring provider for lacking

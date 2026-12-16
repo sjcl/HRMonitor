@@ -2,6 +2,7 @@
 members = [
     "api-backend",
     "common",
+    "history-writer",
     "hrmonitor",
     "migration",
     "pulsoid-ingest",

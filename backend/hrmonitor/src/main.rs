@@ -1,10 +1,11 @@
 //! `hrmonitor`: the single binary for every backend role.
 //!
 //! The role crates (`api-backend`, `ws-gateway`, `pulsoid-ingest`,
-//! `migration`) stay separate libraries, so their module boundaries are
+//! `history-writer`, `migration`) stay separate libraries, so their module boundaries are
 //! unchanged; this binary only picks which of them to start. Roles talk to
 //! each other over NATS exactly as they do when deployed apart, so
-//! `hrmonitor all` behaves like `api` + `ws` + `ingest` in three processes.
+//! `hrmonitor all` behaves like `api` + `ws` + `ingest` + `history-writer` in
+//! four processes.
 //!
 //! Process-wide concerns live here and only here: log initialisation, the
 //! Prometheus recorder, the internal `:9090` admin listener (`/metrics`,
@@ -21,13 +22,16 @@ const USAGE: &str = "\
 usage: hrmonitor <command>
 
 Long-running roles (each also serves /metrics and /healthz on :9090):
-  all                     api + ws + ingest in one process
+  all                     api + ws + ingest + history-writer in one process
   api                     HTTP API and token-authenticated ingest (:3001)
   ws                      WebSocket fan-out (:3002); validates sessions, never issues them
-  ingest                  Pulsoid WebSocket workers, token refresher, batch writer
+  ingest                  Pulsoid WebSocket workers, token refresher, history publisher (JetStream)
+  history-writer          JetStream history consumer -> TimescaleDB (any number of instances)
 
 One-shot commands:
   migrate                 apply database migrations and exit
+  history-dlq list [N]    show history dead letters
+  history-dlq replay SEQ  re-inject row dead letters into the history stream
 ";
 
 /// A long-running role. Several can share one process (`all`).
@@ -36,6 +40,7 @@ enum Role {
     Api,
     Ws,
     Ingest,
+    HistoryWriter,
 }
 
 impl Role {
@@ -44,6 +49,7 @@ impl Role {
             Role::Api => "api",
             Role::Ws => "ws",
             Role::Ingest => "ingest",
+            Role::HistoryWriter => "history-writer",
         }
     }
 
@@ -53,6 +59,7 @@ impl Role {
             Role::Api => cfg!(feature = "api"),
             Role::Ws => cfg!(feature = "ws"),
             Role::Ingest => cfg!(feature = "ingest"),
+            Role::HistoryWriter => cfg!(feature = "history-writer"),
         }
     }
 
@@ -62,6 +69,7 @@ impl Role {
             Role::Api => "api_backend",
             Role::Ws => "ws_gateway",
             Role::Ingest => "pulsoid_ingest",
+            Role::HistoryWriter => "history_writer",
         }
     }
 
@@ -72,11 +80,21 @@ impl Role {
     /// A build with no long-running role at all (only `migrate`) never calls
     /// this, and every arm is compiled out.
     #[cfg_attr(
-        not(any(feature = "api", feature = "ws", feature = "ingest")),
+        not(any(
+            feature = "api",
+            feature = "ws",
+            feature = "ingest",
+            feature = "history-writer"
+        )),
         allow(unused_variables)
     )]
     fn start(self, shutdown: CancellationToken) -> JoinHandle<()> {
-        #[cfg(any(feature = "api", feature = "ws", feature = "ingest"))]
+        #[cfg(any(
+            feature = "api",
+            feature = "ws",
+            feature = "ingest",
+            feature = "history-writer"
+        ))]
         use common::signal::spawn_critical_task as critical;
         match self {
             #[cfg(feature = "api")]
@@ -93,16 +111,26 @@ impl Role {
                 Some(shutdown.clone()),
                 pulsoid_ingest::run(shutdown),
             ),
+            #[cfg(feature = "history-writer")]
+            Role::HistoryWriter => critical(
+                "history-writer role",
+                Some(shutdown.clone()),
+                history_writer::run(shutdown),
+            ),
             #[allow(unreachable_patterns)]
             _ => unreachable!("{self:?} is not compiled in; checked by compiled_in()"),
         }
     }
 }
 
+/// What `hrmonitor all` runs.
+const ALL_ROLES: [Role; 4] = [Role::Api, Role::Ws, Role::Ingest, Role::HistoryWriter];
+
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Serve(Vec<Role>),
     Migrate,
+    HistoryDlq(Vec<String>),
     Help,
 }
 
@@ -111,10 +139,13 @@ enum Command {
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let rest = args.get(1..).unwrap_or_default();
     let command = match args.first().map(String::as_str) {
-        Some("all") => Command::Serve(vec![Role::Api, Role::Ws, Role::Ingest]),
+        // Takes its own sub-arguments.
+        Some("history-dlq") => return Ok(Command::HistoryDlq(rest.to_vec())),
+        Some("all") => Command::Serve(ALL_ROLES.to_vec()),
         Some("api") => Command::Serve(vec![Role::Api]),
         Some("ws") => Command::Serve(vec![Role::Ws]),
         Some("ingest") => Command::Serve(vec![Role::Ingest]),
+        Some("history-writer") => Command::Serve(vec![Role::HistoryWriter]),
         Some("migrate") => Command::Migrate,
         Some("help" | "-h" | "--help") => Command::Help,
         Some(other) => return Err(format!("unknown command {other:?}")),
@@ -163,6 +194,17 @@ async fn main() -> ExitCode {
             }
             #[cfg(not(feature = "migrate"))]
             not_compiled_in("migrate", "migrate")
+        }
+        Command::HistoryDlq(args) => {
+            #[cfg(feature = "history-writer")]
+            {
+                ExitCode::from(history_writer::admin::main(&args).await)
+            }
+            #[cfg(not(feature = "history-writer"))]
+            {
+                let _ = args;
+                not_compiled_in("history-dlq", "history-writer")
+            }
         }
     }
 }
@@ -276,7 +318,20 @@ mod tests {
     fn modes_map_to_roles() {
         assert_eq!(
             parse(&["all"]),
-            Ok(Command::Serve(vec![Role::Api, Role::Ws, Role::Ingest]))
+            Ok(Command::Serve(vec![
+                Role::Api,
+                Role::Ws,
+                Role::Ingest,
+                Role::HistoryWriter
+            ]))
+        );
+        assert_eq!(
+            parse(&["history-writer"]),
+            Ok(Command::Serve(vec![Role::HistoryWriter]))
+        );
+        assert_eq!(
+            parse(&["history-dlq", "replay", "3"]),
+            Ok(Command::HistoryDlq(vec!["replay".into(), "3".into()]))
         );
         assert_eq!(parse(&["api"]), Ok(Command::Serve(vec![Role::Api])));
         assert_eq!(parse(&["ws"]), Ok(Command::Serve(vec![Role::Ws])));
@@ -302,8 +357,8 @@ mod tests {
             "hrmonitor=info,ws_gateway=info"
         );
         assert_eq!(
-            default_log_filter(&[Role::Api, Role::Ws, Role::Ingest]),
-            "hrmonitor=info,api_backend=info,ws_gateway=info,pulsoid_ingest=info"
+            default_log_filter(&ALL_ROLES),
+            "hrmonitor=info,api_backend=info,ws_gateway=info,pulsoid_ingest=info,history_writer=info"
         );
     }
 }

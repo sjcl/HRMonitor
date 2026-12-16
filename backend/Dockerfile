@@ -1,6 +1,6 @@
 # One image for every backend role. The role is picked by the command:
 #
-#   hrmonitor all | api | ws | ingest | migrate
+#   hrmonitor all | api | ws | ingest | history-writer | migrate
 #
 # Every workspace member is a real crate here, so there are no stub sources to
 # fake the workspace graph, and one `cargo build` produces the only binary.
@@ -16,6 +16,8 @@ COPY ws-gateway/Cargo.toml ws-gateway/Cargo.toml
 COPY ws-gateway/src ws-gateway/src
 COPY pulsoid-ingest/Cargo.toml pulsoid-ingest/Cargo.toml
 COPY pulsoid-ingest/src pulsoid-ingest/src
+COPY history-writer/Cargo.toml history-writer/Cargo.toml
+COPY history-writer/src history-writer/src
 COPY migration/Cargo.toml migration/Cargo.toml
 COPY migration/src migration/src
 # Embedded at compile time by `sqlx::migrate!`.

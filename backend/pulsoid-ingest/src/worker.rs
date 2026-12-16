@@ -15,7 +15,7 @@ use common::pulsoid_state::ConnectionState;
 use common::time::{ReceiveClock, micros_to_secs, unix_now_micros, unix_now_secs};
 use common::token_encryption::TokenEncryption;
 
-use crate::batch_writer::BatchSender;
+use crate::history_publisher::HistorySender;
 use crate::models::{PulsoidConnectionRow, PulsoidMessage, SOURCE_OAUTH};
 
 const PULSOID_WS_URL: &str = "wss://dev.pulsoid.net/api/v1/data/real_time";
@@ -57,7 +57,7 @@ pub async fn run_worker(
     db: PgPool,
     nats: async_nats::Client,
     redis: redis::aio::ConnectionManager,
-    batch: BatchSender,
+    history: HistorySender,
     encryption: Arc<TokenEncryption>,
     user_id: String,
     revision: i32,
@@ -251,7 +251,7 @@ pub async fn run_worker(
                 let mut handler = IngestTextHandler {
                     nats: nats.clone(),
                     redis: redis.clone(),
-                    batch: batch.clone(),
+                    history: history.clone(),
                     user_id: user_id.clone(),
                     clock,
                 };
@@ -418,7 +418,7 @@ trait TextHandler {
 struct IngestTextHandler {
     nats: async_nats::Client,
     redis: redis::aio::ConnectionManager,
-    batch: BatchSender,
+    history: HistorySender,
     user_id: String,
     clock: ReceiveClock,
 }
@@ -428,7 +428,7 @@ impl TextHandler for IngestTextHandler {
         if let Err(e) = handle_message(
             &self.nats,
             &mut self.redis,
-            &self.batch,
+            &self.history,
             &self.user_id,
             &mut self.clock,
             &text,
@@ -589,7 +589,7 @@ async fn persist_terminal_error_best_effort(
 ///    validated, from the worker's [`ReceiveClock`] (microseconds, strictly
 ///    increasing per user). It is the row's version in history and is never
 ///    regenerated downstream; the live path uses its whole seconds.
-/// 1. **History** — queued for the shared [`BatchSender`] with a non-blocking
+/// 1. **History** — queued for the shared [`HistorySender`] (→ JetStream) with a non-blocking
 ///    `try_send`, *before* the live path, so a slow Redis cannot delay it.
 ///    Queued whatever the live path does: Redis being down does not make the
 ///    measurement any less real.
@@ -604,7 +604,7 @@ async fn persist_terminal_error_best_effort(
 async fn handle_message(
     nats: &async_nats::Client,
     redis: &mut redis::aio::ConnectionManager,
-    batch: &BatchSender,
+    history: &HistorySender,
     user_id: &str,
     clock: &mut ReceiveClock,
     text: &str,
@@ -614,7 +614,7 @@ async fn handle_message(
     let received_at_us = clock.tick_at(now_us);
     metrics::counter!("pulsoid_samples_received_total").increment(1);
 
-    batch.enqueue(HistoryRow {
+    history.enqueue(HistoryRow {
         user_id: user_id.to_owned(),
         recorded_at: sample.recorded_at,
         received_at_us,

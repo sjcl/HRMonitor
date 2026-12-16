@@ -6,7 +6,7 @@ use tokio::task::JoinHandle;
 
 use common::token_encryption::TokenEncryption;
 
-use crate::batch_writer::BatchSender;
+use crate::history_publisher::HistorySender;
 use crate::shard::{ShardConfig, in_shard};
 use crate::worker::run_worker;
 
@@ -63,7 +63,7 @@ pub struct WorkerManager {
     db: PgPool,
     nats: async_nats::Client,
     redis: redis::aio::ConnectionManager,
-    batch: BatchSender,
+    history: HistorySender,
     encryption: Arc<TokenEncryption>,
     shard: ShardConfig,
     state: Mutex<HashMap<String, WorkerState>>,
@@ -74,7 +74,7 @@ impl WorkerManager {
         db: PgPool,
         nats: async_nats::Client,
         redis: redis::aio::ConnectionManager,
-        batch: BatchSender,
+        history: HistorySender,
         encryption: Arc<TokenEncryption>,
         shard: ShardConfig,
     ) -> Arc<Self> {
@@ -82,7 +82,7 @@ impl WorkerManager {
             db,
             nats,
             redis,
-            batch,
+            history,
             encryption,
             shard,
             state: Mutex::new(HashMap::new()),
@@ -302,9 +302,9 @@ impl WorkerManager {
         let redis = self.redis.clone();
         let encryption = self.encryption.clone();
         let uid = user_id.to_string();
-        let batch = self.batch.clone();
+        let history = self.history.clone();
         let handle = tokio::spawn(run_worker(
-            db, nats, redis, batch, encryption, uid, revision,
+            db, nats, redis, history, encryption, uid, revision,
         ));
         WorkerState { handle, revision }
     }
