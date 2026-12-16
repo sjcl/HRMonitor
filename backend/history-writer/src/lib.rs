@@ -86,6 +86,7 @@ pub async fn run_with<S: store::RowStore>(
     config: WriterConfig,
     shutdown: CancellationToken,
 ) {
+    register_zero_series();
     let Some(consumer) = setup(&js, &names, &settings, &shutdown).await else {
         return;
     };
@@ -152,4 +153,20 @@ async fn try_setup(
     report_mismatches("consumer", &names.consumer, &mismatches);
     tracing::info!(stream = %names.stream, consumer = %names.consumer, "History consumer ready");
     Ok(consumer)
+}
+
+/// Export the alerting series at 0 before anything happens, so a rule like
+/// `pulsoid_history_writer_halted == 1` or `increase(..._dlq_published_total[5m]) > 0`
+/// sees 0 (healthy) instead of "no data".
+fn register_zero_series() {
+    metrics::gauge!("pulsoid_history_writer_halted").set(0.0);
+    metrics::gauge!("pulsoid_history_writer_backoff_seconds").set(0.0);
+    for class in ["transient", "invalid_row", "systemic"] {
+        metrics::counter!("pulsoid_history_flush_errors_total", "class" => class).increment(0);
+    }
+    for class in ["invalid_row", "invalid_message"] {
+        metrics::counter!("pulsoid_history_dlq_published_total", "class" => class).increment(0);
+    }
+    metrics::counter!("pulsoid_history_aggregate_refresh_total", "result" => "error").increment(0);
+    metrics::counter!("pulsoid_history_redelivered_total").increment(0);
 }

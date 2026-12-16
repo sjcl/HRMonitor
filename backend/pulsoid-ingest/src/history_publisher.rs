@@ -258,6 +258,14 @@ pub struct HistoryPublisher {
 impl HistoryPublisher {
     pub fn spawn<S: HistorySink>(sink: S, config: PublisherConfig) -> (Self, HistorySender) {
         assert!(config.capacity > 0 && config.max_rows > 0 && config.max_inflight > 0);
+        // Export the series before the first row: an alert on
+        // `increase(pulsoid_history_rows_lost_total[5m])` or on the depth must
+        // see 0, not "no data", while everything is healthy.
+        metrics::gauge!("pulsoid_history_queue_depth").set(0.0);
+        metrics::gauge!("pulsoid_history_publish_inflight").set(0.0);
+        for reason in ["queue_full", "queue_closed", "too_large", "shutdown"] {
+            metrics::counter!("pulsoid_history_rows_lost_total", "reason" => reason).increment(0);
+        }
         let (tx, rx) = mpsc::channel(config.capacity);
         let depth = Arc::new(Depth::default());
         let dropping = Arc::new(AtomicBool::new(false));

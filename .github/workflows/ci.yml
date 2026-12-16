@@ -164,6 +164,17 @@ jobs:
               exit 1
             fi
           done
+      - name: assert NATS keeps JetStream history on a volume
+        run: |
+          # Pulsoid history waits in JetStream while the database is down. Without
+          # -js / the config, publishes fail; without a volume, a container
+          # re-create silently deletes everything not yet written to the DB.
+          cfg=$(docker compose -f docker-compose.yml config --format json)
+          echo "$cfg" | jq -e '.services.nats.command | join(" ") | test("--config /etc/nats/hrmonitor.conf")' >/dev/null \
+            || { echo "nats must start with nats/nats.conf (JetStream)" >&2; exit 1; }
+          echo "$cfg" | jq -e '[.services.nats.volumes[] | select(.target == "/data" and .type == "volume")] | length == 1' >/dev/null \
+            || { echo "nats /data (JetStream store) must be a named volume" >&2; exit 1; }
+          grep -Eq '^\s*jetstream\s*\{' nats/nats.conf || { echo "nats/nats.conf must enable jetstream" >&2; exit 1; }
       - name: assert the token refresher is not a separate service
         run: |
           # pulsoid-refresher was merged into pulsoid-ingest. A leftover

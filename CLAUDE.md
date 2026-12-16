@@ -290,6 +290,7 @@ docker compose up --build
 - [x] Frontend: Next.js → Vite SPA 移行 (本番から Node.js を排除)
 - [x] Ingest: 書き込みパイプラインを `common::ingest` に共通化 + 自前クライアント API (`ingest_tokens`, `/settings` で発行・失効)
 - [x] 可観測性: 構造化ログ (`LOG_FORMAT`)、リクエスト ID、`:9090/metrics`、pulsoid-ingest の Healthcheck
+- [x] 履歴保存: BatchWriter → JetStream 永続キュー + history-writer ロール (DLQ、48h 集約窓、36h キャッシュ境界、検証結果は docs/history-jetstream-validation.md)
 - [ ] Cloudflare Access: `/api/ingest/*` 用ルール (Bypass + WAF、または Service Token) — ダッシュボードで設定 (docs/architecture.md)
 - [ ] README.md 更新
 - [ ] E2E テスト (実際の Pulsoid トークンで動作確認)
