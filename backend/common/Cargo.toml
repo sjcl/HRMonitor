@@ -22,6 +22,7 @@ sha2 = { version = "0.11.0", optional = true }
 hex = { version = "0.4.3", optional = true }
 url = { version = "2.5.8", optional = true }
 async-nats = { version = "0.53.0", optional = true }
+uuid = { version = "1.23.0", features = ["v4", "serde"], optional = true }
 redis = { version = "1.5.0", features = [
     "tokio-comp",
     "aio",
@@ -42,6 +43,10 @@ redis-conn = ["dep:redis"]
 # Shared heart-rate write path (`ingest`): DB history, latest_bpm
 # compare-and-set, hr.received publish. Used by pulsoid-ingest and api-backend.
 ingest = ["redis-conn", "dep:async-nats", "dep:tokio", "dep:metrics"]
+# Durable history path over NATS JetStream (`history`): stream / consumer /
+# DLQ definitions, the `hr.history.v1` message format and its validation.
+# Used by pulsoid-ingest (publisher) and history-writer (consumer).
+history = ["ingest", "dep:uuid"]
 # Log initialisation (`LOG_FORMAT=json|pretty`), the Prometheus recorder and
 # the internal-only `:9090` admin listener (`/metrics`, `/healthz`). Enabled by
 # every long-running service.

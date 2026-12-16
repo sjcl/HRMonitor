@@ -22,11 +22,12 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
                       │   api ロール  (api-backend)    :3001   │
                       │   ws ロール   (ws-gateway)     :3002   │
                       │   ingest ロール (pulsoid-ingest)       │──── Pulsoid WebSocket / OAuth
+                      │   history-writer ロール                │
                       │   :9090 /metrics /healthz (全ロール共通)│
                       └────────┬──────────────────────────────┘
                                ├── TimescaleDB
                                ├── Redis
-                               └── NATS (ロール間通信はプロセス内でも NATS 経由)
+                               └── NATS (ロール間通信はプロセス内でも NATS 経由。履歴は JetStream の永続キュー)
 ```
 
 ## サービス
@@ -38,7 +39,7 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
 | `migration` | `hrmonitor` と同じイメージで `hrmonitor migrate` を一度だけ実行 |
 | `timescaledb` | 心拍時系列 (hypertable) とユーザー / グループ |
 | `redis` | 最新心拍キャッシュ + ログインセッション (唯一の保存先、AOF 有効) |
-| `nats` | サービス間メッセージング (Core NATS、JetStream 不使用) |
+| `nats` | サービス間メッセージング (ライブは Core NATS)。心拍履歴の永続キューに JetStream (File storage、`nats-data` ボリューム、`nats/nats.conf`) |
 
 `nginx` 以外はすべて Docker 内部ネットワークのみ (`expose` のみで `ports` なし)。本番に Node.js プロセスは存在しない — SPA は nginx イメージのビルド段階で生成される。
 
@@ -49,15 +50,18 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
 
 | コマンド | ロール crate | 内容 | ポート |
 |---|---|---|---|
-| `hrmonitor all` | 下 3 つ | api + ws + ingest を 1 プロセスで並列起動 | 3001, 3002, 9090 |
+| `hrmonitor all` | 下 4 つ | api + ws + ingest + history-writer を 1 プロセスで並列起動 | 3001, 3002, 9090 |
 | `hrmonitor api` | `api-backend` | REST API、Discord OAuth、セッションの発行・失効、自前クライアント ingest | 3001, 9090 |
 | `hrmonitor ws` | `ws-gateway` | WebSocket 配信専用。セッションは検証のみ (発行・失効しない) | 3002, 9090 |
-| `hrmonitor ingest` | `pulsoid-ingest` | Pulsoid WS ワーカー + トークンリフレッシャー + BatchWriter | 9090 |
+| `hrmonitor ingest` | `pulsoid-ingest` | Pulsoid WS ワーカー + トークンリフレッシャー + HistoryPublisher (履歴を JetStream へ) | 9090 |
+| `hrmonitor history-writer` | `history-writer` | JetStream `HR_HISTORY` を消費して TimescaleDB に保存 (複数起動可) | 9090 |
+| `hrmonitor history-dlq list\|replay` | `history-writer` | DLQ の確認・再投入 (管理コマンド、すぐ終了) | — |
 | `hrmonitor migrate` | `migration` | マイグレーションを適用して終了 | — |
 
 - **プロセス共通の初期化は `hrmonitor` だけが行う**: ログ初期化、Prometheus recorder、`:9090` 管理リスナー、
   SIGTERM/SIGINT の受信。各ロールは `run(shutdown: CancellationToken)` を公開し、トークンが cancel されたら
   自分のドレインを終えて return する。`all` でも管理リスナーとトークンはプロセスに 1 つだけ。
+  `all` は ingest と history-writer を同じプロセスで動かすが、両者の間は JetStream なので分割しても同じ経路になる。
 - **ロール間は同一プロセスでも NATS 経由**。`all` と、`api` / `ws` / `ingest` を別コンテナで立てた構成は
   同じコードパスを通る。分割時は nginx の `API_UPSTREAM` / `WS_UPSTREAM` を向け直すだけで、nginx の設定ファイルは変えない
   (`nginx/templates/upstreams.conf.template` を公式イメージの envsubst が起動時に展開する)。
@@ -68,9 +72,10 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
 - **障害時**: ロールが起動時に panic した (環境変数の欠落など) 場合、またはトークン cancel 前に return した場合はプロセス全体を
   exit 1 で落とす (`spawn_critical_task`)。`all` が一部のロール欠けのまま動き続けることはない。
 - **DB プールはロールごとに独立**: api 5 (`API_DB_MAX_CONNECTIONS`)、ws 10 (`WS_DB_MAX_CONNECTIONS`)、
-  ingest 5 (`INGEST_DB_MAX_CONNECTIONS`) + リフレッシュ用 `2 × REFRESH_CONCURRENCY + 4`。`all` の既定合計は 44 本で、
+  ingest 5 (`INGEST_DB_MAX_CONNECTIONS`) + リフレッシュ用 `2 × REFRESH_CONCURRENCY + 4`、history-writer 3
+  (`HISTORY_WRITER_DB_MAX_CONNECTIONS`)。`all` の既定合計は 47 本で、
   PostgreSQL 既定の `max_connections` (100) に収まる。互いにプールを食い合わない。
-- **Cargo feature**: `hrmonitor` は `api` / `ws` / `ingest` / `migrate` の feature を持ち、既定は全部入り (Docker イメージもこれ)。
+- **Cargo feature**: `hrmonitor` は `api` / `ws` / `ingest` / `history-writer` / `migrate` の feature を持ち、既定は全部入り (Docker イメージもこれ)。
   `--no-default-features --features ws` でビルドすると `api-backend` がリンクされず `common` も `session-issue` 無しでコンパイルされるので、
   セッションを作成・失効させるコードがバイナリに存在しない (下記「feature の分離」)。CI がこれを検査する。
 
@@ -252,27 +257,23 @@ Pulsoid WS → pulsoid-ingest ワーカー ─(即時)→ Redis 更新 (latest_b
                                │              → NATS publish (hr.received.<user_id>)
                                │                     ↓
                                │                ws-gateway → ユーザー別 broadcast (HrHub) → その user を見ている WS クライアントのみ
-                               └─(try_send)→ BatchWriter (全ワーカー共有) ─(500 件 or 5 秒)→ TimescaleDB へ一括 INSERT
+                               └─(try_send)→ HistoryPublisher → JetStream HR_HISTORY → history-writer → TimescaleDB
 ```
 
-pulsoid-ingest はライブ経路と履歴の永続化を分離している (以前は 1 フレームごとに 1 トランザクションで、ユーザー数 × 1 Hz が
-5 接続のプールに流れていた):
+pulsoid-ingest はライブ経路と履歴の永続化を分離している:
 
 1. フレームをパース・検証した時点で、ワーカーの `ReceiveClock` から受信時刻 (`received_at_us`、マイクロ秒、ユーザーごとに狭義単調増加) を確定する。
    以後のリトライ・再配信で作り直さない (下記「履歴の到着順と冪等性」)。
-2. 履歴行は `BatchSender::enqueue` (`try_send`、容量 4096) で共有 `BatchWriter` に渡す。ライブ処理より**先に**投入するので、
-   Redis の遅延が履歴の投入を遅らせることはない。チャネルが満杯ならブロックせず捨てて
-   `pulsoid_batch_dropped_total` を加算し警告する (過負荷が続いても警告は 1 回、次のフラッシュ成功で再アーム)。
-   ワーカーの読み取りループや Ping/Pong は DB の速度に左右されない。Redis 失敗時も履歴は投入し、フレームのエラー扱いにもしない。
+2. 履歴行は `HistorySender::enqueue` (`try_send`、容量 `HISTORY_QUEUE_CAPACITY` = 4096) で共有の `HistoryPublisher` に渡す。
+   ライブ処理より**先に**投入するので、Redis の遅延が履歴の投入を遅らせることはない。チャネルが満杯ならブロックせず捨てて
+   `pulsoid_history_queue_dropped_total` / `pulsoid_history_rows_lost_total` を加算し警告する (警告は過負荷の開始時に 1 回)。
+   ワーカーの読み取りループや Ping/Pong は NATS や DB の速度に左右されない。Redis 失敗時も履歴は投入し、フレームのエラー扱いにもしない。
 3. 続けて `common::ingest::record_live` (latest_bpm CAS → `hr.received`) を実行する。
    WS 配信のレイテンシは従来どおり。Redis が失敗・200ms 以内に応答しなくてもライブ配信は止めない (下記「Redis 障害時」)。
-4. `BatchWriter` はバッファが 500 件に達するか、最古の行から 5 秒経つかの早い方で `insert_samples_multi`
-   (複数ユーザー混在の `UNNEST` 1 クエリ) を実行する。DB エラーは 200ms → 400ms のバックオフで最大 2 回リトライし、
-   それでも失敗したらそのバッチを破棄して `pulsoid_batch_flush_errors_total` を記録する (メモリを無制限に膨らませない)。
-5. 終了時は `shutdown_all()` (全ワーカー停止) → `flush_and_join()` (受付停止 → チャネルを drain → 残りをフラッシュ) の順なので、
-   終了直前の最大 5 秒分の履歴も失わない。
+4. `HistoryPublisher` が行をまとめて JetStream に publish し、`history-writer` が DB に保存する (下記「履歴保存 (JetStream)」)。
+   DB 障害中も履歴は JetStream に溜まり、復旧後に保存される。
 
-そのため `heart_rate_records` は最大 5 秒程度遅れて反映される (ライブ値と `latest_bpm` は即時)。
+平常時、`heart_rate_records` は 1〜2 秒程度遅れて反映される (ライブ値と `latest_bpm` は即時)。
 
 pulsoid-ingest の Pulsoid WS ワーカーは接続中、30 秒ごとに WebSocket Ping を送る。Text / Binary / Ping / Pong を 90 秒間ひとつも受信しなければ transport がサイレントに停止したとみなし、接続を捨てて既存の再接続経路 (状態を `pending` に戻してバックオフ後に再接続) へ合流する。これは terminal な `error` ではないので再認可は不要。Pong が返らないこと単独では切断しない — 心拍 Text が流れていれば接続は維持され、逆にセンサーが offline でも Pong が届く限り維持される。
 
@@ -383,6 +384,257 @@ ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒�
 
 ブラウザは失敗した WebSocket アップグレードのステータスや本文を読めないため、SPA は接続前に `GET /api/auth/session` でセッションを確認する (401 → ログイン画面、503 → バックオフ)。
 
+## 履歴保存 (JetStream)
+
+Pulsoid の心拍履歴は NATS JetStream の永続キューを経由して TimescaleDB に保存する。ライブ配信 (Redis CAS + Core NATS `hr.received`) と
+HTTP ingest の同期 DB 保存はこの経路を通らない。
+
+```
+Pulsoid WS → ワーカー ─┬─ ライブ経路 (従来どおり): latest_bpm CAS (best-effort) → Core NATS hr.received.<user_id> → ws-gateway
+                       └─ 履歴経路: try_send → 有界チャネル (4096 行) → HistoryPublisher (≤100 行 / 200ms、未 ACK ≤8)
+                                     → [履歴専用 NATS 接続] → JetStream HR_HISTORY (File, WorkQueue, DiscardNew)
+                                     → history-writer (共有 Durable Pull Consumer) → insert_samples_multi → TimescaleDB
+                                                                                   └─(恒久エラー)→ HR_HISTORY_DLQ
+HTTP ingest → TimescaleDB (同期、200 = 保存済み) → ライブ経路
+```
+
+### ライブ経路と履歴経路の独立性
+
+- ワーカーは履歴行を `try_send` するだけで、Publish ACK も DB も待たない。チャネル満杯時は行を捨てて
+  `pulsoid_history_queue_dropped_total` / `pulsoid_history_rows_lost_total{reason="queue_full"}` に数える (警告は過負荷の開始時に 1 回)。
+- 履歴行の投入はライブ処理 (Redis CAS) より**前**。Redis が遅くても履歴の投入は遅れない。Redis が落ちていても履歴は投入する。
+- 履歴は**別の NATS 接続** (`common::history::connect_dedicated`、接続名 `hrmonitor-ingest-history`) を使う。`async_nats::Client::clone` は
+  同じソケットと送信バッファを共有するので、JetStream 待ちの publish がライブの `hr.received` の前に詰まらないよう物理的に分けた。
+  `retry_on_initial_connect` なので起動時に NATS / JetStream が無くても ingest ロールは起動し、ライブ経路は通常どおり動く。
+- Stream の作成はバックグラウンドで再試行する。作成前・JetStream 停止中の publish は `no_stream` / `timeout` として再試行される。
+
+### Stream / Consumer / DLQ
+
+| 項目 | `HR_HISTORY` | `HR_HISTORY_DLQ` |
+|---|---|---|
+| Subject | `hr.history.v1` | `hr.history.dlq.v1` |
+| Storage / Replicas | File / 1 | File / 1 |
+| Retention | WorkQueue (ACK で削除) | Limits |
+| Discard | New (満杯なら新規 publish を拒否。既存の未処理データは消さない) | New |
+| MaxBytes | `HISTORY_STREAM_MAX_BYTES` (既定 1 GiB) | `HISTORY_DLQ_MAX_BYTES` (既定 128 MiB) |
+| MaxAge | `HISTORY_STREAM_MAX_AGE_SECS` (既定 24h、**上限 24h**) | `HISTORY_DLQ_MAX_AGE_SECS` (既定 30 日) |
+| 重複排除 | `Nats-Msg-Id` = `batch_id`、窓 `HISTORY_DUPLICATE_WINDOW_SECS` (既定 120 秒) | 元メッセージの stream/seq から導出 |
+| MaxMsgSize | 256 KiB | 272 KiB |
+
+Consumer: Durable `history-writer`、Pull、Filter `hr.history.v1`、AckPolicy Explicit、AckWait 30 秒、MaxDeliver 無制限、MaxAckPending 128。
+history-writer の全インスタンスがこの 1 つを共有する (インスタンスごとの Consumer は作らない)。`INGEST_SHARD_COUNT` とは独立。
+
+- **初期化**: ingest と history-writer の両方が起動時に (バックグラウンドで再試行しながら) 作成する。既存なら設定を比較して差分を
+  `error` ログと `pulsoid_history_config_mismatch{object}` gauge で報告し、**そのまま使う**。自動で削除・再作成・更新はしない
+  (未処理メッセージを失わないため)。同時起動で作成が競合しても、負けた側は既存の Stream を見つけて続行する (`STREAM_NAME_EXIST` → 再取得)。
+- **エラーの区別**: タイムアウト・未接続・no responders は一時障害 (1 秒からの指数バックオフ、最大 30 秒)。JetStream 無効・
+  アカウント / ストレージ上限・不正な設定は設定ミス (`error` ログ、30 秒間隔で再試行)。どちらの間もライブ経路は止まらない。
+- **設定変更**: 環境変数を変えても既存 Stream は変わらない (差分がログに出る)。変える場合は NATS CLI で意図的に行う
+  (例: `nats stream edit HR_HISTORY --max-bytes 2GiB`)。MaxBytes を縮めるのは未処理量より大きい値に限ること。
+- **保持時間は容量にも依存する**: MaxAge は JetStream が保存した時刻から数える (心拍の測定時刻ではない)。DiscardNew なので、
+  MaxBytes に達するとそれ以降の publish が拒否され、publisher の前段キュー満杯後に欠損が始まる (下記「容量の見積もり」)。
+
+### メッセージ形式とバージョニング
+
+```json
+{"batch_id":"<uuid v4>","rows":[{"user_id":"...","recorded_at":1800000000,"received_at_us":1800000000123456,"bpm":72}]}
+```
+
+- `common::history::HistoryBatch` / `common::ingest::HistoryRow`。`recorded_at` は**秒**、`received_at_us` は**マイクロ秒**
+  (フィールド名に単位を入れて取り違えを防ぐ。writer の `validate_row` は秒で入った `received_at_us` やミリ秒の `recorded_at` を範囲外として弾く)。
+- Subject の `v1` が形式のバージョン。非互換な変更は新しい Subject (と Consumer) を使い、旧形式を消化してから切り替える。
+- 1 メッセージ最大 500 行 / 256 KiB (decoder が検査)。publisher は 100 行で封をする。行の値・トークンはログに出さない
+  (JSON エラーも位置と型のみ)。
+
+### HistoryPublisher (pulsoid-ingest `src/history_publisher.rs`)
+
+- 100 行に達するか、最古の未送信行から 200ms で封をして publish。同時に ACK 待ちにできるのは 8 バッチまで
+  (`HISTORY_PUBLISH_MAX_INFLIGHT`)。全スロットが ACK 待ちの間はチャネルから読まないので、背圧はチャネルで止まる
+  (メモリ上限 = 4096 行 + 封をする前の 100 行 + 8 × 100 行。無制限の `tokio::spawn` やキューは無い)。
+- 1 バッチは 1 回だけシリアライズし、ACK を受けるまで**同じ `batch_id`・同じバイト列**で再送する
+  (ACK タイムアウト 2 秒、0.5 秒から倍々で最大 30 秒、ジッター付き)。ACK 前に破棄することはない。
+- 失敗の分類: `timeout` / `disconnected` / `no_stream` / `backpressure` (一時障害)、`stream_full` (DiscardNew による拒否・
+  ストレージ不足。`error` ログ、再試行間隔は最低 10 秒)、`rejected` (権限・設定。`error` ログ、同上)、`too_large` (バッチを半分に分割して再送。
+  1 行でも送れない場合のみ破棄して `rows_lost_total{reason="too_large"}`)。ログは各バッチの 1 回目と 10 回ごとだけ。
+
+### history-writer (`backend/history-writer`、`hrmonitor history-writer`)
+
+```
+fetch (≤32 メッセージ、最大 1 秒待つ) → decode + validate → ≤500 行ずつ insert_samples_multi (実行中は 10 秒ごとに +WPI)
+ → コミット → [48h 窓より古い行があれば heart_rate_1m を明示リフレッシュ] → 不正行を DLQ (JetStream の ACK を確認) → 元メッセージを ACK
+```
+
+- DB コミット前に ACK しない。コミット後に ACK が失われた場合は再配信されるが、upsert は同じ `received_at` なので no-op (行も連続集約も変えない)。
+- 平常時の反映遅延: publisher の最大 200ms + fetch の最大 1 秒 + 1 文 (目標の 5 秒以内)。
+- **DB の一時障害**: 遅延 NAK (`AckKind::Nak(Some(backoff))`、1 → 2 → 4 → 8 → 16 → 30 秒、ジッター付き) で返し、以後は fetch せずに
+  バックオフしながら `SELECT 1` で DB を確認する。復旧したら fetch を再開する。障害中に NAK / 再配信が嵐にならない
+  (fetch 1 回分 ≤32 件の NAK がバックオフ周期ごとに出るだけ)。NAK が失敗しても AckWait 経過で再配信される。旧 BatchWriter の
+  「2 回リトライ後に破棄」は廃止。
+- **エラー分類** (`classify.rs`):
+
+  | エラー | 分類 | 動作 |
+  |---|---|---|
+  | I/O・TLS・プールタイムアウト、`08xxx`、`40001`、`40P01`、`57Pxx`、`55P03`、`57014` | Transient | 遅延 NAK + バックオフ |
+  | `53300` (接続数上限)、`53xxx` | Transient | 同上 |
+  | `53100` (ディスク不足) | Transient | 同上 + 重大ログ |
+  | 不正な JSON・形式・サイズ超過 | (メッセージ) | 生ペイロードを DLQ → ACK |
+  | 検証エラー (bpm 範囲外、単位違いの時刻、空 / 制御文字の user_id) | InvalidRow | その行だけ DLQ、残りは保存 |
+  | `22xxx` / `23xxx` | InvalidRow (候補) | **一律に恒久扱いしない**。メッセージを二分割して再実行し、単独でも失敗する行だけ DLQ (1 メッセージあたり最大 2n+8 文、直列) |
+  | `42xxx` (テーブル・列の不在、型不一致、権限) | Systemic | 消費抑制 (最長バックオフで NAK) + 重大ログ + `pulsoid_history_writer_halted` = 1。DLQ には入れない |
+  | 未分類 | Transient | 保持して再試行 |
+
+- **DLQ**: 不正行は元の `batch_id` と元の `received_at_us` を保った `HistoryBatch` (`Hrm-Dlq-Format: hr.history.v1`)、解析不能なメッセージは
+  生ペイロード (`raw`) を本文にする。ヘッダは `Hrm-Dlq-Class` / `Reason` / `Sqlstate` / `Orig-Stream` / `Orig-Seq` / `Batch-Id` /
+  `Delivered` / `Failed-At` (エラーメッセージ本文は値を含みうるので入れない)。DLQ の Publish ACK を確認してから元メッセージを ACK する。
+  DLQ に保存できなければ元メッセージは ACK も Term もせず遅延 NAK (正常行は保存済みなので再配信時は no-op)。
+  `Nats-Msg-Id` は `dlq:<stream>:<seq>:<kind>` なので重複排除期間内の再試行では二重登録しない (期間外の重複はありうる、無害)。
+  - 元メッセージは DLQ 保存後に **Ack** する (Term ではなく)。WorkQueue Stream では Ack でメッセージが確実に削除される。
+    Term の削除挙動はサーバーのバージョンで差があった (2.10 系以前は Term で WorkQueue から消えない) ため、明確な Ack を選んだ。
+- **確認と再投入**:
+
+  ```bash
+  docker compose exec hrmonitor hrmonitor history-dlq list 50
+  docker compose exec hrmonitor hrmonitor history-dlq replay 12 13
+  ```
+
+  `replay` は `hr.history.v1` 形式の DLQ エントリだけを新しい `Nats-Msg-Id` で `hr.history.v1` に publish し、ACK 後に DLQ から削除する。
+  行が元の `received_at_us` を持つので、いつ再投入しても重複・巻き戻りは起きない。原因 (マイグレーション漏れなど) を直してから実行すること
+  (直していなければ再び DLQ に入る)。`raw` は手で調べる (`nats stream get HR_HISTORY_DLQ <seq>`)。
+- **複数インスタンス**: `hrmonitor history-writer` を何個起動しても同じ Durable Consumer を共有し、各メッセージは同時には 1 インスタンスにだけ配られる。
+  処理順が入れ替わっても `received_at` 順序付き upsert により巻き戻らない (統合テストで検証)。DB 接続は 1 インスタンスあたり
+  `HISTORY_WRITER_DB_MAX_CONNECTIONS` (既定 3)。fetch ≤32 件・1 文ずつ直列なので、バックログ消化中も API のプールを圧迫しない。
+  MaxAckPending 128 が全インスタンス合計の同時処理数の上限。
+
+  ```yaml
+  # docker-compose.yml に追加する例 (既定の `hrmonitor all` にも writer は入っている)
+  history-writer:
+    image: hrmonitor-backend:local
+    pull_policy: never
+    command: ["hrmonitor", "history-writer"]
+    environment:
+      - DATABASE_URL=postgres://hrmonitor:hrmonitor@timescaledb:5432/hrmonitor
+      - NATS_URL=nats://nats:4222
+    deploy:
+      replicas: 2
+    stop_grace_period: 30s
+  ```
+
+### Graceful Shutdown
+
+ingest: 新規ワーカー起動元 (NATS 購読・reconcile) を停止 → 全ワーカー停止 → `HistoryPublisher::close` (チャネルを閉じて drain → 残りを封をして publish →
+Publish ACK を待つ。上限 `HISTORY_PUBLISH_SHUTDOWN_TIMEOUT_SECS` = 15 秒。超過したら未 ACK バッチ数・行数を `error` ログに出し
+`rows_lost_total{reason="shutdown"}` に数える) → NATS flush。DB は待たないので DB 停止中でも正常終了する。
+
+history-writer: 新規 fetch を停止 → 取得済みのバッチ (≤32 件) の DB 処理を完了 → コミット済みを ACK → 終了 (全体の上限 20 秒。超過分は ACK せず、AckWait 後に再配信)。
+Stream 全体の消化はシャットダウン条件にしない (残りは次回起動時に処理)。両者は並行に進み、Compose の `stop_grace_period: 45s` に収まる。
+
+### 容量の見積もり
+
+JetStream が `max_bytes` に数える実効サイズを実測した (nats-server 2.15.4、UUID 形式の user_id、`measure_stored_bytes_per_row` テスト):
+
+| 1 メッセージの行数 | 1 行あたり | 1 メッセージあたり |
+|---|---|---|
+| 100 (高負荷時) | 120.8 B | 12,084 B |
+| 10 | 137.4 B | 1,374 B |
+| 1 (200ms に 1 行しか来ない低負荷時) | 303.0 B | 303 B |
+
+保持可能時間 ≈ `HISTORY_STREAM_MAX_BYTES ÷ (1 行あたりのバイト数 × 同時接続ユーザー数 × 1 Hz)`。
+例: 既定 1 GiB、100 ユーザー (200ms で約 20 行/メッセージ ≈ 130 B/行) → 1 GiB ÷ (130 × 100) ≈ 82,600 秒 ≈ 23 時間。
+100 ユーザーを超える規模で DB 停止 24 時間を許容したいなら `HISTORY_STREAM_MAX_BYTES` を比例して増やし、
+`NATS_MAX_FILE_STORE` (サーバー全体の上限、既定 2GB) も合わせて上げる。MaxAge (24h) と MaxBytes の早い方が実際の保持限界。
+
+### 障害時の動作とデータ耐久性
+
+| 障害 | 想定される挙動 |
+|---|---|
+| DB 一時停止 | ライブ配信は継続。履歴は JetStream に蓄積し、保持容量・期限内なら復旧後に自動で保存 (遅延 NAK + バックオフ) |
+| history-writer 異常終了 | 未 ACK メッセージは AckWait (30 秒) 後に再配信 |
+| DB コミット後の ACK 失敗 | 再配信され、upsert が no-op にする |
+| ingest 異常終了 | 前段チャネル・封をする前のバッチ・Publish ACK 未確認のバッチ (最大 4096 + 100 + 800 行) は消失しうる |
+| JetStream 長時間停止 | publisher が再試行を続け、前段キュー満杯後は欠損 (`rows_lost_total{reason="queue_full"}`)。ライブ配信は継続 |
+| Stream 容量超過 | 新規 publish が拒否される (`stream_full`)。既存の未処理データは消えない |
+| Stream 保持期限超過 | 未処理でも MaxAge で消失しうる (`pulsoid_history_oldest_pending_seconds` で監視) |
+| OS クラッシュ・電源断 | ディスクへ未同期のデータが消失しうる (下記) |
+| 単一ノードのディスク故障 | JetStream の永続データが消失しうる (レプリカ 1) |
+| DLQ 満杯 | 不正データを含むメッセージが ACK されずに残り、再試行される (他のメッセージは処理される) |
+
+**Publish ACK とディスク同期の保証範囲**: JetStream の Publish ACK は「サーバーがメッセージをファイルストアに書いた (OS のページキャッシュに渡した)」ことを意味し、
+fsync は `sync_interval` (既定 2 分、本構成では変更していない) ごとに行われる。したがって nats-server プロセスのクラッシュや
+コンテナ再起動では ACK 済みデータは失われないが、OS クラッシュ・電源断では最大で直近の同期間隔ぶんが失われうる。
+`sync_interval: always` にすれば狭められるが、書き込みごとの fsync で TimescaleDB と同じディスクの I/O を増やすため初期値は既定のまま。
+履歴保存は at-least-once (重複は冪等に吸収) であり、exactly-once や完全な無欠損を保証するものではない。
+
+### 連続集約と履歴キャッシュの整合性
+
+- `heart_rate_1m` のリフレッシュポリシーは `start_offset => 48 hours` (マイグレーション `20261216000000_minute_aggregate_refresh_48h.sql`)。
+  = Stream の保持 24h + 24h の余裕 (Pulsoid 側の測定遅延、publisher の待ち、writer の処理、DB 復旧後にポリシーが追いつく時間)。
+- `FINALIZED_AFTER_SECS` (確定済み過去データのキャッシュ境界) は 24h10m → **36h**。HTTP バックフィル 24h と JetStream の保持 24h
+  (`common::ingest::HISTORY_MAX_DELAY_SECS`) の大きい方 + 12h。コンパイル時アサートで両方を上回ることを検査する。
+- `HISTORY_STREAM_MAX_AGE_SECS` は 24h より大きい値を起動時に拒否する (集約窓・キャッシュ境界と連動できないため)。小さくするのは自由。
+- **固定時間で保証できないケースは明示的に処理する**: publisher が JetStream に長時間つながらなかった場合や DLQ からの再投入では、
+  48h 窓より古い行が DB に入りうる。history-writer はコミット後、`recorded_at` が 47h より古い行があればその分の範囲だけ
+  `refresh_continuous_aggregate` を呼び、成功してから ACK する (失敗すれば NAK → 再配信時に再実行。`pulsoid_history_aggregate_refresh_total{result}` で監視)。
+  圧縮済みチャンク (7 日超) への遅延 upsert も TimescaleDB 2.29 は受け付ける。この場合にすでにブラウザにキャッシュされた確定済み応答は最大
+  `max-age` (1 時間) 古いまま残り、その後 ETag の再検証で更新される。
+
+### 監視すべきメトリクス
+
+| メトリクス | 種別 | 出力元 | 内容 |
+|---|---|---|---|
+| `pulsoid_history_queue_depth` | gauge | ingest | JetStream の ACK 前の行数 (チャネル + 封をする前 + ACK 待ち) |
+| `pulsoid_history_queue_dropped_total` | counter | ingest | 前段キューで捨てた行 (`reason` = `queue_full` / `queue_closed`) |
+| `pulsoid_history_rows_lost_total` | counter | ingest | **実際に消失した行の合計** (`reason` = `queue_full` / `queue_closed` / `too_large` / `shutdown`) |
+| `pulsoid_history_publish_total` | counter | ingest | ACK 済み publish (`result` = `stored` / `duplicate`) |
+| `pulsoid_history_publish_errors_total` | counter | ingest | publish 失敗 (`reason` = `timeout` / `disconnected` / `no_stream` / `backpressure` / `stream_full` / `rejected` / `too_large` / `other`) |
+| `pulsoid_history_publish_ack_seconds` | histogram | ingest | Publish ACK 遅延 (成功した試行) |
+| `pulsoid_history_publish_inflight` | gauge | ingest | ACK 待ちバッチ数 |
+| `pulsoid_history_pending_messages` | gauge | writer | 未配信 (consumer `num_pending`) |
+| `pulsoid_history_ack_pending_messages` | gauge | writer | 配信済み・未 ACK (遅延 NAK の待機分を含む) |
+| `pulsoid_history_oldest_pending_seconds` | gauge | writer | Stream 内で最古の未処理メッセージの経過時間 (JetStream 保存時刻基準) |
+| `pulsoid_history_stream_bytes` / `_messages` / `_max_bytes` / `_max_age_seconds` | gauge | writer | Stream 使用量と上限 |
+| `pulsoid_history_dlq_messages` / `_bytes` | gauge | writer | DLQ 滞留 |
+| `pulsoid_history_redelivered_total` | counter | writer | 再配信されたメッセージ |
+| `pulsoid_history_flush_rows_total` | counter | writer | 保存した行 |
+| `pulsoid_history_flush_errors_total` | counter | writer | DB 書き込み失敗 (`class` = `transient` / `invalid_row` / `systemic`) |
+| `pulsoid_history_flush_duration_seconds` | histogram | writer | 1 文の所要時間 |
+| `pulsoid_history_poison_messages_total` | counter | writer | 不正メッセージ (`reason` = `invalid_json` / `empty` / `too_many_rows` / `too_large`) |
+| `pulsoid_history_dlq_published_total` / `pulsoid_history_dlq_rows_total` | counter | writer | DLQ へ送った件数 (`class`) / 行数 |
+| `pulsoid_history_persist_latency_seconds` | histogram | writer | 受信 (`received_at_us`) から DB コミットまで |
+| `pulsoid_history_aggregate_refresh_total` | counter | writer | 遅延行の明示的な集約リフレッシュ (`result` = `ok` / `error`) |
+| `pulsoid_history_writer_halted` / `_backoff_seconds` | gauge | writer | スキーマ不一致による消費抑制 / 現在のバックオフ |
+| `pulsoid_history_ack_errors_total` | counter | writer | ACK / NAK の送信失敗 (`kind`) |
+| `pulsoid_history_config_mismatch` | gauge | 両方 | 既存 Stream / Consumer の設定差分あり (`object`) |
+
+- Stream / Consumer の gauge は 15 秒ごとに管理 API を 1 回ずつ呼んで更新する (心拍ごとには呼ばない)。値は Stream 全体のもので、
+  writer を複数動かすと各インスタンスが同じ値を出すので **`max()` で集約し、`sum()` しない**。
+- 「未配信」(`pending`) はまだどの writer にも渡っていない数、「未 ACK」(`ack_pending`) は渡したが ACK されていない数。DB 障害中は
+  NAK 待ちが `ack_pending` に積まれる。
+- アラートの目安: `rows_lost_total` の増加 (即時)、`stream_bytes / stream_max_bytes > 0.7`、`oldest_pending_seconds > 0.5 × max_age`、
+  `writer_halted == 1`、`dlq_messages > 0`、DB 復旧後に `pending + ack_pending` が減っているか。
+- **旧 `pulsoid_batch_*` は廃止** (BatchWriter ごと削除)。対応: `pulsoid_batch_dropped_total` → `pulsoid_history_queue_dropped_total`
+  (`reason` の値は `full`/`closed` → `queue_full`/`queue_closed`)、`pulsoid_batch_rows_written_total` → `pulsoid_history_flush_rows_total`、
+  `pulsoid_batch_flush_errors_total` → `pulsoid_history_flush_errors_total` (破棄ではなく再試行の回数)、
+  `pulsoid_batch_rows_discarded_total` → 該当なし (DB エラーでは破棄しない。実際の欠損は `pulsoid_history_rows_lost_total`)、
+  `pulsoid_batch_flush_duration_seconds` → `pulsoid_history_flush_duration_seconds`。ダッシュボード・アラートは読み替えること。
+
+### Docker Compose の移行手順
+
+1. `git pull` で `nats/nats.conf` と新しい `docker-compose.yml` を取得する (NATS に JetStream と `nats-data` ボリュームが追加される)。
+2. `docker compose up -d --build` — `migration` が `20261216000000_minute_aggregate_refresh_48h.sql` を適用し、`nats` が JetStream 付きで再作成され、
+   `hrmonitor all` が起動時に `HR_HISTORY` / `HR_HISTORY_DLQ` / Consumer を作る。追加のコンテナは不要。
+3. 確認: `hrmonitor` のログに `Created JetStream stream` / `History consumer ready`、`:9090/metrics` に `pulsoid_history_*` が出ること。
+   NATS の再作成中 (数秒) もライブ経路は自動再接続で戻る。旧 BatchWriter のメモリ上の未保存分 (最大 5 秒) は旧コンテナの停止時に flush される。
+4. ディスクに余裕があること (`NATS_MAX_FILE_STORE` 既定 2GB) を確認する。
+
+### ロールバック時の未処理データ
+
+旧バージョンは `HR_HISTORY` を消費しないので、そのまま戻すと Stream に残った未処理の履歴は MaxAge (24h) で消える。手順:
+
+1. ingest を止める (または旧版に戻す前に `pulsoid_history_pending_messages + ack_pending_messages` が 0 になるまで待つ)。
+2. 0 にならない (DB 障害中など) 場合は、旧バージョンに戻した後も新バージョンのイメージで `hrmonitor history-writer` を一時的に起動して消化させる
+   (DB スキーマは後方互換: `received_at` の精度と集約ポリシーだけで、旧版も新しい行を読める)。
+3. 消化後に Stream を残すか消すかは任意 (`nats stream rm HR_HISTORY`)。DLQ は調査が済むまで残す。
+
 ## 日別統計と `heart_rate_1m`
 
 `GET /api/users/{id}/heart-rates/daily-stats` は生の `heart_rate_records` (1 日最大 86,400 行、7 日超は圧縮チャンクの展開が必要) ではなく、
@@ -393,8 +645,9 @@ ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒�
   (`api-backend/tests/daily_stats.rs` が実 DB で検証)。
 - 現行の UTC オフセットはすべて分単位なので、分バケットが日付境界をまたぐことはない。
 - `materialized_only = false` なので当日の未マテリアライズ分も含まれる。
-- 連続集約のリフレッシュポリシーは `start_offset => 25 hours`。ingest API は 24 時間前までのバックフィルを受け付けるので、
-  旧設定 (5 分) のままだとマテリアライズ済みの分への遅延 INSERT が集約に反映されず、日別統計が生データとずれる。
+- 連続集約のリフレッシュポリシーは `start_offset => 48 hours` (25 時間から拡大)。ingest API は 24 時間前までのバックフィルを受け付け、
+  JetStream は DB 障害中の履歴を最大 24 時間保持するので、窓が狭いとマテリアライズ済みの分への遅延 INSERT が集約に反映されず、
+  日別統計が生データとずれる。窓より古い行は history-writer が明示的にリフレッシュする (上記「連続集約と履歴キャッシュの整合性」)。
   リフレッシュは無効化された範囲だけを再計算し、ライブの行はウォーターマークより先に入るので無効化を生まない。
 
 ## Pulsoid OAuth トークンリフレッシュ
@@ -409,9 +662,9 @@ pulsoid-ingest に同居する (`backend/pulsoid-ingest/src/refresher/`)。以�
   (全シャードが受信し、担当外のシャードでは `reconcile_user` が no-op になる)。
 - 失敗時は sticky-error invariant に従い、401 / `invalid_grant` のみ `connection_state = 'error'` (terminal)。
 - ワーカー側の「期限に近いトークンでは接続しない」閾値 (60 秒) はリフレッシュ窓 (300 秒) より小さいことをコンパイル時に検証する。
-- DB プールはワーカー / BatchWriter 用 5 本 (`INGEST_DB_MAX_CONNECTIONS`) + リフレッシュ用 `2 × REFRESH_CONCURRENCY + 4` 本を 1 つのプールで共有。
+- DB プールはワーカー用 5 本 (`INGEST_DB_MAX_CONNECTIONS`) + リフレッシュ用 `2 × REFRESH_CONCURRENCY + 4` 本を 1 つのプールで共有。
 - 終了時 (SIGTERM) は新規候補の投入を止め、実行中のリフレッシュを最後まで待つ (Tx B で `pending` にした行を放置しないため)。
-  ワーカー停止 + BatchWriter の flush と並行して待つ。Compose の `stop_grace_period: 45s` はこのため。
+  ワーカー停止 + HistoryPublisher の drain (Publish ACK 待ち) と並行して待つ。Compose の `stop_grace_period: 45s` はこのため。
 
 ## pulsoid-ingest の水平シャード
 
@@ -447,6 +700,10 @@ mod(abs(hashtext(user_id)::bigint), shard_count) = shard_index
 | `hr.received.<user_id>` | pulsoid-ingest / api-backend (ingest) → ws-gateway | 心拍データ (WS ブロードキャスト用)。ws-gateway は視聴中のユーザーの分だけ購読 |
 | `pulsoid.connection.changed` | api-backend / pulsoid-ingest (refresher) → pulsoid-ingest | トークン変更通知 |
 | `perm.changed` | api-backend → ws-gateway | 閲覧権限に関わる変更の通知 (`PermissionChangeEvent`) |
+| `hr.history.v1` (JetStream `HR_HISTORY`) | pulsoid-ingest → history-writer | 心拍履歴のバッチ (`HistoryBatch`)。永続・ACK 付き |
+| `hr.history.dlq.v1` (JetStream `HR_HISTORY_DLQ`) | history-writer → 運用者 | 保存できなかった行 / メッセージ |
+
+`hr.history.*` 以外は Core NATS (永続化なし、best-effort)。シャード化しても `hr.history.v1` は 1 つの Stream に集まる。
 
 ## Redis キー
 
@@ -501,10 +758,7 @@ Pub/Sub チャネル: `auth:session_revoked:v2` (セッション失効通知。a
 | pulsoid-ingest | `pulsoid_disconnects_total` | counter | `reason` = `server_close` / `read_error` / `stream_ended` / `idle_timeout` / `ping_failed` / `ping_timed_out` |
 | pulsoid-ingest | `pulsoid_connect_failures_total` | counter | — |
 | pulsoid-ingest | `pulsoid_samples_received_total` | counter | — |
-| pulsoid-ingest | `pulsoid_batch_dropped_total` | counter | `reason` = `full` / `closed` |
-| pulsoid-ingest | `pulsoid_batch_flush_errors_total` / `pulsoid_batch_rows_discarded_total` | counter | — (リトライ後に破棄したバッチ数 / 行数) |
-| pulsoid-ingest | `pulsoid_batch_rows_written_total` | counter | — |
-| pulsoid-ingest | `pulsoid_batch_flush_duration_seconds` | histogram | — (リトライ込み) |
+| pulsoid-ingest / history-writer | `pulsoid_history_*` | — | 履歴保存経路。一覧は「履歴保存 (JetStream)」の「監視すべきメトリクス」。旧 `pulsoid_batch_*` は廃止 |
 | pulsoid-ingest | `pulsoid_token_refreshes_total` | counter | `outcome` = `ok` / `skipped` / `retryable_err` / `terminal_err` (起動時に全 outcome を 0 で登録) |
 
 - ws-gateway の拒否理由は、Origin 検証・認証の各ガードを「内側でスタンプ、外側でスタンプ無しのエラーを数える」層で挟んで判定する
@@ -525,7 +779,7 @@ Pub/Sub チャネル: `auth:session_revoked:v2` (セッション失効通知。a
   (`map $upstream_http_cache_control $api_cache_control`)。無条件の `add_header` だと `Cache-Control` が 2 行になり、
   最も厳しい `no-store` が勝ってキャッシュ可能な応答を作れないため。nginx 自身の 429 / 502 / 504 は上流ヘッダが無いので `no-store`。
   api-backend は認証必須ルート全体で `no-store` を既定にし (`cache_control::no_store`、ハンドラが `Cache-Control` を決めた応答だけは上書きしない)、
-  例外は 24h10m より前に終わる確定済み過去データ (`cache_control::finalized_json`: `private, max-age=3600` + `ETag` / 304 + `Vary: Cookie`) のみ。
+  例外は 36h より前に終わる確定済み過去データ (`cache_control::finalized_json`: `private, max-age=3600` + `ETag` / 304 + `Vary: Cookie`) のみ。
   logout / logout-all の 204 は `Clear-Site-Data: "cache"` で共有端末にも残さない。詳細は docs/api.md「確定済み過去データのキャッシュ」。
 - CSP の `connect-src` は `'self'` のみ (同一ホストの `ws:`/`wss:` を含む)。任意ホストへの WebSocket は許可しない。
 - レート制限 (クライアント IP 単位、超過は **429**): `/api/auth/` 30 req/分 (burst 20)、`/api/` 10 req/秒 (burst 40)、

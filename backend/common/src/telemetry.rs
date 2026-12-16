@@ -32,6 +32,13 @@ pub const LATENCY_BUCKETS_SECS: &[f64] = &[
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
+/// Buckets for `pulsoid_history_persist_latency_seconds`: receive → committed
+/// row. Normally under a few seconds; during a database outage, minutes to the
+/// stream's 24 h retention.
+pub const PERSIST_LATENCY_BUCKETS_SECS: &[f64] = &[
+    0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0, 900.0, 3600.0, 21600.0, 86400.0,
+];
+
 /// Output format selected by `LOG_FORMAT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogFormat {
@@ -91,6 +98,16 @@ pub fn install_metrics_recorder() -> PrometheusHandle {
             LATENCY_BUCKETS_SECS,
         )
         .expect("latency buckets are non-empty")
+        .set_buckets_for_metric(
+            Matcher::Full("pulsoid_history_publish_ack_seconds".to_string()),
+            LATENCY_BUCKETS_SECS,
+        )
+        .expect("latency buckets are non-empty")
+        .set_buckets_for_metric(
+            Matcher::Full("pulsoid_history_persist_latency_seconds".to_string()),
+            PERSIST_LATENCY_BUCKETS_SECS,
+        )
+        .expect("persist buckets are non-empty")
         .install_recorder()
         .expect("metrics recorder must be installed exactly once")
 }

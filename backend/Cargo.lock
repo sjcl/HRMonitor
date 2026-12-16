@@ -465,6 +465,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "urlencoding",
+ "uuid",
 ]
 
 [[package]]
@@ -1090,6 +1091,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "history-writer"
+version = "0.1.0"
+dependencies = [
+ "async-nats",
+ "bytes",
+ "common",
+ "futures-util",
+ "metrics",
+ "pulsoid-ingest",
+ "rand 0.10.5",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "hkdf"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1113,6 +1133,7 @@ version = "0.1.0"
 dependencies = [
  "api-backend",
  "common",
+ "history-writer",
  "migration",
  "pulsoid-ingest",
  "rustls",
@@ -1933,6 +1954,7 @@ name = "pulsoid-ingest"
 version = "0.1.0"
 dependencies = [
  "async-nats",
+ "bytes",
  "common",
  "futures-util",
  "metrics",
@@ -3418,6 +3440,7 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.2",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

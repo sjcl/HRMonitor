@@ -6,14 +6,16 @@ Pulsoid WebSocket から心拍数データをリアルタイム収集し、Times
 
 ```
 backend/
-  hrmonitor/          単一バイナリ。`hrmonitor all|api|ws|ingest|migrate` でロールを選ぶ
+  hrmonitor/          単一バイナリ。`hrmonitor all|api|ws|ingest|history-writer|migrate` でロールを選ぶ
   common/             共有 crate (セッション, Origin 検証, OAuth, NATS メッセージ型, トークン暗号化)
   api-backend/        api ロール: HTTP API + 認証 (Discord OAuth / セッション発行・失効) — ポート 3001
   ws-gateway/         ws ロール: WebSocket 配信専用 — ポート 3002
-  pulsoid-ingest/     ingest ロール: Pulsoid WS ingest + OAuth トークン定期リフレッシュ
+  pulsoid-ingest/     ingest ロール: Pulsoid WS ingest + OAuth トークン定期リフレッシュ + 心拍履歴を JetStream へ publish
+  history-writer/     history-writer ロール: JetStream の心拍履歴を TimescaleDB に保存 (複数起動可)、DLQ 管理コマンド
   migration/          migrate: DB マイグレーション
   Dockerfile          全ロール共通のイメージ (cargo build -p hrmonitor 1 回)
 frontend/           Vite + React SPA (ビルド成果物のみを配信。本番に Node.js は常駐しない)
+nats/               NATS 設定 (JetStream 有効)
 nginx/              Nginx (SPA 配信 + リバースプロキシ) — ポート 80
 docs/               仕様書 (API, アーキテクチャ, スキーマ)
 ```
@@ -25,7 +27,7 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ)
 - Rust (edition 2024), axum 0.8, tokio, sqlx 0.8 (PostgreSQL)
 - TimescaleDB (PostgreSQL 18) — `heart_rate_records` は hypertable
 - Redis — 最新心拍数キャッシュ + **ログインセッション** (唯一の保存先、AOF 有効)
-- NATS (Core NATS) — サービス間通信
+- NATS — サービス間通信 (Core NATS)。Pulsoid の心拍履歴は JetStream の永続キュー経由で保存 (DB 障害中も最大 24 時間保持)
 - 認証: Redis に保存する不透明セッショントークン (サーバーサイドセッション)
 - Pulsoid OAuth トークン暗号化: AES-256-GCM
 
@@ -52,9 +54,9 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ)
   └── /*              → index.html (SPA フォールバック, no-cache)
 
 [pulsoid-ingest] ←── WebSocket ──→ Pulsoid API
-  ├── DB 保存 → TimescaleDB
   ├── キャッシュ更新 → Redis
-  └── NATS publish → [ws-gateway] → 接続中のブラウザへプッシュ
+  ├── NATS publish → [ws-gateway] → 接続中のブラウザへプッシュ
+  └── JetStream HR_HISTORY → [history-writer] → TimescaleDB
 ```
 
 ## 認証
@@ -179,7 +181,8 @@ docker compose -f docker-compose.yml --profile prod up --build
 ### 4. ローカル開発
 
 ```bash
-# バックエンド全ロール (api :3001 + ws :3002 + ingest、:9090 に /metrics)
+# バックエンド全ロール (api :3001 + ws :3002 + ingest + history-writer、:9090 に /metrics)
+# NATS は JetStream 有効で起動しておく (例: docker run -p 4222:4222 nats:2.15.4-alpine -js)
 # .env の値 (DISCORD_* / PULSOID_* / TOKEN_ENCRYPTION_KEY) も環境変数で渡す
 cd backend
 DATABASE_URL=postgres://hrmonitor:hrmonitor@localhost:5432/hrmonitor \
@@ -188,7 +191,7 @@ NATS_URL=nats://localhost:4222 \
 PUBLIC_ORIGIN=http://localhost:3000 \
 AUTH_INSECURE_DEV_COOKIES=1 \
 cargo run -p hrmonitor -- all
-# 1 ロールだけなら `-- api` / `-- ws` / `-- ingest`。マイグレーションは `-- migrate`
+# 1 ロールだけなら `-- api` / `-- ws` / `-- ingest` / `-- history-writer`。マイグレーションは `-- migrate`
 
 # frontend (Vite dev server; /api は上記サービスへプロキシされます)
 cd frontend
@@ -202,7 +205,10 @@ npm run dev
 cd backend
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-REDIS_URL=redis://127.0.0.1:6379 cargo test   # REDIS_URL 未設定だとセッションのテストはスキップされます (CI では必須)
+REDIS_URL=redis://127.0.0.1:6379 \
+DATABASE_URL=postgres://hrmonitor:hrmonitor@127.0.0.1:5432/hrmonitor \
+NATS_URL=nats://127.0.0.1:4222 \
+cargo test   # 未設定の依存先を使うテストはスキップされます (CI では必須。NATS は JetStream 有効)
 
 cd frontend
 npm run lint && npm run test && npm run build
@@ -234,15 +240,15 @@ PostgreSQL のデータ (ユーザー・心拍・グループ・Pulsoid 連携) 
 |----------|---------|------|
 | `timescaledb` | `timescale/timescaledb:2.29.2-pg18` | TimescaleDB (PostgreSQL 18) |
 | `redis` | `redis:8.8.0-alpine` | 最新心拍キャッシュ + ログインセッション (AOF 有効) |
-| `nats` | `nats:2.14.4-alpine` | サービス間メッセージング |
+| `nats` | `nats:2.15.4-alpine` | サービス間メッセージング + JetStream (心拍履歴の永続キュー、`nats-data` ボリューム) |
 | `migration` | `hrmonitor` と同じイメージ | `hrmonitor migrate` (起動時に一度だけ実行) |
-| `hrmonitor` | ビルド: `./backend` (`backend/Dockerfile`) | `hrmonitor all`: HTTP API + 認証 (:3001)、WebSocket 配信 (:3002)、Pulsoid WS 取り込み + トークン更新。`/metrics` は :9090 |
+| `hrmonitor` | ビルド: `./backend` (`backend/Dockerfile`) | `hrmonitor all`: HTTP API + 認証 (:3001)、WebSocket 配信 (:3002)、Pulsoid WS 取り込み + トークン更新、履歴の保存 (history-writer)。`/metrics` は :9090 |
 | `nginx` | ビルド: `.` (`nginx/Dockerfile`) | SPA をビルドして配信 + リバースプロキシ。上流は `API_UPSTREAM` / `WS_UPSTREAM` (既定 `hrmonitor:3001` / `hrmonitor:3002`) |
 | `cloudflared` | `cloudflare/cloudflared:latest` | Cloudflare Tunnel (prod プロファイル) |
 
 SPA は nginx イメージのビルド段階で生成されるため、**本番環境に Node.js プロセスは存在しません**。
 
-ロールを別コンテナに分ける場合は、同じイメージを `command: ["hrmonitor", "api"]` / `["hrmonitor", "ws"]` / `["hrmonitor", "ingest"]` で起動し、
+ロールを別コンテナに分ける場合は、同じイメージを `command: ["hrmonitor", "api"]` / `["hrmonitor", "ws"]` / `["hrmonitor", "ingest"]` / `["hrmonitor", "history-writer"]` で起動し (history-writer は複数起動可)、
 nginx の `API_UPSTREAM` / `WS_UPSTREAM` をそれぞれのサービスに向けます (nginx の設定ファイルは変更不要)。
 `ws` 専用ビルド (`cargo build -p hrmonitor --no-default-features --features ws`) にはセッションを発行・失効するコードが含まれません。
 

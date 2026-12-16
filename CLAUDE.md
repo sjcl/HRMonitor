@@ -6,7 +6,7 @@ Pulsoid WebSocket から心拍数データを収集し、TimescaleDB に保存�
 
 ```
 backend/
-  hrmonitor/          単一バイナリ。サブコマンド all / api / ws / ingest / migrate でロールを選ぶ。
+  hrmonitor/          単一バイナリ。サブコマンド all / api / ws / ingest / history-writer / migrate (+ 管理用 history-dlq) でロールを選ぶ。
                       ログ初期化・Prometheus recorder・:9090 管理リスナー・シグナル受信はここだけが行う
   Dockerfile          全ロール共通イメージ (cargo build -p hrmonitor 1 回、スタブ不要)
   common/             共有 crate (NATS メッセージ型, TokenEncryption, PulsoidOAuthConfig / DiscordOAuthConfig,
@@ -14,12 +14,16 @@ backend/
                       redis-conn feature で redis_conn (ConnectionManager 構築 — 再接続/タイムアウト設定の一元管理),
                       ingest feature で ingest (心拍書き込みパイプライン: DB → latest_bpm CAS → hr.received),
                       telemetry feature で telemetry (ログ初期化 LOG_FORMAT=json|pretty, Prometheus recorder, :9090 管理リスナー),
+                      history feature で history (JetStream 履歴キューのメッセージ形式・Stream/Consumer 設定・作成),
                       env (正の整数の環境変数読み取り))
   api-backend/        [lib] api ロール。Rust (axum + sqlx + Redis + NATS) HTTP API + 認証 — ポート 3001
   ws-gateway/         [lib] ws ロール。Rust (axum ws) WebSocket 配信専用 — ポート 3002
   pulsoid-ingest/     [lib] ingest ロール。Pulsoid WS ingest (NATS) + OAuth token 定期リフレッシュ (src/refresher/)
+                      + 履歴を JetStream へ送る HistoryPublisher (src/history_publisher.rs)
+  history-writer/     [lib] history-writer ロール。JetStream HR_HISTORY を Durable Pull Consumer で消費 → TimescaleDB。DLQ 管理コマンド
   migration/          [lib] migrate。DB マイグレーション (migrations/ は crate 相対で sqlx::migrate! が埋め込む)
 frontend/           Vite + React SPA (React Router + TanStack Query + Recharts) — ビルド成果物のみ
+nats/               nats.conf (JetStream: File storage /data, max_file_store = NATS_MAX_FILE_STORE)
 nginx/              nginx (SPA ビルド + 配信 + リバースプロキシ) — ポート 80。上流は templates/upstreams.conf.template
                     (API_UPSTREAM / WS_UPSTREAM、既定 hrmonitor:3001 / hrmonitor:3002) を公式イメージの envsubst が展開
 docs/               仕様書 (API, アーキテクチャ, スキーマ, エージェントプロンプト)
@@ -29,12 +33,12 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 
 - 各ロール crate は `pub async fn run(shutdown: CancellationToken)` を公開するライブラリ (migration は `run()`)。
   ロールはログ初期化・メトリクス recorder・管理リスナー・シグナル処理をしない (二重初期化になるため)
-- `hrmonitor all` は api / ws / ingest を `spawn_critical_task` で並列起動し、共通の `CancellationToken` を cancel →
+- `hrmonitor all` は api / ws / ingest / history-writer を `spawn_critical_task` で並列起動し、共通の `CancellationToken` を cancel →
   全ロールのドレインを待つ → 最後に管理リスナー停止。ロールの起動 panic や早期 return はプロセスごと exit 1
 - ロール間通信は同一プロセスでも NATS のまま。`all` と分割デプロイ (`api` / `ws` / `ingest` を別コンテナ) は同じコードパス
 - DB プールはロールごとに独立: api 5 (`API_DB_MAX_CONNECTIONS`)、ws 10 (`WS_DB_MAX_CONNECTIONS`)、
-  ingest 5 (`INGEST_DB_MAX_CONNECTIONS`) + `2 × REFRESH_CONCURRENCY + 4`
-- Cargo feature `api` / `ws` / `ingest` / `migrate` (既定は全部)。`--no-default-features --features ws` の ws 専用ビルドは
+  ingest 5 (`INGEST_DB_MAX_CONNECTIONS`) + `2 × REFRESH_CONCURRENCY + 4`、history-writer 3 (`HISTORY_WRITER_DB_MAX_CONNECTIONS`)
+- Cargo feature `api` / `ws` / `ingest` / `history-writer` / `migrate` (既定は全部)。`--no-default-features --features ws` の ws 専用ビルドは
   `common/session-issue` を含まない (CI が `cargo tree` で検査)。既定ビルドの `hrmonitor ws` はセッションを検証するだけ
 
 ## 技術スタック
@@ -55,7 +59,7 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   `perm.changed` (公開範囲・グループ所属/共有・グループ削除の DB コミット後、100ms タイムアウトの fire-and-forget)、
   `hr.received.<user_id>` (`POST /api/ingest/heart-rates` 経由、`common::ingest` が publish)
 - **確定済み過去データのキャッシュ**: by-date / minute-stats by-date / daily-stats / minute-stats は範囲の終端が
-  `now - FINALIZED_AFTER_SECS` (24h バックフィル上限 + 10 分) より前のときだけ `cache_control::finalized_json` で
+  `now - FINALIZED_AFTER_SECS` (36h = 24h バックフィル上限 / JetStream 保持 + 12h) より前のときだけ `cache_control::finalized_json` で
   `private, max-age=3600` + `ETag` (304) + `Vary: Cookie`。それ以外は `no_store` ミドルウェア (ハンドラが `Cache-Control` を付けた応答は上書きしない)。
   日付系はタイムゾーンを引かず「翌日 0 時 UTC + 14h」で判定。nginx の `/api/` は上流が `Cache-Control` を返さないときだけ `no-store` を補う。
   logout / logout-all の 204 は `Clear-Site-Data: "cache"`
@@ -93,8 +97,10 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 ### Pulsoid Ingest (pulsoid-ingest)
 - Pulsoid WS ワーカー: ユーザーごとに1つ spawned、指数バックオフでリトライ
 - 心拍データ: ライブ経路と履歴を分離。フレームごとに `common::ingest::record_live` (latest_bpm CAS → NATS `hr.received`) を即時実行し、
-  履歴行は全ワーカー共有の `BatchWriter` (`src/batch_writer.rs`、bounded mpsc 4096、`try_send`) へ。満杯ならドロップ + `pulsoid_batch_dropped_total`。
-  500 件 or 5 秒で `insert_samples_multi` (複数ユーザー 1 クエリ)、DB エラーは 2 回リトライ後に破棄。終了時は `shutdown_all` → `flush_and_join`。
+  履歴行は全ワーカー共有の `HistoryPublisher` (`src/history_publisher.rs`、bounded mpsc 4096、`try_send`、ライブ処理より先に投入) へ。
+  満杯ならドロップ + `pulsoid_history_rows_lost_total{reason="queue_full"}`。100 行 or 200ms で封をして JetStream `hr.history.v1` へ publish
+  (ACK 待ち最大 8 バッチ、`Nats-Msg-Id` = `batch_id`、ACK まで同じバイト列で無期限に再送)。**履歴は専用の NATS 接続** (ライブの
+  `hr.received` と送信バッファを共有しない)。ingest は DB に履歴を書かない。終了時は `shutdown_all` → `HistoryPublisher::close` (ACK 待ち、上限 15 秒)
   最新値の判定は api-backend の ingest API と同じ `record_live` なので、staleness / 巻き戻り防止のルールは 1 か所
 - **Redis はライブ配信の前提ではない**: `record_live` の CAS は 200ms (`LATEST_BPM_REDIS_TIMEOUT`) で打ち切り、エラー / タイムアウト時は
   警告 + `latest_bpm_cache_failures_total` のうえで `hr.received` を publish する (`LatestOutcome::Degraded`)。Stale (ローカル判定) と
@@ -109,10 +115,21 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   `SPAWNABLE_CONNECTIONS_SQL` / `SPAWNABLE_USER_SQL` / refresher の候補 SELECT に埋め込む)。Rust 側でユーザー ID をハッシュしないこと。
   `COUNT = 1` は導入前と完全一致。`COUNT` を変えるときは全シャードを同時に再起動
 
+### History Writer (history-writer) — 履歴保存 (JetStream)
+- Stream `HR_HISTORY` (subject `hr.history.v1`、File、WorkQueue、DiscardNew、R1、MaxAge 24h (上限)、MaxBytes 1 GiB、重複排除 120 秒)。
+  Durable Pull Consumer `history-writer` を全インスタンスで共有 (Explicit ACK、AckWait 30 秒、MaxDeliver 無制限、MaxAckPending 128)。
+  Stream / Consumer は ingest と writer が起動時に作成。既存の設定差分は報告のみで**自動削除・再作成しない**
+- DB コミット後にだけ ACK (at-least-once。重複は `received_at` upsert が no-op にする。exactly-once / 無欠損を保証するものではない)。
+  DB の一時障害は遅延 NAK (1→30 秒) + fetch 停止 + `SELECT 1` で復旧待ち。`22`/`23` は二分割で不正行だけを特定して DLQ
+  (`HR_HISTORY_DLQ`)、`42` (スキーマ不一致) は消費抑制 + `pulsoid_history_writer_halted`。DLQ の Publish ACK 後に元メッセージを ACK
+- 集約の窓 (48h) より古い行を保存したら `refresh_continuous_aggregate` を明示実行してから ACK
+- DLQ: `hrmonitor history-dlq list [N]` / `hrmonitor history-dlq replay SEQ...`
+- メトリクスは `pulsoid_history_*` (旧 `pulsoid_batch_*` は廃止)。Stream gauge は複数 writer で `max()` 集約。詳細は docs/architecture.md「履歴保存 (JetStream)」
+
 ### Token Refresher (pulsoid-ingest `src/refresher/`)
 - 旧 `pulsoid-refresher` サービスを pulsoid-ingest に統合。同じ `PgPool` / NATS / `TokenEncryption` / `CancellationToken` 上で動く
 - 60 秒ごとに `pulsoid_connections` をスキャンし、`token_expires_at` が 300 秒以内に迫った OAuth 行を事前リフレッシュ
-- 終了時は実行中のリフレッシュを drain (ワーカー停止・BatchWriter flush と並行)。Compose の `stop_grace_period: 45s`
+- 終了時は実行中のリフレッシュを drain (ワーカー停止・HistoryPublisher の drain と並行)。Compose の `stop_grace_period: 45s`
 - DB プールはワーカー用 5 本 + `2 × REFRESH_CONCURRENCY + 4` 本の合計
 - シャードあたり単一インスタンス運用を推奨。Postgres advisory lock (`pg_try_advisory_xact_lock`) で cross-process dedup を担保するので redeploy 時の一瞬の二重起動は安全
 - リフレッシュ成功時は `revision` を bump し `pulsoid.connection.changed` を NATS で publish (同一プロセスでも NATS 経由。将来のシャード化で他ノードへ届くように)。自プロセスの subscriber が拾って worker を差し替える
@@ -163,11 +180,21 @@ cd backend && cargo run -p hrmonitor -- ws
 #       WS_REAUTH_INTERVAL_SECS (既定 300。権限の定期再認可。正の整数以外は起動時 panic)
 # PUBLIC_ORIGIN は Origin ヘッダ検証と Cookie 属性の決定に使用。未設定なら起動時 panic (fail-closed)
 
-# ingest ロール (Pulsoid WS + token refresher + BatchWriter)
+# ingest ロール (Pulsoid WS + token refresher + HistoryPublisher)
 cd backend && cargo run -p hrmonitor -- ingest
 # DATABASE_URL, REDIS_URL, NATS_URL, TOKEN_ENCRYPTION_KEY, PULSOID_CLIENT_ID, PULSOID_CLIENT_SECRET 環境変数
 # 任意: REFRESH_CONCURRENCY (既定 10), INGEST_DB_MAX_CONNECTIONS (既定 5),
-#       INGEST_SHARD_COUNT (既定 1) / INGEST_SHARD_INDEX (0..COUNT。COUNT > 1 では必須。範囲外・未設定は起動時 panic)
+#       INGEST_SHARD_COUNT (既定 1) / INGEST_SHARD_INDEX (0..COUNT。COUNT > 1 では必須。範囲外・未設定は起動時 panic),
+#       HISTORY_QUEUE_CAPACITY (4096), HISTORY_PUBLISH_MAX_INFLIGHT (8), HISTORY_PUBLISH_SHUTDOWN_TIMEOUT_SECS (15)
+# NATS は JetStream 必須 (nats-server -js)。Stream 設定 (ingest / history-writer 共通、既存 Stream は変更しない):
+#       HISTORY_STREAM_MAX_BYTES (1GiB), HISTORY_STREAM_MAX_AGE_SECS (86400 が上限), HISTORY_DLQ_MAX_BYTES (128MiB),
+#       HISTORY_DLQ_MAX_AGE_SECS (30 日), HISTORY_DUPLICATE_WINDOW_SECS (120)
+
+# history-writer ロール (JetStream → TimescaleDB。複数起動可)
+cd backend && cargo run -p hrmonitor -- history-writer
+# DATABASE_URL, NATS_URL 環境変数
+# 任意: HISTORY_WRITER_DB_MAX_CONNECTIONS (既定 3), HISTORY_WRITER_FETCH_MESSAGES (既定 32)
+# DLQ: cargo run -p hrmonitor -- history-dlq list 50 / history-dlq replay <seq>...
 
 # Migration
 cd backend && cargo run -p hrmonitor -- migrate
@@ -224,7 +251,7 @@ docker compose up --build
 - nginx が唯一のパブリックエントリポイント (SPA ビルド + 配信 + リバースプロキシ)
   - `add_header` は継承されないため、セキュリティヘッダは `nginx/security-headers.conf` を各 location で include する
 - cloudflared トンネルで nginx を公開
-- サービス間通信: NATS (Core NATS, JetStream 不使用)
+- サービス間通信: NATS (Core NATS。心拍履歴だけ JetStream `hr.history.v1` / DLQ `hr.history.dlq.v1`)
   - `hr.received.<user_id>`: pulsoid-ingest / api-backend (ingest API) → ws-gateway (心拍データ、WS broadcast 用。サブジェクトは `subjects::hr_received_for` で組み立てる)
   - `pulsoid.connection.changed`: api-backend / pulsoid-ingest (refresher) → pulsoid-ingest (トークン変更通知)
   - `perm.changed`: api-backend → ws-gateway (閲覧権限に関わる変更。ヒントのみで ws-gateway は DB を引き直す)
@@ -235,8 +262,8 @@ docker compose up --build
   - GET の OAuth コールバックは safe メソッドなので自然に対象外 (CSRF 対策は state + nonce + PKCE が担う)
   - axum 0.8 では**最後に付けた `.layer()` が最外**。Origin 検証を後から付けて認証より先に走らせている
 - 心拍更新フロー: Pulsoid WS / ingest API → `common::ingest` (Redis latest_bpm を「キャッシュより古くなければ」更新 → 更新時のみ NATS publish。
-  DB 保存は ingest API では同期、pulsoid-ingest では BatchWriter で最大 5 秒遅延) → ws-gateway broadcast → 購読クライアントにpush
-- 日別統計 (`daily-stats`) は `heart_rate_1m` から計算 (生データと完全一致)。集約のリフレッシュ窓は 25 時間 (ingest API の 24h バックフィルを取りこぼさない)
+  DB 保存は ingest API では同期、pulsoid-ingest では JetStream → history-writer で平常 1〜2 秒遅延、DB 障害中は最大 24h 保持) → ws-gateway broadcast → 購読クライアントにpush
+- 日別統計 (`daily-stats`) は `heart_rate_1m` から計算 (生データと完全一致)。集約のリフレッシュ窓は 48 時間 (ingest API の 24h バックフィルと JetStream の 24h 保持を取りこぼさない。それより古い行は writer が明示リフレッシュ)
 - DB マイグレーション: migration crate を `hrmonitor migrate` で実行。Compose の `migration` サービスは `hrmonitor` と同じイメージ
   (`pull_policy: never`、自前のビルド無し) で、`hrmonitor` は service_completed_successfully で依存
 - 共通 web コード (error / auth / access / origin) は `common` crate の `web` feature 配下。`AppError` / `AuthConfig` / `require_auth` / `AuthContext` / `UserIdParam` / `ensure_can_view_user` / `ensure_active_member` / `OriginContext` を api-backend と ws-gateway が共有利用

@@ -1,6 +1,8 @@
 #[cfg(feature = "oauth")]
 pub mod discord_oauth;
 pub mod env;
+#[cfg(feature = "history")]
+pub mod history;
 #[cfg(feature = "ingest")]
 pub mod ingest;
 pub mod messages;

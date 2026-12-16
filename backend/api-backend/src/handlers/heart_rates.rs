@@ -21,6 +21,7 @@ use crate::models::{
     HeartRateByDateQuery, HeartRateQuery, HeartRateResponse, MinuteStatsResponse,
 };
 use common::access::ViewableUserId;
+use common::ingest::HISTORY_MAX_DELAY_SECS;
 
 /// Upper bound for `heart_rates_by_date`: one sample per second for a full day.
 /// Pulsoid streams at about 1 Hz, so a real day fits; this only stops a
@@ -45,13 +46,31 @@ pub const RESULT_TRUNCATED_HEADER: HeaderName = HeaderName::from_static("x-resul
 
 /// How long after its `recorded_at` a sample can still appear or change.
 ///
-/// The ingest API accepts back-fill up to [`MAX_SAMPLE_AGE_SECS`] (24 h) old.
-/// The 10 minutes on top cover the `heart_rate_1m` refresh policy (every
-/// minute, `end_offset` 1 minute) re-materializing a bucket that such a late
-/// sample invalidated, plus pulsoid-ingest's batch delay. Anything whose whole
-/// range ends before `now - FINALIZED_AFTER_SECS` is immutable and may be
-/// cached ([`finalized_json`]).
-pub const FINALIZED_AFTER_SECS: i64 = MAX_SAMPLE_AGE_SECS + 10 * 60;
+/// Two late paths bound it:
+///
+/// * the ingest API accepts back-fill up to [`MAX_SAMPLE_AGE_SECS`] (24 h);
+/// * Pulsoid history goes through the JetStream work queue, which keeps an
+///   unprocessed message up to [`HISTORY_MAX_DELAY_SECS`] (24 h; the stream's
+///   `max_age` is capped to it at startup) before history-writer stores it.
+///
+/// 36 h = the larger of the two plus 12 h for what the stream's clock does not
+/// see: Pulsoid's own measurement delay, time in the publisher's queue, the
+/// writer's processing and the `heart_rate_1m` refresh (every minute) after a
+/// database recovery. Anything whose whole range ends before
+/// `now - FINALIZED_AFTER_SECS` is treated as immutable and may be cached
+/// ([`finalized_json`]) for up to an hour.
+///
+/// Not a guarantee: a publisher cut off from JetStream for longer, or a DLQ
+/// re-injection, can still store rows older than this. history-writer then
+/// re-materializes `heart_rate_1m` for them explicitly, and an already cached
+/// response is stale for at most its `max-age` (1 h, then revalidated by ETag).
+pub const FINALIZED_AFTER_SECS: i64 = 36 * 60 * 60;
+
+const _: () = assert!(
+    FINALIZED_AFTER_SECS >= MAX_SAMPLE_AGE_SECS + 10 * 60
+        && FINALIZED_AFTER_SECS >= HISTORY_MAX_DELAY_SECS + 10 * 60,
+    "the finalized-cache boundary must cover every late-write path"
+);
 
 /// No zone's UTC offset is beyond ±14 h. Used to bound when a calendar day in
 /// the *user's* timezone ends without looking the timezone up.
@@ -489,6 +508,11 @@ mod tests {
             !is_finalized(now - MAX_SAMPLE_AGE_SECS, now),
             "24h is not enough"
         );
+        assert!(
+            !is_finalized(now - HISTORY_MAX_DELAY_SECS - 10 * 60, now),
+            "JetStream retention plus refresh is not final yet"
+        );
+        assert_eq!(FINALIZED_AFTER_SECS, 36 * 3600);
         assert!(!is_finalized(now, now));
         assert!(!is_finalized(i64::MAX, now), "no overflow");
     }
@@ -525,6 +549,9 @@ mod tests {
         // Today and yesterday are never cacheable.
         assert!(!date_is_finalized(date, ts(2026, 12, 10, 12)));
         assert!(!date_is_finalized(date, ts(2026, 12, 11, 23)));
+        assert!(!date_is_finalized(date, ts(2026, 12, 13, 1)));
+        // 2026-12-11 14:00 + 36 h = 2026-12-13 02:00.
+        assert!(date_is_finalized(date, ts(2026, 12, 13, 2)));
         assert!(date_is_finalized(date, ts(2026, 12, 14, 0)));
     }
 

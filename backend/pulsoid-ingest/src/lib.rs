@@ -1,12 +1,13 @@
 //! Pulsoid ingest (`hrmonitor ingest`, or part of `hrmonitor all`): one
-//! WebSocket worker per connected user, the shared history `BatchWriter`, and
+//! WebSocket worker per connected user, the shared history publisher (rows →
+//! NATS JetStream `hr.history.v1`, stored by `hrmonitor history-writer`), and
 //! the proactive OAuth token refresher.
 //!
 //! A library only: the `hrmonitor` binary owns process-wide setup (logging,
 //! the metrics recorder, the `:9090` admin listener, signal handling) and
 //! calls [`run`].
 
-mod batch_writer;
+pub mod history_publisher;
 mod models;
 mod refresher;
 mod shard;
@@ -18,21 +19,23 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use batch_writer::{BatchConfig, BatchWriter, PgSink};
+use common::history::{HistoryNames, StreamSettings};
 use common::messages::{ConnectionChangeCommand, subjects};
 use common::nats_backoff::{INITIAL_BACKOFF, advance_backoff};
 use common::pulsoid_oauth::PulsoidOAuthConfig;
 use common::signal::spawn_critical_task;
 use common::token_encryption::TokenEncryption;
+use history_publisher::{HistoryPublisher, JetStreamSink, PublisherConfig};
 use shard::ShardConfig;
 use worker_manager::WorkerManager;
 
-/// Default size of the worker + batch-writer share of the pool. Override
+/// Default size of the worker share of the pool. Override
 /// with `INGEST_DB_MAX_CONNECTIONS`; the refresher's share is added on top.
 pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 5;
 
-/// Run workers, the batch writer and the token refresher until `shutdown` is
-/// cancelled, then drain them (in-flight refreshes, buffered history, NATS).
+/// Run workers, the history publisher and the token refresher until
+/// `shutdown` is cancelled, then drain them (in-flight refreshes, queued
+/// history up to its publish ack, NATS).
 pub async fn run(shutdown: CancellationToken) {
     let database_url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://hrmonitor:hrmonitor@localhost:5432/hrmonitor".into());
@@ -58,6 +61,24 @@ pub async fn run(shutdown: CancellationToken) {
         refresh_concurrency >= 1,
         "REFRESH_CONCURRENCY must be >= 1, got {refresh_concurrency}"
     );
+    // JetStream limits (validated; a bad value panics before any connection).
+    let stream_settings = StreamSettings::from_env();
+    let publisher_config = PublisherConfig {
+        capacity: common::env::positive_u32_or("HISTORY_QUEUE_CAPACITY", 4096) as usize,
+        max_inflight: common::env::positive_u32_or("HISTORY_PUBLISH_MAX_INFLIGHT", 8) as usize,
+        shutdown_timeout: Duration::from_secs(common::env::positive_u32_or(
+            "HISTORY_PUBLISH_SHUTDOWN_TIMEOUT_SECS",
+            15,
+        ) as u64),
+        ..PublisherConfig::default()
+    };
+    tracing::info!(
+        queue_capacity = publisher_config.capacity,
+        max_rows = publisher_config.max_rows,
+        max_delay_ms = publisher_config.max_delay.as_millis() as u64,
+        max_inflight = publisher_config.max_inflight,
+        "History publisher settings"
+    );
     // Which users this process owns (`INGEST_SHARD_COUNT` /
     // `INGEST_SHARD_INDEX`). Panics on an out-of-range value, before any
     // connection is opened.
@@ -72,9 +93,10 @@ pub async fn run(shutdown: CancellationToken) {
     metrics::gauge!("pulsoid_ingest_shard_index").set(shard.index() as f64);
     metrics::gauge!("pulsoid_ingest_shard_count").set(shard.count() as f64);
 
-    // One pool for the workers, the batch writer and the token refresher.
+    // One pool for the workers and the token refresher (history no longer
+    // touches the database here; history-writer has its own pool).
     //
-    // Workers + batch writer: `INGEST_DB_MAX_CONNECTIONS` (default
+    // Workers: `INGEST_DB_MAX_CONNECTIONS` (default
     // `DEFAULT_DB_MAX_CONNECTIONS`), as before the refresher moved in.
     //
     // Refresher: each in-flight refresh holds Tx A (advisory lock) on one
@@ -82,7 +104,7 @@ pub async fn run(shutdown: CancellationToken) {
     // refresh at peak. The +4 covers the scanner's `fetch_all` SELECT,
     // `write_error_state` (which acquires a fresh connection while Tx A is
     // still held), and headroom. Sizing the pool for the sum keeps a burst
-    // of refreshes from starving the history writer and vice versa.
+    // of refreshes from starving the workers' state writes and vice versa.
     //
     // This is a per-process limit. When running more than one instance
     // (e.g. one per shard), operators must keep the sum of all pool sizes
@@ -99,29 +121,48 @@ pub async fn run(shutdown: CancellationToken) {
 
     tracing::info!(pool_size, "Connected to database");
 
-    // Connect to NATS
-    let nats = async_nats::connect(&nats_url)
+    // Connect to NATS (live path: hr.received, connection.changed).
+    let nats = async_nats::ConnectOptions::new()
+        .name("hrmonitor-ingest-live")
+        .connect(&nats_url)
         .await
         .expect("Failed to connect to NATS");
 
     tracing::info!("Connected to NATS at {nats_url}");
+
+    // History gets a connection of its own (own socket and outbound buffer),
+    // so publishes waiting on JetStream never queue in front of live traffic,
+    // and a JetStream outage at startup does not stop this role.
+    let history_nats =
+        common::history::connect_dedicated(&nats_url, "hrmonitor-ingest-history").await;
+    let names = HistoryNames::production();
+    let js = async_nats::jetstream::new(history_nats.clone());
+    let stream_setup = tokio::spawn(ensure_history_stream(
+        js.clone(),
+        names.clone(),
+        stream_settings,
+    ));
 
     // Redis for latest_bpm cache writes. Lazy: does not dial out, so Redis being
     // down cannot stop this service from starting, and the manager reconnects on
     // its own afterwards. The only failure left is a malformed URL.
     let redis_conn = common::redis_conn::connect_lazy(&redis_url).expect("Invalid REDIS_URL");
 
-    // One history writer shared by every worker: rows of all users are
-    // inserted together instead of one statement per frame.
-    let (batch_writer, batch_sender) =
-        BatchWriter::spawn(PgSink(pool.clone()), BatchConfig::default());
+    // One history publisher shared by every worker: rows of all users are
+    // published together in mini-batches.
+    let sink = JetStreamSink {
+        js,
+        subject: names.subject.clone(),
+        ack_timeout: publisher_config.ack_timeout,
+    };
+    let (history_publisher, history_sender) = HistoryPublisher::spawn(sink, publisher_config);
 
     // Create worker manager and start all active workers
     let worker_manager = WorkerManager::new(
         pool.clone(),
         nats.clone(),
         redis_conn,
-        batch_sender,
+        history_sender,
         encryption.clone(),
         shard,
     );
@@ -235,6 +276,7 @@ pub async fn run(shutdown: CancellationToken) {
         task.abort();
         let _ = task.await;
     }
+    stream_setup.abort();
 
     // The refresher stops feeding new candidates but drains in-flight
     // refreshes (each may wait up to ~30s on Pulsoid; see
@@ -243,8 +285,9 @@ pub async fn run(shutdown: CancellationToken) {
     let (refresher_res, ()) = tokio::join!(refresher_task, async {
         // Stop all workers (abort + join each), so nothing new is queued...
         worker_manager.shutdown_all().await;
-        // ...then write out what is still buffered (up to `max_delay` of history).
-        batch_writer.flush_and_join().await;
+        // ...then publish what is still queued and wait for its acks (bounded
+        // by HISTORY_PUBLISH_SHUTDOWN_TIMEOUT_SECS; never waits on the DB).
+        history_publisher.close().await;
     });
     if let Err(e) = refresher_res {
         tracing::error!("Token refresher task failed during shutdown: {e}");
@@ -252,6 +295,48 @@ pub async fn run(shutdown: CancellationToken) {
 
     // Flush outbound NATS messages (including any final refresh hints)
     nats.flush().await.ok();
+    let _ = tokio::time::timeout(Duration::from_secs(2), history_nats.flush()).await;
 
     tracing::info!("pulsoid-ingest shut down gracefully");
+}
+
+/// Create the history stream if it is missing, retrying until it works.
+///
+/// Runs in the background: the live path never waits for it, and until it
+/// succeeds publishes are simply retried (`no_stream`). Never deletes or
+/// re-creates a stream; a differing configuration is reported, not changed.
+async fn ensure_history_stream(
+    js: async_nats::jetstream::Context,
+    names: HistoryNames,
+    settings: StreamSettings,
+) {
+    use common::history::{
+        EnsureError, StreamStatus, ensure_stream, jittered, next_backoff, stream_config,
+    };
+    let config = stream_config(&names, &settings);
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        match ensure_stream(&js, &config).await {
+            Ok(StreamStatus::Created) => {
+                tracing::info!(stream = %names.stream, "Created JetStream history stream");
+                return;
+            }
+            Ok(StreamStatus::Existing { mismatches }) => {
+                common::history::report_mismatches("stream", &names.stream, &mismatches);
+                return;
+            }
+            Err(EnsureError::Misconfigured(e)) => {
+                tracing::error!(
+                    "JetStream history stream cannot be set up ({e}); history is retried in \
+                     memory and will be lost once the queue is full. Live updates are unaffected"
+                );
+                backoff = Duration::from_secs(30);
+            }
+            Err(EnsureError::Transient(e)) => {
+                tracing::warn!("JetStream history stream setup failed, retrying: {e}");
+            }
+        }
+        tokio::time::sleep(jittered(backoff)).await;
+        backoff = next_backoff(backoff, Duration::from_secs(30));
+    }
 }

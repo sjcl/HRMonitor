@@ -37,11 +37,32 @@ services:
       start_period: 5s
     restart: unless-stopped
 
+  # Core NATS (live heart rates, hints) and JetStream (durable history queue
+  # HR_HISTORY + dead letters HR_HISTORY_DLQ, file storage on `nats-data`).
+  # Nothing is published to the host or the internet: 4222 (clients) and 8222
+  # (monitoring, incl. /jsz) are reachable from the Docker network only.
+  # JetStream's total disk use is capped by NATS_MAX_FILE_STORE (nats/nats.conf)
+  # so it cannot fill the disk TimescaleDB lives on.
   nats:
     image: nats:2.15.4-alpine
+    command: ["--config", "/etc/nats/hrmonitor.conf"]
+    environment:
+      - NATS_MAX_FILE_STORE=${NATS_MAX_FILE_STORE:-2GB}
+    volumes:
+      - ./nats/nats.conf:/etc/nats/hrmonitor.conf:ro
+      - nats-data:/data
     expose:
       - "4222"
+      - "8222"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- 'http://127.0.0.1:8222/healthz?js-enabled-only=true' >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
     restart: unless-stopped
+    # JetStream flushes and closes its files on SIGTERM.
+    stop_grace_period: 30s
 
   # One-shot. Reuses the image the `hrmonitor` service builds: same tag, no
   # `build:` of its own, and `pull_policy: never` so it is never looked up in
@@ -59,9 +80,11 @@ services:
     restart: "no"
 
   # Every backend role in one process: HTTP API (:3001), WebSocket fan-out
-  # (:3002) and Pulsoid ingest + token refresher. They still talk over NATS,
-  # so splitting them into `hrmonitor api` / `ws` / `ingest` containers later
-  # needs no code change; point nginx's API_UPSTREAM / WS_UPSTREAM at them.
+  # (:3002), Pulsoid ingest + token refresher + history publisher, and the
+  # history writer (JetStream -> TimescaleDB). They still talk over NATS, so
+  # splitting them into `hrmonitor api` / `ws` / `ingest` / `history-writer`
+  # containers later needs no code change; point nginx's API_UPSTREAM /
+  # WS_UPSTREAM at them. No extra container is needed for history.
   hrmonitor:
     build:
       context: ./backend
@@ -72,7 +95,7 @@ services:
       - DATABASE_URL=postgres://hrmonitor:hrmonitor@timescaledb:5432/hrmonitor
       - REDIS_URL=redis://redis:6379
       - NATS_URL=nats://nats:4222
-      - RUST_LOG=hrmonitor=info,api_backend=info,ws_gateway=info,pulsoid_ingest=info
+      - RUST_LOG=hrmonitor=info,api_backend=info,ws_gateway=info,pulsoid_ingest=info,history_writer=info
       # json for log shipping; pretty (default) for reading by eye.
       - LOG_FORMAT=${LOG_FORMAT:-pretty}
       - PUBLIC_ORIGIN=${PUBLIC_ORIGIN:?PUBLIC_ORIGIN must be set}
@@ -84,6 +107,11 @@ services:
       - PULSOID_CLIENT_SECRET=${PULSOID_CLIENT_SECRET}
       - PULSOID_REDIRECT_URI=${PULSOID_REDIRECT_URI}
       - TOKEN_ENCRYPTION_KEY=${TOKEN_ENCRYPTION_KEY}
+      # JetStream history limits (defaults in .env.example). Unset = default.
+      - HISTORY_STREAM_MAX_BYTES=${HISTORY_STREAM_MAX_BYTES:-1073741824}
+      - HISTORY_STREAM_MAX_AGE_SECS=${HISTORY_STREAM_MAX_AGE_SECS:-86400}
+      - HISTORY_DLQ_MAX_BYTES=${HISTORY_DLQ_MAX_BYTES:-134217728}
+      - HISTORY_DLQ_MAX_AGE_SECS=${HISTORY_DLQ_MAX_AGE_SECS:-2592000}
     # 9090: internal /metrics (every role's series) + /healthz. `expose` only
     # (no `ports`), and nginx never routes to it, so it is reachable from the
     # Docker network alone.
@@ -97,7 +125,7 @@ services:
       redis:
         condition: service_started
       nats:
-        condition: service_started
+        condition: service_healthy
       migration:
         condition: service_completed_successfully
     healthcheck:
@@ -109,7 +137,10 @@ services:
     restart: unless-stopped
     # On SIGTERM every role drains on one shared token. Most finish within a
     # few seconds; the token refresher waits for in-flight refreshes (each may
-    # take up to ~30s on Pulsoid) so no row is left in 'pending'. Run as a
+    # take up to ~30s on Pulsoid) so no row is left in 'pending'. In parallel
+    # the history publisher waits up to 15s for JetStream acks
+    # (HISTORY_PUBLISH_SHUTDOWN_TIMEOUT_SECS) and history-writer up to 20s for
+    # the statement in progress; both fit in the grace period. Run as a
     # single instance; a brief double-start during redeploys is safe because
     # of the Postgres advisory lock in
     # backend/pulsoid-ingest/src/refresher/refresh.rs.
@@ -150,3 +181,5 @@ services:
 volumes:
   ts-data-pg18:
   redis-data:
+  # JetStream file store: un-processed history survives restarts and redeploys.
+  nats-data:

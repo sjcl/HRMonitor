@@ -62,6 +62,14 @@ pub const HR_RECEIVED_PUBLISH_TIMEOUT: Duration = Duration::from_millis(100);
 /// Past this the write is abandoned and the sample is published anyway.
 pub const LATEST_BPM_REDIS_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// Longest a history row may take to reach the database after it was
+/// received, in normal operation: the JetStream history stream keeps an
+/// unprocessed message at most this long (`HISTORY_STREAM_MAX_AGE_SECS` is
+/// capped to it). The `heart_rate_1m` refresh window (48 h) and the API's
+/// finalized-cache boundary (36 h) are derived from it; rows that arrive even
+/// later are re-aggregated explicitly by history-writer.
+pub const HISTORY_MAX_DELAY_SECS: i64 = 86_400;
+
 /// A single heart-rate measurement, already validated by the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeartRateSample {
