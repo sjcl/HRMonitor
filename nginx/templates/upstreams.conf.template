@@ -6,10 +6,35 @@
 # API_UPSTREAM: host:port serving the HTTP API (`hrmonitor api` or `all`).
 # WS_UPSTREAM:  host:port serving WebSockets (`hrmonitor ws` or `all`).
 
+# Re-resolve the upstream names while running. Without `resolve`, nginx looks
+# the names up once at start and keeps those addresses forever, so recreating
+# the `hrmonitor` container on a deploy (new IP on the Docker network) left
+# nginx sending traffic to the old address until nginx itself was restarted.
+#
+# NGINX_LOCAL_RESOLVERS is exported by the image's entrypoint
+# (15-local-resolvers.envsh, enabled by NGINX_ENTRYPOINT_LOCAL_RESOLVERS in
+# nginx/Dockerfile) from the container's /etc/resolv.conf: 127.0.0.11 on a
+# Compose network (Docker's embedded DNS), the cluster DNS elsewhere, so the
+# address is not hard-coded to Docker.
+#
+# valid=10s overrides the record TTL (Docker's embedded DNS answers with 600s),
+# bounding how long a stale address can be used after a container is replaced.
+# ipv6=off: the Compose network is IPv4 only, and AAAA lookups would only add
+# failed attempts.
+resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ipv6=off;
+resolver_timeout 2s;
+
+# `resolve` needs the upstream state in shared memory (`zone`) so every worker
+# sees the updated addresses. A name that does not resolve yet (backend still
+# starting) does not stop nginx from starting: the server simply has no
+# address until a later lookup succeeds, and requests get 502 (503 for /api/ws/)
+# in the meantime.
 upstream backend {
-    server ${API_UPSTREAM};
+    zone backend 64k;
+    server ${API_UPSTREAM} resolve;
 }
 
 upstream ws_gateway {
-    server ${WS_UPSTREAM};
+    zone ws_gateway 64k;
+    server ${WS_UPSTREAM} resolve;
 }

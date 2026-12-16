@@ -66,6 +66,9 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
 - **ロール間は同一プロセスでも NATS 経由**。`all` と、`api` / `ws` / `ingest` を別コンテナで立てた構成は
   同じコードパスを通る。分割時は nginx の `API_UPSTREAM` / `WS_UPSTREAM` を向け直すだけで、nginx の設定ファイルは変えない
   (`nginx/templates/upstreams.conf.template` を公式イメージの envsubst が起動時に展開する)。
+  上流は `server ... resolve` + `zone` で実行中も DNS を引き直す (`resolver` は `/etc/resolv.conf` 由来の `NGINX_LOCAL_RESOLVERS`、
+  Compose では 127.0.0.11。`valid=10s`)。デプロイで `hrmonitor` コンテナが作り直されて IP が変わっても nginx の再起動は不要で、
+  最長 ~10 秒で新しいアドレスへ移る。名前が引けなくても nginx は起動し、引けるまでは 502 (WS は 503)。nginx 1.27.3 以上が必要
 - **終了**: シグナルで共通トークンを cancel → 全ロールのドレイン完了を待つ → 最後に管理リスナーを止める
   (ドレイン中の scrape にも応答する)。api / ws は数秒以内、ingest は実行中のトークンリフレッシュを待つため最大 ~30 秒。
   Compose の `stop_grace_period: 45s` はこのため。ingest は先にワーカーを生み得るタスク (NATS 購読・定期 reconcile) を止めてから

@@ -26,7 +26,8 @@ frontend/           Vite + React SPA (React Router + TanStack Query + Recharts) 
 scripts/            upgrade-timescaledb.sh (Compose の timescaledb-upgrade が実行)、test-timescaledb-upgrade.sh (CI のアップグレード試験)
 nats/               nats.conf (JetStream: File storage /data, max_file_store = NATS_MAX_FILE_STORE)
 nginx/              nginx (SPA ビルド + 配信 + リバースプロキシ) — ポート 80。上流は templates/upstreams.conf.template
-                    (API_UPSTREAM / WS_UPSTREAM、既定 hrmonitor:3001 / hrmonitor:3002) を公式イメージの envsubst が展開
+                    (API_UPSTREAM / WS_UPSTREAM、既定 hrmonitor:3001 / hrmonitor:3002) を公式イメージの envsubst が展開。
+                    上流は `resolve` で実行中も DNS を再解決 (コンテナ再作成で IP が変わっても再起動不要)
 docs/               仕様書 (API, アーキテクチャ, スキーマ, エージェントプロンプト)
 ```
 
