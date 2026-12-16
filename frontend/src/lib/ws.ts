@@ -148,6 +148,10 @@ function useWsConnection({
     const currentPath = path;
 
     let cancelled = false;
+    // True while `connect` awaits the session check, before a socket exists.
+    let checkingSession = false;
+    // Set after 4403: no reconnects on this path, not even on wake-up.
+    let stopped = false;
 
     function setStatus(status: WsStatus) {
       if (cancelled) return;
@@ -178,7 +182,9 @@ function useWsConnection({
       // fires with no status — so an ended session would look exactly like
       // an unreachable server and be retried forever. Asking over plain HTTP
       // first turns that into a decision.
+      checkingSession = true;
       const sessionStatus = await checkSession();
+      checkingSession = false;
       if (cancelled) return;
       if (sessionStatus === "unauthenticated") {
         redirectToLogin();
@@ -223,6 +229,7 @@ function useWsConnection({
         if (closeAction(event.code) === "stop") {
           // Access is gone for this path. A new path (e.g. navigating to
           // another user) re-runs this effect and connects afresh.
+          stopped = true;
           if (!cancelled) onRevokedRef.current?.();
           return;
         }
@@ -234,10 +241,49 @@ function useWsConnection({
       };
     }
 
+    /**
+     * Reconnect now instead of waiting out the backoff.
+     *
+     * After hours in a background tab (or a sleeping laptop) the socket is
+     * long gone and the backoff has grown to its ceiling, so the user would
+     * come back to a stale page for up to 30 seconds. Coming back is exactly
+     * when a fresh attempt is worth making. Only acts when a retry is pending
+     * or the socket is already dead; a live or in-flight connection is left
+     * alone, so repeated events cannot open duplicates.
+     */
+    function wakeUp() {
+      if (cancelled || stopped || checkingSession) return;
+      if (document.visibilityState !== "visible") return;
+      const ws = wsRef.current;
+      // 2 = CLOSING, 3 = CLOSED: dead, possibly without a close event yet
+      // (a page restored from the back/forward cache).
+      const socketDead = ws !== null && ws.readyState >= 2;
+      if (reconnectTimerRef.current === null && !socketDead) return;
+      if (ws) {
+        wsRef.current = null;
+        ws.close();
+        // It never got to report its close; count this as a reconnect.
+        wasDisconnectedRef.current = true;
+      }
+      backoffRef.current = INITIAL_BACKOFF_MS;
+      void connect();
+    }
+
+    function onPageShow(event: PageTransitionEvent) {
+      if (event.persisted) wakeUp();
+    }
+
+    document.addEventListener("visibilitychange", wakeUp);
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("online", wakeUp);
+
     connect();
 
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", wakeUp);
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("online", wakeUp);
       if (reconnectTimerRef.current) {
         clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;

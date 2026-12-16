@@ -9,7 +9,14 @@
  */
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ApiError, TransientError, redirectToLogin } from "./http";
+import {
+  ApiError,
+  AUTH_PROXY_REDIRECT,
+  TransientError,
+  isAuthProxyRedirect,
+  redirectToLogin,
+  reloadForReauth,
+} from "./http";
 import { getSelfUser, type SelfUser } from "./api";
 
 export const CURRENT_USER_KEY = ["current-user"] as const;
@@ -45,14 +52,23 @@ export class LogoutUnavailableError extends Error {
 }
 
 async function postLogout(url: string): Promise<Response> {
+  let res: Response;
   try {
-    return await fetch(url, {
+    res = await fetch(url, {
       method: "POST",
       headers: { "X-Requested-With": "hrmonitor" },
+      redirect: AUTH_PROXY_REDIRECT,
     });
   } catch {
     throw new LogoutUnavailableError();
   }
+  if (isAuthProxyRedirect(res)) {
+    // The authentication proxy in front of the site wants the user to sign in
+    // again; the request never reached the API, so nothing was revoked.
+    reloadForReauth();
+    throw new LogoutUnavailableError();
+  }
+  return res;
 }
 
 /**
