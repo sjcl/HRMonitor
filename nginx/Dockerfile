@@ -24,9 +24,13 @@ COPY nginx/security-headers.conf /etc/nginx/security-headers.conf
 # Upstream addresses, rendered at start into /etc/nginx/conf.d/ by the image's
 # envsubst entrypoint step. The defaults target the single `hrmonitor all`
 # container; set API_UPSTREAM / WS_UPSTREAM to route to split role containers.
+# NGINX_ENTRYPOINT_LOCAL_RESOLVERS makes the entrypoint export
+# NGINX_LOCAL_RESOLVERS (the nameservers in /etc/resolv.conf) before envsubst,
+# for the template's `resolver`. Upstream `resolve` needs nginx >= 1.27.3.
 COPY nginx/templates /etc/nginx/templates
 ENV API_UPSTREAM=hrmonitor:3001 \
-    WS_UPSTREAM=hrmonitor:3002
+    WS_UPSTREAM=hrmonitor:3002 \
+    NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1
 COPY --from=builder /app/dist /usr/share/nginx/html
 
 HEALTHCHECK --interval=10s --timeout=3s --retries=3 \
