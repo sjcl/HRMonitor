@@ -67,6 +67,9 @@ pub struct WriterConfig {
     /// How often the stream / consumer configuration is re-checked while
     /// consuming (a fatal difference stops consumption).
     pub config_recheck: Duration,
+    /// How long a stop (shutdown, or a configuration turned unsafe) waits for
+    /// the batch in hand before the consumer task is aborted.
+    pub drain_timeout: Duration,
     /// Rows recorded longer ago than this are past the `heart_rate_1m`
     /// refresh policy's window (48 h, minus margin): their minutes are
     /// re-materialized explicitly after the commit, before the ack.
@@ -85,6 +88,7 @@ impl Default for WriterConfig {
             progress_max: Duration::from_secs(300),
             misconfigured_retry: Duration::from_secs(30),
             config_recheck: Duration::from_secs(60),
+            drain_timeout: crate::SHUTDOWN_TIMEOUT,
             aggregate_refresh_older_than: Duration::from_secs(47 * 3600),
         }
     }
