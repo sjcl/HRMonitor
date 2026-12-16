@@ -1,6 +1,6 @@
 services:
   timescaledb:
-    image: timescale/timescaledb:2.29.2-pg18
+    image: timescale/timescaledb:2.32.3-pg18
     environment:
       - POSTGRES_USER=hrmonitor
       - POSTGRES_PASSWORD=hrmonitor
@@ -78,7 +78,7 @@ services:
   # literally (a YAML alias would hide it). Renovate bumps both lines in one
   # PR, and CI fails if they ever differ.
   timescaledb-upgrade:
-    image: timescale/timescaledb:2.29.2-pg18
+    image: timescale/timescaledb:2.32.3-pg18
     entrypoint: ["/bin/sh", "/scripts/upgrade-timescaledb.sh"]
     environment:
       - PGHOST=timescaledb
