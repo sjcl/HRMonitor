@@ -388,6 +388,7 @@ ws-gateway は 30 秒ごとに Ping を送り、クライアントから 90 秒�
 
 Pulsoid の心拍履歴は NATS JetStream の永続キューを経由して TimescaleDB に保存する。ライブ配信 (Redis CAS + Core NATS `hr.received`) と
 HTTP ingest の同期 DB 保存はこの経路を通らない。
+障害注入・性能の実測結果と再現手順は docs/history-jetstream-validation.md。
 
 ```
 Pulsoid WS → ワーカー ─┬─ ライブ経路 (従来どおり): latest_bpm CAS (best-effort) → Core NATS hr.received.<user_id> → ws-gateway
