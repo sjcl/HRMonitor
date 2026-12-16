@@ -68,6 +68,25 @@ sql() {
     docker exec -i "$NAME" psql -X -v ON_ERROR_STOP=1 -At -h 127.0.0.1 -U hrmonitor -d "${2:-$DB}" -c "$1"
 }
 
+# The database's own background jobs run during the test (as in production),
+# so the heart_rate_1m refresh policy can hold the same window as a refresh or
+# run_job issued here. TimescaleDB refuses the second one ("due to a
+# concurrent refresh") instead of waiting; try again shortly.
+sql_job() {
+    local out
+    for _ in $(seq 1 30); do
+        if out="$(sql "$1" 2>&1)"; then
+            printf '%s\n' "$out"
+            return 0
+        fi
+        grep -q 'concurrent refresh' <<<"$out" || { printf '%s\n' "$out" >&2; return 1; }
+        echo "busy (concurrent refresh), retrying: $1" >&2
+        sleep 1
+    done
+    printf '%s\n' "$out" >&2
+    return 1
+}
+
 upgrade() {
     docker run --rm --network "container:$NAME" \
         -e PGHOST=127.0.0.1 -e PGPORT=5432 -e PGUSER=hrmonitor -e PGPASSWORD=hrmonitor -e PGDATABASE=$DB \
@@ -142,7 +161,7 @@ FROM unnest(ARRAY['upgrade-test-a', 'upgrade-test-bb']) AS u,
      generate_series(date_trunc('hour', now()) - interval '21 days',
                      date_trunc('hour', now()) - interval '1 hour',
                      interval '5 minutes') AS t"
-sql "CALL refresh_continuous_aggregate('heart_rate_1m', NULL, NULL)"
+sql_job "CALL refresh_continuous_aggregate('heart_rate_1m', NULL, NULL)"
 sql "SELECT count(compress_chunk(c, if_not_compressed => true))
      FROM show_chunks('heart_rate_records', older_than => interval '7 days') c"
 sql "SELECT count(compress_chunk(c, if_not_compressed => true))
@@ -214,7 +233,7 @@ upsert upgrade-test-a "$NEW_TS" 77 "$(date -u +%FT%TZ)" >/dev/null
 echo ok
 
 step "continuous aggregate refresh over the rewritten (compressed) range"
-sql "CALL refresh_continuous_aggregate('heart_rate_1m',
+sql_job "CALL refresh_continuous_aggregate('heart_rate_1m',
         '$OLD_TS'::timestamptz - interval '1 day', '$OLD_TS'::timestamptz + interval '1 day')"
 MISMATCH="$(sql "
     SELECT count(*) FROM (
@@ -230,7 +249,7 @@ echo ok
 
 step "background jobs run on the new version"
 for job in $(sql "SELECT job_id FROM timescaledb_information.jobs WHERE job_id >= 1000 ORDER BY 1"); do
-    sql "CALL run_job($job)" >/dev/null
+    sql_job "CALL run_job($job)" >/dev/null
     echo "job $job ok"
 done
 
