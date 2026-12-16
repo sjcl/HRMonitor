@@ -106,8 +106,10 @@ async fn main() {
             let mut sub = live.subscribe(live_subject.clone()).await.unwrap();
             // Each probe carries its sequence number: after a reconnect, probes
             // buffered during the outage arrive late and must not be matched
-            // to the current one.
-            for seq in 0u64.. {
+            // to the current one. Runs until the task is aborted.
+            let mut seq: u64 = 0;
+            loop {
+                seq += 1;
                 let sent = Instant::now();
                 if live
                     .publish(live_subject.clone(), seq.to_string().into())
