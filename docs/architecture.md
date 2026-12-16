@@ -258,15 +258,18 @@ Pulsoid WS → pulsoid-ingest ワーカー ─(即時)→ Redis 更新 (latest_b
 pulsoid-ingest はライブ経路と履歴の永続化を分離している (以前は 1 フレームごとに 1 トランザクションで、ユーザー数 × 1 Hz が
 5 接続のプールに流れていた):
 
-1. フレームをパースしたら、まず `common::ingest::record_live` (latest_bpm CAS → `hr.received`) を実行する。
-   WS 配信のレイテンシは従来どおり。Redis が失敗・200ms 以内に応答しなくてもライブ配信は止めない (下記「Redis 障害時」)。
-2. 履歴行は `BatchSender::enqueue` (`try_send`、容量 4096) で共有 `BatchWriter` に渡す。チャネルが満杯ならブロックせず捨てて
+1. フレームをパース・検証した時点で、ワーカーの `ReceiveClock` から受信時刻 (`received_at_us`、マイクロ秒、ユーザーごとに狭義単調増加) を確定する。
+   以後のリトライ・再配信で作り直さない (下記「履歴の到着順と冪等性」)。
+2. 履歴行は `BatchSender::enqueue` (`try_send`、容量 4096) で共有 `BatchWriter` に渡す。ライブ処理より**先に**投入するので、
+   Redis の遅延が履歴の投入を遅らせることはない。チャネルが満杯ならブロックせず捨てて
    `pulsoid_batch_dropped_total` を加算し警告する (過負荷が続いても警告は 1 回、次のフラッシュ成功で再アーム)。
    ワーカーの読み取りループや Ping/Pong は DB の速度に左右されない。Redis 失敗時も履歴は投入し、フレームのエラー扱いにもしない。
-3. `BatchWriter` はバッファが 500 件に達するか、最古の行から 5 秒経つかの早い方で `insert_samples_multi`
+3. 続けて `common::ingest::record_live` (latest_bpm CAS → `hr.received`) を実行する。
+   WS 配信のレイテンシは従来どおり。Redis が失敗・200ms 以内に応答しなくてもライブ配信は止めない (下記「Redis 障害時」)。
+4. `BatchWriter` はバッファが 500 件に達するか、最古の行から 5 秒経つかの早い方で `insert_samples_multi`
    (複数ユーザー混在の `UNNEST` 1 クエリ) を実行する。DB エラーは 200ms → 400ms のバックオフで最大 2 回リトライし、
    それでも失敗したらそのバッチを破棄して `pulsoid_batch_flush_errors_total` を記録する (メモリを無制限に膨らませない)。
-4. 終了時は `shutdown_all()` (全ワーカー停止) → `flush_and_join()` (受付停止 → チャネルを drain → 残りをフラッシュ) の順なので、
+5. 終了時は `shutdown_all()` (全ワーカー停止) → `flush_and_join()` (受付停止 → チャネルを drain → 残りをフラッシュ) の順なので、
    終了直前の最大 5 秒分の履歴も失わない。
 
 そのため `heart_rate_records` は最大 5 秒程度遅れて反映される (ライブ値と `latest_bpm` は即時)。
@@ -280,8 +283,7 @@ pulsoid-ingest の Pulsoid WS ワーカーは接続中、30 秒ごとに WebSock
 1. 全サンプルを `UNNEST` で 1 クエリにまとめて `heart_rate_records` へ INSERT (失敗したら何も保存されずエラー)。
    `(user_id, recorded_at)` は一意 (`idx_hr_user_time`) で、書き込みは `ON CONFLICT DO UPDATE` の冪等な upsert。
    同一バッチ内の同じ秒は `WITH ORDINALITY` + `DISTINCT ON` で最後の 1 件に絞る (同じ行を 1 文で 2 回更新するとエラーになるため)。
-   同じ値の再送は何もしない (`received_at` も連続集約も触らない)。pulsoid-ingest の `insert_samples_multi` も同じ規則なので、
-   コミット済みのフラッシュをリトライしても履歴は重複しない。
+   既存行との競合は「`received_at` が厳密に新しい書き込みだけが勝つ」(下記「履歴の到着順と冪等性」)。リクエスト全体が 1 つの受信時刻 (マイクロ秒) を共有する。
 2. バッチ中で `recorded_at` が最大のサンプルだけを最新値の候補にする。`latest_bpm_ttl_secs` で 6 時間以上前なら最新値を更新しない。
 3. Redis の Lua (`UPDATE_LATEST_SCRIPT`) で「キャッシュの `recorded_at` の方が**厳密に**新しければ何もしない、そうでなければ `SET EX`」を原子的に行う。
    同じ秒の値は上書きする (Pulsoid の `measured_at` は秒に切り捨てるため、同じ秒に 2 つの実測値が来うる)。
@@ -289,6 +291,36 @@ pulsoid-ingest の Pulsoid WS ワーカーは接続中、30 秒ごとに WebSock
    2 で Stale と判定したとき (Redis に問い合わせる前にローカルで判定) と、3 が「キャッシュの方が新しい」(Superseded) と答えたときは publish しない。
 
 これによりバックフィルや到着順の入れ替わりで現在値が巻き戻ることはない。
+
+#### 履歴の到着順と冪等性 (`received_at` マイクロ秒)
+
+`heart_rate_records.received_at` (`TIMESTAMPTZ`、マイクロ秒精度) を行のバージョンとして使う。`recorded_at` は従来どおり秒単位で、
+API・WS・Redis の時刻表現は変えていない (`received_at` を秒で読む箇所は `FLOOR(EXTRACT(EPOCH ...))`)。スキーマ変更は無い。
+
+- **受信時刻の確定**: Pulsoid はフレームをパース・検証した時点、HTTP ingest はリクエストを受けた時点の壁時計 (`common::time::unix_now_micros`)。
+  ライブ処理や publish / flush の完了時刻は使わない。行に載せたまま運び、リトライ・再配信・Consumer 側で再生成しない。
+  PostgreSQL へは `timestamptz 'epoch' + n * interval '1 microsecond'` で渡す (`to_timestamp(double)` の丸めを避ける。±285 年の範囲で正確)。
+- **Pulsoid ワーカー内の単調性**: `ReceiveClock` が `max(now_us, 直前 + 1)` を返す (`saturating_add`、`i64::MAX` で飽和)。
+  ワーカー (= 1 ユーザー) の寿命中は再接続をまたいで狭義単調増加。NTP で時計が戻っても、同じマイクロ秒が 2 回返っても順序は崩れない。
+- **upsert の規則** (`ON_CONFLICT_LATER_RECEIVED_WINS`、`insert_samples` / `insert_samples_multi` 共通):
+  `ON CONFLICT (user_id, recorded_at) DO UPDATE SET bpm, received_at WHERE EXCLUDED.received_at > heart_rate_records.received_at`
+  - 同じ書き込みの再配信 (同じ `received_at`) は UPDATE しない (行バージョンも連続集約の invalidation も発生しない)。
+  - 受信時刻が古い書き込みは、後から DB に届いても既存行を変えない (巻き戻らない)。
+  - 新しい書き込みは **bpm が同じでも** `received_at` を前進させる。旧来の `bpm IS DISTINCT FROM` 条件を残すと、
+    A(80) → C(80) → B(85) の順に処理されたとき C が無視され B が勝ってしまう。どの処理順でも最終値は C の 80。
+- **バッチ内の重複排除**: `insert_samples_multi` は `DISTINCT ON (user_id, recorded_at) ... ORDER BY received_us DESC, ord DESC`。
+  複数メッセージを結合した配列の位置だけでは決めない。同じ `received_at` 同士 (1 つの HTTP リクエスト内) は従来どおり後ろの 1 件。
+- **保証できる範囲と同値時の規則**:
+  - 1 つの Pulsoid ワーカー内では完全に順序付く (同値は起きない)。
+  - 異なるプロセス・ホスト間 (HTTP ingest と Pulsoid、ワーカーの引き継ぎ、再起動の前後) は壁時計の同期精度の範囲でしか順序付かない。
+    時計が戻った状態で再起動したワーカーの新しい値が、それより「未来」の受信時刻を持つ既存行に負けることはありうる。
+  - 異なる書き込みが同じマイクロ秒になった場合は**既に保存されている行を残す** (`>` で比較)。1 文の中で同値なら配列の後ろ。
+  - 移行前の行は秒精度の `received_at` を持つが、同じ秒以降に受信したマイクロ秒の書き込みは常にそれより大きいので、新しい書き込みが勝つ。
+- **HTTP 再送の挙動変更**: 以前は同一ペイロードの再送が no-op で、最初の `received_at` を保持していた。現在は再送も新しい受信時刻を持つ
+  「より新しい報告」なので `received_at` が前進する (`bpm` は同じ。行は増えない)。影響は (a) `received_at` の意味が「最初の受信」から
+  「最後に採用した受信」に変わる (API は `received_at` を返さないので外部仕様は不変)、(b) その分の行の UPDATE と
+  `heart_rate_1m` の該当分の invalidation (次の集約リフレッシュで同じ値が再計算されるだけで、集計結果は変わらない)。
+  応答の `accepted` は従来どおり送ったサンプル数。
 
 #### Redis 障害時 (キャッシュは best-effort)
 

@@ -28,8 +28,25 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      # The history upsert / daily-stats tests (api-backend/tests/) need a real
+      # TimescaleDB: the ordering rules live in SQL. Same image as Compose.
+      # They fail rather than skip when CI is set but DATABASE_URL is not.
+      timescaledb:
+        image: timescale/timescaledb:2.29.2-pg18
+        env:
+          POSTGRES_USER: hrmonitor
+          POSTGRES_PASSWORD: hrmonitor
+          POSTGRES_DB: hrmonitor
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U hrmonitor -d hrmonitor"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     env:
       REDIS_URL: redis://127.0.0.1:6379
+      DATABASE_URL: postgres://hrmonitor:hrmonitor@127.0.0.1:5432/hrmonitor
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -44,6 +61,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: cargo build
         run: cargo build --locked --all-targets
+      - name: migrate test database
+        run: cargo run --locked -p hrmonitor -- migrate
       - name: cargo test
         run: cargo test --locked
       # `hrmonitor` builds every role by default. A WebSocket-only build must

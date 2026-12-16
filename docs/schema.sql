@@ -72,6 +72,8 @@ CREATE TABLE heart_rate_records (
     user_id     TEXT NOT NULL,
     recorded_at TIMESTAMPTZ NOT NULL,
     bpm         INTEGER NOT NULL,
+    -- Microsecond precision: the row's version. A write replaces a stored row
+    -- only if it was received strictly later (common::ingest).
     received_at TIMESTAMPTZ NOT NULL
 );
 

@@ -222,7 +222,7 @@ async fn warm_latest_bpm_cache(
     let mut stream = sqlx::query_as::<_, WarmUpRow>(
         "SELECT DISTINCT ON (user_id) user_id, bpm, \
          EXTRACT(EPOCH FROM recorded_at)::BIGINT AS recorded_at, \
-         EXTRACT(EPOCH FROM received_at)::BIGINT AS received_at \
+         FLOOR(EXTRACT(EPOCH FROM received_at))::BIGINT AS received_at \
          FROM heart_rate_records \
          WHERE recorded_at >= NOW() - INTERVAL '6 hours' \
          ORDER BY user_id, recorded_at DESC, received_at DESC, id DESC",
