@@ -47,10 +47,22 @@ const PERM_BROADCAST_CAPACITY: usize = 1024;
 /// Session revocations are one event per logout; same reasoning as above.
 const SESSION_BROADCAST_CAPACITY: usize = 1024;
 
-/// How often an open socket re-validates its session in Redis (and, when it
-/// watches someone else, its permission in Postgres). The safety net under
-/// the Pub/Sub and NATS events that normally make both immediate.
+/// How often an open socket re-validates its session in Redis. The safety net
+/// under the Pub/Sub revocation event that normally makes it immediate.
 pub const RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Default for `WS_REAUTH_INTERVAL_SECS`: how often a socket that watches
+/// someone else (or a group) re-runs its permission query in Postgres.
+///
+/// Only the safety net under `perm.changed`, which re-checks immediately, and
+/// under its `Lagged` handling, which re-checks everything when events were
+/// dropped. Left for this tick: a `perm.changed` lost in NATS (Core NATS is
+/// at-most-once) and a user joining a group's view through a visibility
+/// change, which `affects_group_view` defers to it. Both are bounded by this
+/// interval; 300 s instead of 30 s is a tenth of the steady-state queries.
+/// Separate from [`RECHECK_INTERVAL`]: a session check is one Redis read, and
+/// session revocation keeps its 30 s bound.
+pub const DEFAULT_REAUTH_INTERVAL: Duration = Duration::from_secs(300);
 
 pub struct WsState {
     pub db: sqlx::PgPool,
@@ -71,6 +83,8 @@ pub struct WsState {
     pub auth_config: AuthConfig,
     /// See [`RECHECK_INTERVAL`]. A field so tests can shorten it.
     recheck_interval: Duration,
+    /// See [`DEFAULT_REAUTH_INTERVAL`]; `WS_REAUTH_INTERVAL_SECS` overrides it.
+    reauth_interval: Duration,
     /// Canonical browser origin (`scheme://host[:port]`) allowed to open
     /// WebSocket connections. Derived from `PUBLIC_ORIGIN` at startup.
     pub allowed_ws_origin: String,
@@ -538,10 +552,15 @@ pub async fn run(shutdown: CancellationToken) {
     let public_origin = url::Url::parse(&allowed_ws_origin).expect("canonical origin must parse");
     let auth_config = AuthConfig::from_env(&public_origin);
     let (session_tx, _) = tokio_broadcast::channel::<SessionSignal>(SESSION_BROADCAST_CAPACITY);
+    let reauth_interval = Duration::from_secs(u64::from(common::env::positive_u32_or(
+        "WS_REAUTH_INTERVAL_SECS",
+        DEFAULT_REAUTH_INTERVAL.as_secs() as u32,
+    )));
     tracing::info!(
         allowed_ws_origin = %allowed_ws_origin,
         session_cookie = %auth_config.session_cookie_name,
         max_connections_per_user,
+        reauth_interval_secs = reauth_interval.as_secs(),
         "Auth config and WS origin allowlist loaded"
     );
 
@@ -554,6 +573,7 @@ pub async fn run(shutdown: CancellationToken) {
         conn_limiter: Arc::new(ConnectionLimiter::new(max_connections_per_user)),
         auth_config,
         recheck_interval: RECHECK_INTERVAL,
+        reauth_interval,
         allowed_ws_origin,
         shutdown: shutdown.clone(),
     });

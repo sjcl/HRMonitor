@@ -9,6 +9,7 @@ pub mod cache_control;
 pub mod cookies;
 pub mod db;
 pub mod handlers;
+pub mod ingest_token_cache;
 pub mod models;
 pub mod telemetry;
 pub mod validation;
@@ -42,6 +43,9 @@ pub struct AppState {
     /// `return_to` validation, so the two can never disagree.
     pub public_origin: url::Url,
     pub allowed_origin: String,
+    /// Valid ingest tokens, so `POST /api/ingest/heart-rates` usually skips
+    /// the token query. Process-local; see `ingest_token_cache`.
+    pub ingest_tokens: ingest_token_cache::IngestTokenCache,
 }
 
 impl AuthContext for AppState {
@@ -163,6 +167,7 @@ pub async fn run(shutdown: CancellationToken) {
         token_encryption,
         public_origin,
         allowed_origin,
+        ingest_tokens: ingest_token_cache::IngestTokenCache::default(),
     });
 
     // Periodic cleanup. Sessions are no longer stored in Postgres — Redis

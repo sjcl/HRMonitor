@@ -268,7 +268,7 @@ pub async fn my_heart_rate_ws(
 }
 
 // ---------------------------------------------------------------------------
-// /api/ws/users/{id} — specific user's heart rate (reauth on perm.changed + every 30s)
+// /api/ws/users/{id} — specific user's heart rate (reauth on perm.changed + every WS_REAUTH_INTERVAL_SECS, default 5 min)
 // ---------------------------------------------------------------------------
 
 pub async fn user_heart_rate_ws(
@@ -292,7 +292,7 @@ pub async fn user_heart_rate_ws(
 }
 
 // ---------------------------------------------------------------------------
-// /api/ws/groups/{id} — group heart rates (reauth on perm.changed + every 30s)
+// /api/ws/groups/{id} — group heart rates (reauth on perm.changed + every WS_REAUTH_INTERVAL_SECS, default 5 min)
 // ---------------------------------------------------------------------------
 
 pub async fn group_heart_rate_ws(
@@ -367,7 +367,11 @@ async fn handle_single_user_ws(
         return;
     }
 
-    let (mut reauth_interval, mut self_heal_interval) = make_ws_intervals(&state).await;
+    let WsIntervals {
+        mut session_check,
+        reauth: mut reauth_tick,
+        mut self_heal,
+    } = WsIntervals::new(&state).await;
     let mut keepalive = Keepalive::new();
 
     loop {
@@ -432,11 +436,13 @@ async fn handle_single_user_ws(
                     Err(BroadcastStreamRecvError::Lagged(n)) => warn_lagged(n),
                 }
             }
-            _ = reauth_interval.tick() => {
+            _ = session_check.tick() => {
                 check_session = true;
-                recheck = reauth.is_some();
             }
-            _ = self_heal_interval.tick() => {
+            _ = reauth_tick.tick(), if reauth.is_some() => {
+                recheck = true;
+            }
+            _ = self_heal.tick() => {
                 let snap = match read_snapshot(&state, std::slice::from_ref(&target_user_id)).await {
                     Ok(snap) => snap,
                     Err(e) => {
@@ -608,7 +614,11 @@ async fn handle_group_ws(
         return;
     }
 
-    let (mut reauth_interval, mut self_heal_interval) = make_ws_intervals(&state).await;
+    let WsIntervals {
+        mut session_check,
+        reauth: mut reauth_tick,
+        mut self_heal,
+    } = WsIntervals::new(&state).await;
     let mut keepalive = Keepalive::new();
 
     loop {
@@ -666,11 +676,13 @@ async fn handle_group_ws(
                     Err(BroadcastStreamRecvError::Lagged(n)) => warn_lagged(n),
                 }
             }
-            _ = reauth_interval.tick() => {
+            _ = session_check.tick() => {
                 check_session = true;
+            }
+            _ = reauth_tick.tick() => {
                 resync = true;
             }
-            _ = self_heal_interval.tick() => {
+            _ = self_heal.tick() => {
                 let user_ids: Vec<String> = members.iter().cloned().collect();
                 let snap = match read_snapshot(&state, &user_ids).await {
                     Ok(snap) => snap,
@@ -839,12 +851,32 @@ where
 // Helpers
 // ---------------------------------------------------------------------------
 
-async fn make_ws_intervals(state: &WsState) -> (Interval, Interval) {
-    let mut reauth = interval(state.recheck_interval);
-    reauth.tick().await;
-    let mut self_heal = interval(SELF_HEAL_INTERVAL);
-    self_heal.tick().await;
-    (reauth, self_heal)
+/// The periodic work of one socket. Every interval starts one period from
+/// now (the first, immediate tick is consumed here).
+struct WsIntervals {
+    /// Session still valid in Redis ([`crate::RECHECK_INTERVAL`]).
+    session_check: Interval,
+    /// Permission still granted in Postgres ([`crate::DEFAULT_REAUTH_INTERVAL`]).
+    /// Only polled by sockets that watch someone else.
+    reauth: Interval,
+    /// Latest values re-read from Redis.
+    self_heal: Interval,
+}
+
+impl WsIntervals {
+    async fn new(state: &WsState) -> Self {
+        let mut session_check = interval(state.recheck_interval);
+        session_check.tick().await;
+        let mut reauth = interval(state.reauth_interval);
+        reauth.tick().await;
+        let mut self_heal = interval(SELF_HEAL_INTERVAL);
+        self_heal.tick().await;
+        Self {
+            session_check,
+            reauth,
+            self_heal,
+        }
+    }
 }
 
 /// Writes one frame, giving up after [`SEND_TIMEOUT`]. `Ok` only if the frame

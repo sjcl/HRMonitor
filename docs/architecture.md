@@ -320,7 +320,10 @@ NATS 側も同じ単位で絞る。サブジェクトはユーザーごと (`hr.
 - 再確認が Redis 障害で **2 回連続**失敗したら **1013** (Try Again Later) で閉じる。障害中に検証できないまま配信を続けない。障害中の新規 upgrade は 503。
 - SPA は 4401 を受けると `/api/auth/session` を確認し、401 ならログイン画面へ、503 ならバックオフして再接続する (無限の認証リトライはしない)。
 
-他人のデータやグループを見る接続の再認可は、api-backend が DB コミット後に publish する `perm.changed` を契機に即時に行う。イベントは「何が変わったか」だけを伝えるヒントで、ws-gateway は必ず DB を引き直して判断する (イベント自体が権限を与えたり奪ったりすることはない)。権限を失っていれば close code **4403** で切断する。NATS は at-most-once なので、30 秒ごとの再認可もセーフティネットとして残している。
+他人のデータやグループを見る接続の再認可は、api-backend が DB コミット後に publish する `perm.changed` を契機に即時に行う。イベントは「何が変わったか」だけを伝えるヒントで、ws-gateway は必ず DB を引き直して判断する (イベント自体が権限を与えたり奪ったりすることはない)。権限を失っていれば close code **4403** で切断する。NATS は at-most-once なので、定期の再認可もセーフティネットとして残している。間隔は `WS_REAUTH_INTERVAL_SECS` (既定 300 秒)。
+`perm.changed` による即時再認可と、イベント取りこぼし (`Lagged`) 時の全件再認可があるため、定期分は NATS でイベントが失われた場合と
+「公開範囲の変更でグループに表示されるメンバーが増える」場合 (`affects_group_view` が定期分に任せている) だけを拾えばよく、
+30 秒から 5 分に延ばして定常時の権限クエリを 1/10 にした。セッションの再確認 (Redis) はこれとは別の 30 秒周期のまま。
 
 | イベント (`kind`) | 発生元 | 単一ユーザー接続 | グループ接続 |
 |---|---|---|---|
@@ -435,6 +438,7 @@ Pub/Sub チャネル: `auth:session_revoked:v2` (セッション失効通知。a
 | api-backend | `http_request_duration_seconds` | histogram | `method`, `route` |
 | api-backend | `ingest_samples_total` | counter (サンプル数) | `source="http"`, `outcome` = `accepted` / `stale` / `superseded` / `latest_error` / `db_error` |
 | api-backend | `ingest_auth_failures_total` | counter | `reason` = `missing` / `invalid` / `revoked` / `expired` |
+| api-backend | `ingest_token_cache_total` | counter | `result` = `hit` / `miss` (ingest トークンのプロセス内キャッシュ。hit は DB 参照なし) |
 | ws-gateway | `ws_active_connections` | gauge | `endpoint` = `me` / `users` / `groups` |
 | ws-gateway | `ws_hub_watched_users` | gauge | — (`HrHub` のマップサイズ) |
 | ws-gateway | `ws_nats_hr_subscriptions` | gauge | — (保持中の `hr.received.<user_id>` 購読数。反映遅延ぶんを除き `ws_hub_watched_users` と一致) |

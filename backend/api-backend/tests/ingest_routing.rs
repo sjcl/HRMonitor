@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use api_backend::compose_app;
 use api_backend::handlers::ingest::{IngestTokenContext, generate_token};
+use api_backend::ingest_token_cache::IngestTokenCache;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use axum::routing::post;
@@ -27,6 +28,7 @@ const BROWSER: &str = "/api/browser-action";
 
 struct TestState {
     db: sqlx::PgPool,
+    ingest_tokens: IngestTokenCache,
 }
 
 impl OriginContext for TestState {
@@ -39,9 +41,21 @@ impl IngestTokenContext for TestState {
     fn db(&self) -> &sqlx::PgPool {
         &self.db
     }
+    fn ingest_token_cache(&self) -> &IngestTokenCache {
+        &self.ingest_tokens
+    }
 }
 
 fn app(db: sqlx::PgPool) -> Router {
+    app_with(Arc::new(TestState {
+        db,
+        ingest_tokens: IngestTokenCache::default(),
+    }))
+}
+
+/// Same routes over a given state, for tests that look at the token cache
+/// across several requests.
+fn app_with(state: Arc<TestState>) -> Router {
     let browser = Router::new().route(BROWSER, post(|| async { "browser ok" }));
     let ingest =
         Router::new().route(
@@ -51,7 +65,7 @@ fn app(db: sqlx::PgPool) -> Router {
                  Json(_): Json<serde_json::Value>| async move { user.id },
             ),
         );
-    compose_app(Arc::new(TestState { db }), browser, ingest)
+    compose_app(state, browser, ingest)
 }
 
 /// A pool that never connects. Any test that reaches the database with it
@@ -299,6 +313,72 @@ async fn oversized_body_is_rejected() {
     );
     let resp = post_with(&db, &token, Body::from(big)).await;
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    fx.cleanup().await;
+}
+
+fn post_req(token: &str) -> axum::http::Request<Body> {
+    req(INGEST)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(r#"{"samples":[]}"#))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_cached_token_needs_no_database() {
+    let Some(db) = db().await else { return };
+    let fx = Fixture::new(db.clone()).await;
+    let (_, token) = fx.token(None, false).await;
+
+    // A pool of its own, so closing it cannot disturb the fixture.
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let state = Arc::new(TestState {
+        db: pool.clone(),
+        ingest_tokens: IngestTokenCache::default(),
+    });
+    let app = app_with(state);
+
+    let first = app.clone().oneshot(post_req(&token)).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+
+    // Any query now fails; the next request must not make one.
+    pool.close().await;
+    let second = app.clone().oneshot(post_req(&token)).await.unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(body_string(second).await, fx.user_id);
+
+    fx.cleanup().await;
+}
+
+#[tokio::test]
+async fn revocation_through_this_process_is_immediate_and_elsewhere_bounded_by_the_ttl() {
+    let Some(db) = db().await else { return };
+    let fx = Fixture::new(db.clone()).await;
+    let (id, token) = fx.token(None, false).await;
+    let state = Arc::new(TestState {
+        db: db.clone(),
+        ingest_tokens: IngestTokenCache::default(),
+    });
+    let app = app_with(state.clone());
+
+    let ok = app.clone().oneshot(post_req(&token)).await.unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // Revoked by another instance: this one has not heard of it yet and keeps
+    // serving from its cache, at most for INGEST_TOKEN_CACHE_TTL.
+    sqlx::query("UPDATE ingest_tokens SET revoked_at = now() WHERE id = $1")
+        .bind(&id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let still = app.clone().oneshot(post_req(&token)).await.unwrap();
+    assert_eq!(still.status(), StatusCode::OK);
+
+    // What revoke_ingest_token does after its UPDATE: refused at once.
+    state.ingest_tokens.invalidate(&id);
+    let refused = app.clone().oneshot(post_req(&token)).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
 
     fx.cleanup().await;
 }

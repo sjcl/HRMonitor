@@ -12,6 +12,7 @@ use std::time::Duration;
 use api_backend::compose_app;
 use api_backend::handlers::auth;
 use api_backend::handlers::ingest::IngestTokenContext;
+use api_backend::ingest_token_cache::IngestTokenCache;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use axum::routing::{get, post};
@@ -71,6 +72,7 @@ fn user() -> String {
 
 struct TestState {
     db: sqlx::PgPool,
+    ingest_tokens: IngestTokenCache,
     redis: redis::aio::ConnectionManager,
     auth_config: AuthConfig,
 }
@@ -97,6 +99,9 @@ impl IngestTokenContext for TestState {
     fn db(&self) -> &sqlx::PgPool {
         &self.db
     }
+    fn ingest_token_cache(&self) -> &IngestTokenCache {
+        &self.ingest_tokens
+    }
 }
 
 /// The auth routes wired as in `api_backend::run`, plus a protected stub that
@@ -107,6 +112,7 @@ fn app(redis: redis::aio::ConnectionManager) -> Router {
             .acquire_timeout(Duration::from_millis(200))
             .connect_lazy("postgres://nobody@127.0.0.1:1/none")
             .unwrap(),
+        ingest_tokens: IngestTokenCache::default(),
         redis,
         auth_config: AuthConfig::resolve(false, &url::Url::parse(ORIGIN).unwrap()).unwrap(),
     });

@@ -37,6 +37,7 @@ tokio-util = "0.7.18"
 tower-http = { version = "0.7.0", features = ["request-id", "trace"] }
 
 [dev-dependencies]
+tokio = { version = "1.51.1", features = ["full", "test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
 http-body-util = "0.1.3"
 futures-util = "0.3.32"
