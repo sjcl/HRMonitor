@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
 import type { Query, QueryClient } from "@tanstack/react-query";
+import type { ReactNode } from "react";
 import { ReferenceArea } from "recharts";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { ZONES, zoneFor } from "@/lib/zones";
@@ -33,8 +33,10 @@ export const PAST_QUERY = {
  * (key index 1): a different person's data must never stand in.
  */
 export function keepWindowData(ownerId: string) {
-  return <T,>(prev: T | undefined, prevQuery?: Query<T, Error, T, readonly unknown[]>) =>
-    prevQuery?.queryKey[1] === ownerId ? prev : undefined;
+  return <T,>(
+    prev: T | undefined,
+    prevQuery?: Query<T, Error, T, readonly unknown[]>,
+  ) => (prevQuery?.queryKey[1] === ownerId ? prev : undefined);
 }
 
 /**
@@ -43,10 +45,16 @@ export function keepWindowData(ownerId: string) {
  * only topped up by the WebSocket while shown, so any range visited before a
  * trip to the past has a hole for the time spent away, not just the current one.
  */
-export function invalidateLiveWindows(queryClient: QueryClient, prefixes: readonly string[], ownerId: string) {
+export function invalidateLiveWindows(
+  queryClient: QueryClient,
+  prefixes: readonly string[],
+  ownerId: string,
+) {
   return queryClient.invalidateQueries({
     predicate: ({ queryKey }) =>
-      prefixes.includes(queryKey[0] as string) && queryKey[1] === ownerId && queryKey[3] === "live",
+      prefixes.includes(queryKey[0] as string) &&
+      queryKey[1] === ownerId &&
+      queryKey[3] === "live",
   });
 }
 
@@ -65,7 +73,10 @@ const MIN_SPAN = 30;
  * being blown up into a mountain range. "fixed" is the old 40–200 axis, which
  * is the better choice for comparing across days or people.
  */
-export function computeYDomain(values: number[], mode: AxisMode): [number, number] {
+export function computeYDomain(
+  values: number[],
+  mode: AxisMode,
+): [number, number] {
   if (mode === "fixed" || values.length === 0) return FIXED_DOMAIN;
   let lo = Math.min(...values) - PADDING;
   let hi = Math.max(...values) + PADDING;
@@ -79,7 +90,10 @@ export function computeYDomain(values: number[], mode: AxisMode): [number, numbe
   return [lo, hi];
 }
 
-export function computeTicks(data: Array<{ timestamp: number }>, count = 6): number[] {
+export function computeTicks(
+  data: Array<{ timestamp: number }>,
+  count = 6,
+): number[] {
   if (data.length === 0) return [];
   const min = data[0].timestamp;
   const max = data[data.length - 1].timestamp;
@@ -92,7 +106,11 @@ export function computeTicks(data: Array<{ timestamp: number }>, count = 6): num
  * Evenly spaced ticks across the whole window, independent of the data, so
  * the axis does not shrink when part (or all) of the window has no samples.
  */
-export function computeWindowTicks(startMs: number, endMs: number, count = 6): number[] {
+export function computeWindowTicks(
+  startMs: number,
+  endMs: number,
+  count = 6,
+): number[] {
   if (endMs <= startMs) return [startMs];
   const step = (endMs - startMs) / (count - 1);
   return Array.from({ length: count }, (_, i) => startMs + step * i);
@@ -117,9 +135,20 @@ export function formatWindowLabel(
 ): string {
   const s = new Date(startSecs * 1000);
   const e = new Date(endSecs * 1000);
-  const time = (d: Date) => d.toLocaleTimeString("ja-JP", { timeZone, hour: "2-digit", minute: "2-digit" });
-  const date = (d: Date) => d.toLocaleDateString("ja-JP", { timeZone, month: "numeric", day: "numeric" });
-  if (!sameLocalDay(s, e, timeZone)) return `${date(s)} ${time(s)} – ${date(e)} ${time(e)}`;
+  const time = (d: Date) =>
+    d.toLocaleTimeString("ja-JP", {
+      timeZone,
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  const date = (d: Date) =>
+    d.toLocaleDateString("ja-JP", {
+      timeZone,
+      month: "numeric",
+      day: "numeric",
+    });
+  if (!sameLocalDay(s, e, timeZone))
+    return `${date(s)} ${time(s)} – ${date(e)} ${time(e)}`;
   if (sameLocalDay(e, today, timeZone)) return `${time(s)} – ${time(e)}`;
   return `${date(s)} ${time(s)} – ${time(e)}`;
 }
@@ -130,8 +159,19 @@ export function makeTimeFormatter(seconds: number, timeZone?: string) {
   return (tsMs: number) => {
     const d = new Date(tsMs);
     return short
-      ? d.toLocaleTimeString("ja-JP", { timeZone, hour: "2-digit", minute: "2-digit", second: seconds <= 1800 ? "2-digit" : undefined })
-      : d.toLocaleString("ja-JP", { timeZone, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+      ? d.toLocaleTimeString("ja-JP", {
+          timeZone,
+          hour: "2-digit",
+          minute: "2-digit",
+          second: seconds <= 1800 ? "2-digit" : undefined,
+        })
+      : d.toLocaleString("ja-JP", {
+          timeZone,
+          month: "numeric",
+          day: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+        });
   };
 }
 
@@ -141,17 +181,19 @@ export function makeTimeFormatter(seconds: number, timeZone?: string) {
  * reference areas among the chart's direct children.
  */
 export function renderZoneBands(domain: [number, number]) {
-  return ZONES.filter((z) => z.max > domain[0] && z.min < domain[1]).map((z) => (
-    <ReferenceArea
-      key={z.id}
-      y1={Math.max(z.min, domain[0])}
-      y2={Math.min(z.max, domain[1])}
-      fill={z.color}
-      fillOpacity={0.045}
-      stroke="none"
-      ifOverflow="hidden"
-    />
-  ));
+  return ZONES.filter((z) => z.max > domain[0] && z.min < domain[1]).map(
+    (z) => (
+      <ReferenceArea
+        key={z.id}
+        y1={Math.max(z.min, domain[0])}
+        y2={Math.min(z.max, domain[1])}
+        fill={z.color}
+        fillOpacity={0.045}
+        stroke="none"
+        ifOverflow="hidden"
+      />
+    ),
+  );
 }
 
 export const AXIS_PROPS = {
@@ -178,7 +220,13 @@ export function AreaGradient({ id, color }: { id: string; color: string }) {
   );
 }
 
-export function TooltipCard({ title, children }: { title: ReactNode; children: ReactNode }) {
+export function TooltipCard({
+  title,
+  children,
+}: {
+  title: ReactNode;
+  children: ReactNode;
+}) {
   return (
     <div className="min-w-[9rem] rounded-lg border border-white/10 bg-popover/95 px-3 py-2 text-xs shadow-xl shadow-black/40 backdrop-blur">
       <div className="mb-1.5 text-muted-foreground tabular-nums">{title}</div>
@@ -201,10 +249,21 @@ export function TooltipRow({
   return (
     <div className="flex items-center justify-between gap-4">
       <span className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
-        {color && <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: color }} />}
+        {color && (
+          <span
+            className="size-2 shrink-0 rounded-full"
+            style={{ backgroundColor: color }}
+          />
+        )}
         <span className="truncate">{label}</span>
       </span>
-      <span className={strong ? "font-semibold text-foreground tabular-nums" : "text-secondary-foreground tabular-nums"}>
+      <span
+        className={
+          strong
+            ? "font-semibold text-foreground tabular-nums"
+            : "text-secondary-foreground tabular-nums"
+        }
+      >
         {value}
       </span>
     </div>
@@ -236,7 +295,11 @@ export function RangeSelect({
       className="max-w-full overflow-x-auto"
     >
       {PRESETS.map((p) => (
-        <ToggleGroupItem key={p.label} value={p.label} aria-label={`過去 ${p.label}`}>
+        <ToggleGroupItem
+          key={p.label}
+          value={p.label}
+          aria-label={`過去 ${p.label}`}
+        >
           {p.label}
         </ToggleGroupItem>
       ))}
@@ -282,9 +345,15 @@ export function ChartLoadingBadge() {
 
 export function ChartSkeleton({ height = 300 }: { height?: number }) {
   return (
-    <div className="relative overflow-hidden rounded-lg" style={{ height }} role="status" aria-label="読み込み中">
+    <div
+      className="relative overflow-hidden rounded-lg"
+      style={{ height }}
+      role="status"
+      aria-label="読み込み中"
+    >
       <div className="absolute inset-0 flex flex-col justify-between py-2">
         {Array.from({ length: 5 }, (_, i) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: 固定数の装飾用グリッド線で並び替えは起きない
           <div key={i} className="h-px bg-white/[0.05]" />
         ))}
       </div>

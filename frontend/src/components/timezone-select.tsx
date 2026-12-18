@@ -1,16 +1,18 @@
 import { useMemo } from "react";
 import { NativeSelect } from "@/components/ui/native-select";
 
-const timezones = typeof Intl !== "undefined" && Intl.supportedValuesOf
-  ? Intl.supportedValuesOf("timeZone")
-  : [];
+const timezones =
+  typeof Intl !== "undefined" && Intl.supportedValuesOf
+    ? Intl.supportedValuesOf("timeZone")
+    : [];
 
 function groupByRegion(tzList: string[]) {
   const groups: Record<string, string[]> = {};
   for (const tz of tzList) {
     const slash = tz.indexOf("/");
     const region = slash > 0 ? tz.slice(0, slash) : "Other";
-    (groups[region] ??= []).push(tz);
+    groups[region] ??= [];
+    groups[region].push(tz);
   }
   return groups;
 }

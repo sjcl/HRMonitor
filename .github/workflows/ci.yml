@@ -161,8 +161,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: npm ci
         run: npm ci
-      - name: eslint
-        run: npm run lint
+      - name: biome
+        run: npx biome ci .
       - name: vitest
         run: npm run test
       - name: build

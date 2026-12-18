@@ -1,8 +1,8 @@
 import { Loader2, LogOut } from "lucide-react";
 import { toast } from "sonner";
-import { LogoutAllReauthRequiredError, useLogoutAll } from "@/lib/auth";
 import { useConfirm } from "@/components/confirm-dialog";
 import { Button } from "@/components/ui/button";
+import { LogoutAllReauthRequiredError, useLogoutAll } from "@/lib/auth";
 
 /**
  * "Log out everywhere": ends every session of this account, this browser's
@@ -37,7 +37,8 @@ export function LogoutAll() {
   return (
     <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
       <p className="text-sm text-muted-foreground">
-        共有 PC でログアウトし忘れた場合や、端末を紛失した場合に使用してください。
+        共有 PC
+        でログアウトし忘れた場合や、端末を紛失した場合に使用してください。
       </p>
       <Button
         variant="destructive-outline"

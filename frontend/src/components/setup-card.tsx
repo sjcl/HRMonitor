@@ -1,9 +1,9 @@
-import { Link } from "react-router";
 import { useMutation } from "@tanstack/react-query";
 import { ArrowRight, KeyRound, Loader2, Radio } from "lucide-react";
-import { createPulsoidConnect } from "@/lib/api";
-import { Card } from "@/components/ui/card";
+import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { createPulsoidConnect } from "@/lib/api";
 
 /**
  * Shown on the user's own page while no data source is configured: neither a
@@ -20,7 +20,9 @@ export function SetupCard() {
   return (
     <Card className="overflow-hidden border-rose-400/20 bg-gradient-to-br from-rose-500/[0.07] via-card to-card">
       <div className="p-5 sm:p-6">
-        <h2 className="text-base font-semibold">心拍データの送信元を設定しましょう</h2>
+        <h2 className="text-base font-semibold">
+          心拍データの送信元を設定しましょう
+        </h2>
         <p className="mt-1 text-sm text-muted-foreground">
           どちらか一方を設定すると、ここにリアルタイムの心拍数と波形が表示されます。
         </p>
@@ -32,20 +34,28 @@ export function SetupCard() {
               </span>
               <div>
                 <p className="font-medium">Pulsoid を連携</p>
-                <p className="text-xs text-muted-foreground">おすすめ・数クリックで完了</p>
+                <p className="text-xs text-muted-foreground">
+                  おすすめ・数クリックで完了
+                </p>
               </div>
             </div>
             <p className="mt-3 flex-1 text-sm text-muted-foreground">
               Pulsoid アプリで計測中の心拍数を自動で受信します。
             </p>
-            {connect.error && <p className="mt-2 text-sm text-red-400">{connect.error.message}</p>}
+            {connect.error && (
+              <p className="mt-2 text-sm text-red-400">
+                {connect.error.message}
+              </p>
+            )}
             <Button
               variant="brand"
               className="mt-4 self-start"
               onClick={() => connect.mutate()}
               disabled={connect.isPending}
             >
-              {connect.isPending && <Loader2 className="animate-spin" aria-hidden="true" />}
+              {connect.isPending && (
+                <Loader2 className="animate-spin" aria-hidden="true" />
+              )}
               Pulsoid と連携する
             </Button>
           </div>
@@ -56,7 +66,9 @@ export function SetupCard() {
               </span>
               <div>
                 <p className="font-medium">自前クライアント用トークンを作成</p>
-                <p className="text-xs text-muted-foreground">開発者向け・HTTP API</p>
+                <p className="text-xs text-muted-foreground">
+                  開発者向け・HTTP API
+                </p>
               </div>
             </div>
             <p className="mt-3 flex-1 text-sm text-muted-foreground">

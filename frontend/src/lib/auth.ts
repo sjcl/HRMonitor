@@ -9,15 +9,15 @@
  */
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { getSelfUser, type SelfUser } from "./api";
 import {
   ApiError,
   AUTH_PROXY_REDIRECT,
-  TransientError,
   isAuthProxyRedirect,
   redirectToLogin,
   reloadForReauth,
+  TransientError,
 } from "./http";
-import { getSelfUser, type SelfUser } from "./api";
 
 export const CURRENT_USER_KEY = ["current-user"] as const;
 
@@ -92,7 +92,9 @@ export async function logout(): Promise<void> {
  */
 export class LogoutAllReauthRequiredError extends Error {
   constructor() {
-    super("ログインの有効期限が切れているため、すべての端末からのログアウトは完了していません。");
+    super(
+      "ログインの有効期限が切れているため、すべての端末からのログアウトは完了していません。",
+    );
     this.name = "LogoutAllReauthRequiredError";
   }
 }
@@ -134,7 +136,8 @@ export function useCurrentUser() {
     // Once the query has settled into an error the UI would otherwise sit on
     // "retrying..." forever, so keep knocking — but only while it is broken,
     // which leaves the healthy path at zero extra requests.
-    refetchInterval: (query) => (query.state.status === "error" ? 30_000 : false),
+    refetchInterval: (query) =>
+      query.state.status === "error" ? 30_000 : false,
     // Same reasoning: coming back to the tab is a good moment to try again.
     refetchOnWindowFocus: (query) => query.state.status === "error",
   });

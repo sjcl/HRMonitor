@@ -1,41 +1,57 @@
-import { useState, useMemo, memo, useId } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { CalendarDays, ChevronLeft, ChevronRight, RotateCw, Activity, AlertTriangle } from "lucide-react";
 import {
-  ComposedChart,
+  Activity,
+  AlertTriangle,
+  CalendarDays,
+  ChevronLeft,
+  ChevronRight,
+  RotateCw,
+} from "lucide-react";
+import { memo, useId, useMemo, useState } from "react";
+import {
   Area,
+  CartesianGrid,
+  ComposedChart,
   Line,
+  ResponsiveContainer,
+  Tooltip,
   XAxis,
   YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
 } from "recharts";
-import { getDailyStats, getMinuteStatsByDate } from "@/lib/api";
-import { addDays, formatDateDisplay, getDateBoundsMs, todayInTz } from "@/lib/dates";
-import { zoneFor } from "@/lib/zones";
-import { cn } from "@/lib/utils";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
-import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyState } from "@/components/page";
 import {
   AXIS_PROPS,
+  type AxisMode,
   AxisModeToggle,
   ChartSkeleton,
+  computeYDomain,
   GRID_PROPS,
+  renderZoneBands,
   TooltipCard,
   TooltipRow,
   ZoneRow,
-  computeYDomain,
-  renderZoneBands,
-  type AxisMode,
 } from "@/components/charts/chart-kit";
+import { EmptyState } from "@/components/page";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import { getDailyStats, getMinuteStatsByDate } from "@/lib/api";
+import {
+  addDays,
+  formatDateDisplay,
+  getDateBoundsMs,
+  todayInTz,
+} from "@/lib/dates";
+import { cn } from "@/lib/utils";
+import { zoneFor } from "@/lib/zones";
 
 const LINE = "#fb7185";
 
 function formatTimeMs(ms: number, tz: string): string {
-  return new Date(ms).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit", timeZone: tz });
+  return new Date(ms).toLocaleTimeString("ja-JP", {
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: tz,
+  });
 }
 
 export const DailyStats = memo(function DailyStats({
@@ -109,7 +125,11 @@ export const DailyStats = memo(function DailyStats({
   );
 
   const yDomain = useMemo(
-    () => computeYDomain(chartData.flatMap((d) => [d.min_bpm, d.max_bpm]), axisMode),
+    () =>
+      computeYDomain(
+        chartData.flatMap((d) => [d.min_bpm, d.max_bpm]),
+        axisMode,
+      ),
     [chartData, axisMode],
   );
 
@@ -118,7 +138,9 @@ export const DailyStats = memo(function DailyStats({
       <CardHeader className="items-center">
         <div>
           <CardTitle>日次統計</CardTitle>
-          <p className="mt-0.5 text-xs text-muted-foreground">{timezone} の 0 時〜24 時</p>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            {timezone} の 0 時〜24 時
+          </p>
         </div>
         <AxisModeToggle value={axisMode} onChange={setAxisMode} />
       </CardHeader>
@@ -126,14 +148,22 @@ export const DailyStats = memo(function DailyStats({
       <CardContent className="space-y-5">
         {/* Day navigator */}
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="icon-sm" onClick={() => setSelectedDate((d) => addDays(d, -1))} aria-label="前の日">
+          <Button
+            variant="outline"
+            size="icon-sm"
+            onClick={() => setSelectedDate((d) => addDays(d, -1))}
+            aria-label="前の日"
+          >
             <ChevronLeft />
           </Button>
           <label
             htmlFor={dateInputId}
             className="relative inline-flex h-8 min-w-0 flex-1 cursor-pointer items-center justify-center gap-2 rounded-md border border-input px-3 text-sm font-medium tabular-nums transition-colors hover:bg-accent sm:flex-none sm:min-w-56"
           >
-            <CalendarDays className="size-4 text-muted-foreground" aria-hidden="true" />
+            <CalendarDays
+              className="size-4 text-muted-foreground"
+              aria-hidden="true"
+            />
             {formatDateDisplay(selectedDate)}
             <input
               id={dateInputId}
@@ -160,12 +190,25 @@ export const DailyStats = memo(function DailyStats({
           </Button>
           <div className="ml-auto flex items-center gap-2">
             {isToday ? (
-              <Button variant="ghost" size="sm" onClick={handleRefresh} disabled={isRefreshing} aria-label="再読み込み">
-                <RotateCw className={cn(isRefreshing && "animate-spin")} aria-hidden="true" />
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={handleRefresh}
+                disabled={isRefreshing}
+                aria-label="再読み込み"
+              >
+                <RotateCw
+                  className={cn(isRefreshing && "animate-spin")}
+                  aria-hidden="true"
+                />
                 <span className="hidden sm:inline">更新</span>
               </Button>
             ) : (
-              <Button variant="secondary" size="sm" onClick={() => setSelectedDate(today)}>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setSelectedDate(today)}
+              >
                 今日へ戻る
               </Button>
             )}
@@ -174,10 +217,30 @@ export const DailyStats = memo(function DailyStats({
 
         {/* KPI cards */}
         <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4 sm:gap-3">
-          <Kpi label="平均" value={dailyStats ? dailyStats.avg_bpm.toFixed(1) : undefined} bpm={dailyStats?.avg_bpm} pending={isPendingStats} />
-          <Kpi label="最小" value={dailyStats?.min_bpm} bpm={dailyStats?.min_bpm} pending={isPendingStats} />
-          <Kpi label="最大" value={dailyStats?.max_bpm} bpm={dailyStats?.max_bpm} pending={isPendingStats} />
-          <Kpi label="記録数" value={dailyStats?.count.toLocaleString("ja-JP")} unit="件" pending={isPendingStats} />
+          <Kpi
+            label="平均"
+            value={dailyStats ? dailyStats.avg_bpm.toFixed(1) : undefined}
+            bpm={dailyStats?.avg_bpm}
+            pending={isPendingStats}
+          />
+          <Kpi
+            label="最小"
+            value={dailyStats?.min_bpm}
+            bpm={dailyStats?.min_bpm}
+            pending={isPendingStats}
+          />
+          <Kpi
+            label="最大"
+            value={dailyStats?.max_bpm}
+            bpm={dailyStats?.max_bpm}
+            pending={isPendingStats}
+          />
+          <Kpi
+            label="記録数"
+            value={dailyStats?.count.toLocaleString("ja-JP")}
+            unit="件"
+            pending={isPendingStats}
+          />
         </dl>
 
         {/* 24h chart */}
@@ -200,7 +263,10 @@ export const DailyStats = memo(function DailyStats({
         ) : (
           <div className="-mx-3 sm:-mx-1">
             <ResponsiveContainer width="100%" height={260}>
-              <ComposedChart data={chartData} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
+              <ComposedChart
+                data={chartData}
+                margin={{ top: 8, right: 8, bottom: 0, left: -12 }}
+              >
                 <CartesianGrid {...GRID_PROPS} />
                 {renderZoneBands(yDomain)}
                 <XAxis
@@ -211,16 +277,29 @@ export const DailyStats = memo(function DailyStats({
                   tickFormatter={(ms: number) => formatTimeMs(ms, timezone)}
                   {...AXIS_PROPS}
                 />
-                <YAxis domain={yDomain} allowDataOverflow {...AXIS_PROPS} width={44} />
+                <YAxis
+                  domain={yDomain}
+                  allowDataOverflow
+                  {...AXIS_PROPS}
+                  width={44}
+                />
                 <Tooltip
-                  cursor={{ stroke: "rgb(255 255 255 / 0.2)", strokeDasharray: "3 3" }}
+                  cursor={{
+                    stroke: "rgb(255 255 255 / 0.2)",
+                    strokeDasharray: "3 3",
+                  }}
                   content={({ active, payload }) => {
                     if (!active || !payload?.length) return null;
                     const d = payload[0]?.payload;
                     if (!d) return null;
                     return (
                       <TooltipCard title={formatTimeMs(d.time, timezone)}>
-                        <TooltipRow color={LINE} label="平均" value={`${d.avg_bpm} BPM`} strong />
+                        <TooltipRow
+                          color={LINE}
+                          label="平均"
+                          value={`${d.avg_bpm} BPM`}
+                          strong
+                        />
                         <TooltipRow label="最小" value={`${d.min_bpm} BPM`} />
                         <TooltipRow label="最大" value={`${d.max_bpm} BPM`} />
                         <ZoneRow bpm={d.avg_bpm} />
@@ -268,7 +347,12 @@ function Kpi({
   unit?: string;
   pending: boolean;
 }) {
-  const color = bpm !== undefined ? zoneFor(bpm).text : value !== undefined ? "text-foreground" : "text-zinc-500";
+  const color =
+    bpm !== undefined
+      ? zoneFor(bpm).text
+      : value !== undefined
+        ? "text-foreground"
+        : "text-zinc-500";
   return (
     <div className="rounded-lg border bg-white/[0.02] px-3 py-2.5">
       <dt className="text-xs text-muted-foreground">{label}</dt>
@@ -277,7 +361,9 @@ function Kpi({
           <Skeleton className="h-7 w-14" />
         ) : (
           <>
-            <span className={cn("text-2xl font-semibold tabular-nums", color)}>{value ?? "—"}</span>
+            <span className={cn("text-2xl font-semibold tabular-nums", color)}>
+              {value ?? "—"}
+            </span>
             <span className="text-xs text-subtle-foreground">{unit}</span>
           </>
         )}

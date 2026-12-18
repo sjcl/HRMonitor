@@ -1,9 +1,9 @@
 import {
   ApiError,
   fetchJson,
+  fetchJsonWithHeaders,
   jsonBody,
   RESULT_TRUNCATED_HEADER,
-  fetchJsonWithHeaders,
 } from "./http";
 
 // Re-exported: components catch ApiError to render 403/404 states.
@@ -158,7 +158,7 @@ export interface DailyStats {
 
 export function getDailyStats(userId: string, date: string) {
   return fetchJson<DailyStats | null>(
-    `/api/users/${userId}/heart-rates/daily-stats?date=${date}`
+    `/api/users/${userId}/heart-rates/daily-stats?date=${date}`,
   );
 }
 
@@ -180,19 +180,19 @@ export function windowParam(to?: number): string {
 
 export function getMinuteStats(userId: string, period: string, to?: number) {
   return fetchJson<MinuteStats[]>(
-    `/api/users/${userId}/heart-rates/minute-stats?period=${period}${windowParam(to)}`
+    `/api/users/${userId}/heart-rates/minute-stats?period=${period}${windowParam(to)}`,
   );
 }
 
 export function getMinuteStatsByDate(userId: string, date: string) {
   return fetchJson<MinuteStats[]>(
-    `/api/users/${userId}/heart-rates/minute-stats/by-date?date=${date}`
+    `/api/users/${userId}/heart-rates/minute-stats/by-date?date=${date}`,
   );
 }
 
 export function getHeartRates(userId: string, period: string, to?: number) {
   return fetchJson<HeartRateRecord[]>(
-    `/api/users/${userId}/heart-rates?period=${period}${windowParam(to)}`
+    `/api/users/${userId}/heart-rates?period=${period}${windowParam(to)}`,
   );
 }
 
@@ -205,8 +205,10 @@ export async function getHeartRatesByDate(
   date: string,
 ): Promise<{ records: HeartRateRecord[]; truncated: boolean }> {
   const { data, headers } = await fetchJsonWithHeaders<HeartRateRecord[]>(
-    `/api/users/${userId}/heart-rates/by-date?date=${date}`
+    `/api/users/${userId}/heart-rates/by-date?date=${date}`,
   );
-  return { records: data, truncated: headers.get(RESULT_TRUNCATED_HEADER) === "true" };
+  return {
+    records: data,
+    truncated: headers.get(RESULT_TRUNCATED_HEADER) === "true",
+  };
 }
-

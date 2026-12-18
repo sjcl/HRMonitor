@@ -1,16 +1,16 @@
 import { useQuery } from "@tanstack/react-query";
 import { Heart } from "lucide-react";
-import { getDailyStats } from "@/lib/api";
-import type { LatestHeartRate, WsStatus } from "@/lib/ws";
-import { formatStaleAge, isStale } from "@/lib/freshness";
-import { formatClock, todayInTz } from "@/lib/dates";
-import { ZONES, zoneFor } from "@/lib/zones";
-import { useNow } from "@/hooks/use-now";
-import { cn } from "@/lib/utils";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { UserAvatar } from "@/components/user-avatar";
 import { WsStatusBadge } from "@/components/ws-status-badge";
+import { useNow } from "@/hooks/use-now";
+import { getDailyStats } from "@/lib/api";
+import { formatClock, todayInTz } from "@/lib/dates";
+import { formatStaleAge, isStale } from "@/lib/freshness";
+import { cn } from "@/lib/utils";
+import type { LatestHeartRate, WsStatus } from "@/lib/ws";
+import { ZONES, zoneFor } from "@/lib/zones";
 
 interface Profile {
   display_name: string;
@@ -56,14 +56,23 @@ export function LiveHeroCard({
       <div
         aria-hidden="true"
         className="pointer-events-none absolute -top-24 -left-16 size-72 rounded-full blur-3xl transition-[background-color,opacity] duration-700"
-        style={{ backgroundColor: zone?.color ?? "#71717a", opacity: live ? 0.13 : 0.04 }}
+        style={{
+          backgroundColor: zone?.color ?? "#71717a",
+          opacity: live ? 0.13 : 0.04,
+        }}
       />
       <div className="relative grid gap-6 p-5 sm:p-6 lg:grid-cols-[1fr_auto] lg:items-end">
         <div className="lg:col-span-2">
           <div className="flex items-center gap-3">
-            <UserAvatar src={profile.avatar_url} name={profile.display_name} size="lg" />
+            <UserAvatar
+              src={profile.avatar_url}
+              name={profile.display_name}
+              size="lg"
+            />
             <div className="min-w-0 flex-1">
-              <h1 className="truncate text-lg font-semibold tracking-tight">{profile.display_name}</h1>
+              <h1 className="truncate text-lg font-semibold tracking-tight">
+                {profile.display_name}
+              </h1>
               <p className="text-xs text-muted-foreground">{tz}</p>
             </div>
             <WsStatusBadge status={wsStatus} />
@@ -91,7 +100,9 @@ export function LiveHeroCard({
               >
                 {latestHr ? latestHr.bpm : "—"}
               </span>
-              <span className="text-lg font-medium text-muted-foreground">BPM</span>
+              <span className="text-lg font-medium text-muted-foreground">
+                BPM
+              </span>
             </div>
           </div>
 
@@ -100,7 +111,9 @@ export function LiveHeroCard({
               <span
                 className={cn(
                   "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium",
-                  stale ? "border-white/10 bg-white/5 text-zinc-400" : [zone.soft, zone.text],
+                  stale
+                    ? "border-white/10 bg-white/5 text-zinc-400"
+                    : [zone.soft, zone.text],
                 )}
               >
                 <span
@@ -124,20 +137,36 @@ export function LiveHeroCard({
         </div>
 
         <dl className="grid grid-cols-3 gap-2 sm:gap-3 lg:w-80">
-          <TodayStat label="今日の最小" value={todayStats?.min_bpm} pending={statsPending} />
+          <TodayStat
+            label="今日の最小"
+            value={todayStats?.min_bpm}
+            pending={statsPending}
+          />
           <TodayStat
             label="今日の平均"
             value={todayStats ? Math.round(todayStats.avg_bpm) : undefined}
             pending={statsPending}
           />
-          <TodayStat label="今日の最大" value={todayStats?.max_bpm} pending={statsPending} />
+          <TodayStat
+            label="今日の最大"
+            value={todayStats?.max_bpm}
+            pending={statsPending}
+          />
         </dl>
       </div>
     </Card>
   );
 }
 
-function TodayStat({ label, value, pending }: { label: string; value: number | undefined; pending: boolean }) {
+function TodayStat({
+  label,
+  value,
+  pending,
+}: {
+  label: string;
+  value: number | undefined;
+  pending: boolean;
+}) {
   const zone = value !== undefined ? zoneFor(value) : null;
   return (
     <div className="rounded-lg border bg-white/[0.02] px-3 py-2.5">
@@ -147,7 +176,12 @@ function TodayStat({ label, value, pending }: { label: string; value: number | u
           <Skeleton className="h-7 w-12" />
         ) : (
           <>
-            <span className={cn("text-2xl font-semibold tabular-nums", zone?.text ?? "text-zinc-500")}>
+            <span
+              className={cn(
+                "text-2xl font-semibold tabular-nums",
+                zone?.text ?? "text-zinc-500",
+              )}
+            >
               {value ?? "—"}
             </span>
             <span className="text-[11px] text-subtle-foreground">BPM</span>
@@ -162,7 +196,8 @@ function TodayStat({ label, value, pending }: { label: string; value: number | u
 function ZoneScale({ bpm }: { bpm: number | null }) {
   const lo = 40;
   const hi = 190;
-  const pos = bpm === null ? null : Math.min(1, Math.max(0, (bpm - lo) / (hi - lo)));
+  const pos =
+    bpm === null ? null : Math.min(1, Math.max(0, (bpm - lo) / (hi - lo)));
   return (
     <div className="mt-5 max-w-md" aria-hidden="true">
       <div className="relative flex h-1.5 gap-0.5">
@@ -173,7 +208,11 @@ function ZoneScale({ bpm }: { bpm: number | null }) {
             <div
               key={z.id}
               className="h-full rounded-full"
-              style={{ flexGrow: to - from, backgroundColor: z.color, opacity: 0.35 }}
+              style={{
+                flexGrow: to - from,
+                backgroundColor: z.color,
+                opacity: 0.35,
+              }}
             />
           );
         })}

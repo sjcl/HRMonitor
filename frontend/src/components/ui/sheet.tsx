@@ -1,6 +1,6 @@
-import type { ComponentProps } from "react";
-import { Dialog as SheetPrimitive } from "radix-ui";
 import { XIcon } from "lucide-react";
+import { Dialog as SheetPrimitive } from "radix-ui";
+import type { ComponentProps } from "react";
 import { cn } from "@/lib/utils";
 
 /** Side drawer, built on the Dialog primitive (focus trap, Esc, scroll lock). */
@@ -36,15 +36,33 @@ export function SheetContent({
 }
 
 export function SheetHeader({ className, ...props }: ComponentProps<"div">) {
-  return <div className={cn("flex flex-col gap-1 border-b p-5 pr-12", className)} {...props} />;
+  return (
+    <div
+      className={cn("flex flex-col gap-1 border-b p-5 pr-12", className)}
+      {...props}
+    />
+  );
 }
 
 export function SheetBody({ className, ...props }: ComponentProps<"div">) {
-  return <div className={cn("flex-1 space-y-8 overflow-y-auto p-5 pb-10", className)} {...props} />;
+  return (
+    <div
+      className={cn("flex-1 space-y-8 overflow-y-auto p-5 pb-10", className)}
+      {...props}
+    />
+  );
 }
 
-export function SheetTitle({ className, ...props }: ComponentProps<typeof SheetPrimitive.Title>) {
-  return <SheetPrimitive.Title className={cn("text-lg font-semibold", className)} {...props} />;
+export function SheetTitle({
+  className,
+  ...props
+}: ComponentProps<typeof SheetPrimitive.Title>) {
+  return (
+    <SheetPrimitive.Title
+      className={cn("text-lg font-semibold", className)}
+      {...props}
+    />
+  );
 }
 
 export function SheetDescription({
@@ -52,6 +70,9 @@ export function SheetDescription({
   ...props
 }: ComponentProps<typeof SheetPrimitive.Description>) {
   return (
-    <SheetPrimitive.Description className={cn("text-sm text-muted-foreground", className)} {...props} />
+    <SheetPrimitive.Description
+      className={cn("text-sm text-muted-foreground", className)}
+      {...props}
+    />
   );
 }

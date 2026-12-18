@@ -47,7 +47,11 @@ export function AvatarStack({
   max = 4,
   size = "md",
 }: {
-  people: Array<{ user_id: string; display_name: string; avatar_url: string | null }>;
+  people: Array<{
+    user_id: string;
+    display_name: string;
+    avatar_url: string | null;
+  }>;
   total?: number;
   max?: number;
   size?: AvatarSize;

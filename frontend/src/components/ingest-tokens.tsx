@@ -1,22 +1,22 @@
-import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { toast } from "sonner";
 import { Check, Copy, KeyRound, Loader2, Terminal, X } from "lucide-react";
-import {
-  createIngestToken,
-  listIngestTokens,
-  revokeIngestToken,
-  type CreateIngestTokenResponse,
-  type IngestTokenItem,
-} from "@/lib/api";
-import { useCopy } from "@/hooks/use-copy";
+import { useState } from "react";
+import { toast } from "sonner";
 import { useConfirm } from "@/components/confirm-dialog";
-import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useCopy } from "@/hooks/use-copy";
+import {
+  type CreateIngestTokenResponse,
+  createIngestToken,
+  type IngestTokenItem,
+  listIngestTokens,
+  revokeIngestToken,
+} from "@/lib/api";
 
 export const INGEST_TOKENS_KEY = ["ingest-tokens"] as const;
 const MAX_TOKENS = 10;
@@ -65,12 +65,19 @@ export function IngestTokens() {
   const confirm = useConfirm();
   const [name, setName] = useState("");
   const [expiryIndex, setExpiryIndex] = useState(0);
-  const [created, setCreated] = useState<CreateIngestTokenResponse | null>(null);
+  const [created, setCreated] = useState<CreateIngestTokenResponse | null>(
+    null,
+  );
   // The failure is explained inline, next to the token to copy by hand.
   const tokenCopy = useCopy({ toastOnError: false });
   const curlCopy = useCopy();
 
-  const { data: tokens, isLoading, error, dataUpdatedAt } = useQuery({
+  const {
+    data: tokens,
+    isLoading,
+    error,
+    dataUpdatedAt,
+  } = useQuery({
     queryKey: INGEST_TOKENS_KEY,
     queryFn: listIngestTokens,
   });
@@ -102,7 +109,9 @@ export function IngestTokens() {
   // Expiry is judged as of the last fetch: pure during render, and the list
   // refetches on focus and after every create/revoke anyway.
   const nowSecs = Math.floor(dataUpdatedAt / 1000);
-  const activeCount = (tokens ?? []).filter((t) => !isExpired(t, nowSecs)).length;
+  const activeCount = (tokens ?? []).filter(
+    (t) => !isExpired(t, nowSecs),
+  ).length;
   const trimmed = name.trim();
   const canCreate =
     !createMutation.isPending &&
@@ -119,7 +128,8 @@ export function IngestTokens() {
         >
           <div className="flex items-start justify-between gap-3">
             <p className="text-sm text-emerald-200">
-              トークン「{created.name}」を発行しました。この値は二度と表示されません。今すぐコピーして安全な場所に保管してください。
+              トークン「{created.name}
+              」を発行しました。この値は二度と表示されません。今すぐコピーして安全な場所に保管してください。
             </p>
             <Button
               variant="ghost"
@@ -138,8 +148,17 @@ export function IngestTokens() {
             >
               {created.token}
             </code>
-            <Button size="sm" onClick={() => tokenCopy.copy(created.token, "トークンをコピーしました")}>
-              {tokenCopy.state === "copied" ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+            <Button
+              size="sm"
+              onClick={() =>
+                tokenCopy.copy(created.token, "トークンをコピーしました")
+              }
+            >
+              {tokenCopy.state === "copied" ? (
+                <Check aria-hidden="true" />
+              ) : (
+                <Copy aria-hidden="true" />
+              )}
               {tokenCopy.state === "copied" ? "コピーしました" : "コピー"}
             </Button>
           </div>
@@ -159,10 +178,17 @@ export function IngestTokens() {
                 size="sm"
                 variant="secondary"
                 onClick={() =>
-                  curlCopy.copy(curlExample(window.location.origin, created.token), "curl コマンドをコピーしました")
+                  curlCopy.copy(
+                    curlExample(window.location.origin, created.token),
+                    "curl コマンドをコピーしました",
+                  )
                 }
               >
-                {curlCopy.state === "copied" ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+                {curlCopy.state === "copied" ? (
+                  <Check aria-hidden="true" />
+                ) : (
+                  <Copy aria-hidden="true" />
+                )}
                 curl コマンドをコピー
               </Button>
             </div>
@@ -170,7 +196,9 @@ export function IngestTokens() {
               {curlExample(window.location.origin, created.token)}
             </pre>
             <p className="text-xs text-muted-foreground">
-              成功すると <code className="text-zinc-300">{'{"accepted":1}'}</code> が返り、マイ心拍に 72 BPM が表示されます。
+              成功すると{" "}
+              <code className="text-zinc-300">{'{"accepted":1}'}</code>{" "}
+              が返り、マイ心拍に 72 BPM が表示されます。
             </p>
           </div>
         </div>
@@ -208,17 +236,24 @@ export function IngestTokens() {
           </NativeSelect>
         </div>
         <Button type="submit" disabled={!canCreate}>
-          {createMutation.isPending && <Loader2 className="animate-spin" aria-hidden="true" />}
+          {createMutation.isPending && (
+            <Loader2 className="animate-spin" aria-hidden="true" />
+          )}
           {createMutation.isPending ? "発行中..." : "発行"}
         </Button>
       </form>
       {activeCount >= MAX_TOKENS && (
         <p className="text-sm text-amber-300">
-          有効なトークンは最大 {MAX_TOKENS} 本までです。新しく発行するには既存のものを失効させてください。
+          有効なトークンは最大 {MAX_TOKENS}{" "}
+          本までです。新しく発行するには既存のものを失効させてください。
         </p>
       )}
-      {createMutation.error && <p className="text-sm text-red-400">{createMutation.error.message}</p>}
-      {revokeMutation.error && <p className="text-sm text-red-400">{revokeMutation.error.message}</p>}
+      {createMutation.error && (
+        <p className="text-sm text-red-400">{createMutation.error.message}</p>
+      )}
+      {revokeMutation.error && (
+        <p className="text-sm text-red-400">{revokeMutation.error.message}</p>
+      )}
 
       {isLoading ? (
         <div className="space-y-2">
@@ -230,16 +265,27 @@ export function IngestTokens() {
       ) : tokens && tokens.length > 0 ? (
         <ul className="divide-y rounded-lg border">
           {tokens.map((t) => (
-            <li key={t.id} className="flex items-center gap-3 px-3 py-2.5 text-sm">
-              <KeyRound className="size-4 shrink-0 text-subtle-foreground" aria-hidden="true" />
+            <li
+              key={t.id}
+              className="flex items-center gap-3 px-3 py-2.5 text-sm"
+            >
+              <KeyRound
+                className="size-4 shrink-0 text-subtle-foreground"
+                aria-hidden="true"
+              />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <span className="truncate font-medium">{t.name}</span>
-                  {isExpired(t, nowSecs) && <Badge variant="warning">期限切れ</Badge>}
+                  {isExpired(t, nowSecs) && (
+                    <Badge variant="warning">期限切れ</Badge>
+                  )}
                 </div>
                 <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
-                  <code className="font-mono">{t.token_prefix}…</code> · 最終利用: {formatTime(t.last_used_at)}
-                  {t.expires_at !== null && <> · 期限: {formatTime(t.expires_at)}</>}
+                  <code className="font-mono">{t.token_prefix}…</code> ·
+                  最終利用: {formatTime(t.last_used_at)}
+                  {t.expires_at !== null && (
+                    <> · 期限: {formatTime(t.expires_at)}</>
+                  )}
                 </div>
               </div>
               <Button
@@ -248,7 +294,8 @@ export function IngestTokens() {
                 onClick={async () => {
                   const ok = await confirm({
                     title: `トークン「${t.name}」を失効させますか？`,
-                    description: "このトークンを使うクライアントは送信できなくなります。",
+                    description:
+                      "このトークンを使うクライアントは送信できなくなります。",
                     confirmLabel: "失効する",
                     destructive: true,
                   });

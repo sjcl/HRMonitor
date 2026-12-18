@@ -16,13 +16,26 @@ export function PageHeader({
   className?: string;
 }) {
   return (
-    <div className={cn("mb-6 flex flex-wrap items-center gap-x-4 gap-y-3", className)}>
+    <div
+      className={cn(
+        "mb-6 flex flex-wrap items-center gap-x-4 gap-y-3",
+        className,
+      )}
+    >
       {leading}
       <div className="min-w-[min(100%,16rem)] flex-1">
-        <h1 className="truncate text-xl font-semibold tracking-tight sm:text-2xl">{title}</h1>
-        {description && <div className="mt-1 text-sm text-muted-foreground">{description}</div>}
+        <h1 className="truncate text-xl font-semibold tracking-tight sm:text-2xl">
+          {title}
+        </h1>
+        {description && (
+          <div className="mt-1 text-sm text-muted-foreground">
+            {description}
+          </div>
+        )}
       </div>
-      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+      {actions && (
+        <div className="flex flex-wrap items-center gap-2">{actions}</div>
+      )}
     </div>
   );
 }
@@ -64,7 +77,11 @@ export function EmptyState({
       )}
       <div className="space-y-1">
         <p className="font-medium">{title}</p>
-        {description && <div className="max-w-sm text-sm text-muted-foreground">{description}</div>}
+        {description && (
+          <div className="max-w-sm text-sm text-muted-foreground">
+            {description}
+          </div>
+        )}
       </div>
       {action}
     </div>
@@ -72,9 +89,20 @@ export function EmptyState({
 }
 
 /** Small uppercase-ish section label used inside cards and drawers. */
-export function SectionLabel({ children, className }: { children: ReactNode; className?: string }) {
+export function SectionLabel({
+  children,
+  className,
+}: {
+  children: ReactNode;
+  className?: string;
+}) {
   return (
-    <h3 className={cn("mb-3 text-xs font-medium tracking-wide text-subtle-foreground", className)}>
+    <h3
+      className={cn(
+        "mb-3 text-xs font-medium tracking-wide text-subtle-foreground",
+        className,
+      )}
+    >
       {children}
     </h3>
   );

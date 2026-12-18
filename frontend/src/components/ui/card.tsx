@@ -18,7 +18,10 @@ export function CardHeader({ className, ...props }: ComponentProps<"div">) {
   return (
     <div
       data-slot="card-header"
-      className={cn("flex flex-wrap items-start justify-between gap-3 p-5 pb-0", className)}
+      className={cn(
+        "flex flex-wrap items-start justify-between gap-3 p-5 pb-0",
+        className,
+      )}
       {...props}
     />
   );
@@ -45,7 +48,9 @@ export function CardDescription({ className, ...props }: ComponentProps<"p">) {
 }
 
 export function CardContent({ className, ...props }: ComponentProps<"div">) {
-  return <div data-slot="card-content" className={cn("p-5", className)} {...props} />;
+  return (
+    <div data-slot="card-content" className={cn("p-5", className)} {...props} />
+  );
 }
 
 export function CardFooter({ className, ...props }: ComponentProps<"div">) {

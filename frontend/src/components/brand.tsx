@@ -1,10 +1,21 @@
-import type { ReactNode } from "react";
 import { HeartPulse } from "lucide-react";
+import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
-export function Logo({ className, compact = false }: { className?: string; compact?: boolean }) {
+export function Logo({
+  className,
+  compact = false,
+}: {
+  className?: string;
+  compact?: boolean;
+}) {
   return (
-    <span className={cn("inline-flex items-center gap-2 font-semibold tracking-tight", className)}>
+    <span
+      className={cn(
+        "inline-flex items-center gap-2 font-semibold tracking-tight",
+        className,
+      )}
+    >
       <span className="flex size-7 items-center justify-center rounded-lg bg-brand/15 ring-1 ring-brand/30">
         <HeartPulse className="size-4 text-rose-400" aria-hidden="true" />
       </span>
@@ -48,7 +59,13 @@ export function EcgLine({ className }: { className?: string }) {
 }
 
 /** Page shell for the signed-out / standalone screens (login, invite, 404). */
-export function CenterCard({ children, className }: { children: ReactNode; className?: string }) {
+export function CenterCard({
+  children,
+  className,
+}: {
+  children: ReactNode;
+  className?: string;
+}) {
   return (
     <div className="relative flex min-h-dvh items-center justify-center overflow-hidden px-4 py-10">
       <div

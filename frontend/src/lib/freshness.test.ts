@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { STALE_AFTER_SECS, formatStaleAge, isStale, readingAge } from "./freshness";
+import {
+  formatStaleAge,
+  isStale,
+  readingAge,
+  STALE_AFTER_SECS,
+} from "./freshness";
 
 const NOW = 1_800_000_000;
 
@@ -35,7 +40,11 @@ describe("formatStaleAge", () => {
   it("switches to the clock time after an hour, in the given time zone", () => {
     // 2027-01-15T03:04:00Z
     const recorded = Date.UTC(2027, 0, 15, 3, 4) / 1000;
-    expect(formatStaleAge(recorded, recorded + 3600, "UTC")).toBe("最終: 03:04");
-    expect(formatStaleAge(recorded, recorded + 7200, "Asia/Tokyo")).toBe("最終: 12:04");
+    expect(formatStaleAge(recorded, recorded + 3600, "UTC")).toBe(
+      "最終: 03:04",
+    );
+    expect(formatStaleAge(recorded, recorded + 7200, "Asia/Tokyo")).toBe(
+      "最終: 12:04",
+    );
   });
 });

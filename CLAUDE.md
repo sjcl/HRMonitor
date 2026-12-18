@@ -156,7 +156,7 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - 心拍の推移 / ライブ比較グラフは `useTimeWindow` (`windowEnd: null` = Live 追従) で時間窓を持ち、X 軸は常に `[start, end]` 固定 (`computeWindowTicks`)。
   ← / → (ボタン・チャートフォーカス時のキー) で半画面、Shift で 1 画面送り。チャートの横ドラッグでも任意量パンできる (`useChartNav`、ドラッグ中は CSS transform のみ、離した時点で `shiftBy`)。過去窓は WS 追記・定期再取得を止め、queryKey に `windowEnd ?? "live"` を含めてキャッシュする
 - ナビ: デスクトップは 1 段トップバー、モバイル (`md` 未満) は下部固定タブバー (`components/app-shell.tsx`)
-- Vitest + Testing Library, ESLint (typescript-eslint + react-hooks)
+- Vitest + Testing Library, Biome (lint + format + import 整理。設定は `frontend/biome.json`、CI は `biome ci`)
 - `src/lib/http.ts` が唯一の API クライアント。401 → `/login` へ。403 は権限なし。502/503/504 とネットワーク失敗は
   `TransientError` (ログアウト扱いにしない)。トークンのリフレッシュは存在しない
   API の `fetch` はすべて `redirect: "manual"`。API 自身は 302 を返さないので、`opaqueredirect` は前段の認証プロキシ
@@ -213,6 +213,7 @@ cd backend && cargo run -p hrmonitor -- migrate
 # Frontend (Vite dev server。/api は :3001、/api/ws は :3002 へプロキシ)
 cd frontend && npm run dev
 # lint / test / build: npm run lint && npm run test && npm run build
+# 整形・自動修正: npm run lint:fix (Biome)
 
 # Docker (requires Docker Compose v2.20.0+)
 docker compose up --build

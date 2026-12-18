@@ -1,5 +1,5 @@
-import { Link, useParams, useSearchParams } from "react-router";
 import { ArrowLeft } from "lucide-react";
+import { Link, useParams, useSearchParams } from "react-router";
 import { UserDetailView } from "../components/user-detail-view";
 
 const UUID_RE =

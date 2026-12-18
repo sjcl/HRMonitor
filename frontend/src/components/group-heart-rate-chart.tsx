@@ -1,61 +1,75 @@
-import { useState, useEffect, useRef, useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, Eye, EyeOff } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  LineChart,
+  CartesianGrid,
   Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
   XAxis,
   YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
 } from "recharts";
 import {
-  getGroupHeartRates,
-  getGroupMinuteStats,
-  type GroupMemberInfo,
-} from "@/lib/groups-api";
-import { type LatestHeartRate } from "@/lib/ws";
-import { useTimeWindow } from "@/hooks/use-time-window";
-import { TimeNav, useChartNav } from "@/components/charts/time-nav";
-import { cn } from "@/lib/utils";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { UserAvatar } from "@/components/user-avatar";
-import { EmptyState } from "@/components/page";
-import {
   AXIS_PROPS,
+  type AxisMode,
   AxisModeToggle,
   ChartLoadingBadge,
   ChartSkeleton,
-  GRID_PROPS,
-  PAST_QUERY,
-  RangeSelect,
-  TooltipCard,
-  TooltipRow,
   computeWindowTicks,
   computeYDomain,
+  GRID_PROPS,
   invalidateLiveWindows,
   keepWindowData,
   makeTimeFormatter,
+  PAST_QUERY,
+  RangeSelect,
   renderZoneBands,
-  type AxisMode,
+  TooltipCard,
+  TooltipRow,
 } from "@/components/charts/chart-kit";
+import { TimeNav, useChartNav } from "@/components/charts/time-nav";
+import { EmptyState } from "@/components/page";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { UserAvatar } from "@/components/user-avatar";
+import { useTimeWindow } from "@/hooks/use-time-window";
+import {
+  type GroupMemberInfo,
+  getGroupHeartRates,
+  getGroupMinuteStats,
+} from "@/lib/groups-api";
+import { cn } from "@/lib/utils";
+import type { LatestHeartRate } from "@/lib/ws";
 
 /** Distinct, dark-background-friendly series colours. */
 export const MEMBER_COLORS = [
-  "#fb7185", "#60a5fa", "#34d399", "#fbbf24", "#a78bfa",
-  "#f472b6", "#22d3ee", "#fb923c", "#a3e635", "#818cf8",
+  "#fb7185",
+  "#60a5fa",
+  "#34d399",
+  "#fbbf24",
+  "#a78bfa",
+  "#f472b6",
+  "#22d3ee",
+  "#fb923c",
+  "#a3e635",
+  "#818cf8",
 ];
 
 const BUCKET_SIZE = 5;
 
 /** Members drawn in the chart: those sharing, plus oneself. */
-export function chartMembers(members: GroupMemberInfo[], currentUserId: string) {
+export function chartMembers(
+  members: GroupMemberInfo[],
+  currentUserId: string,
+) {
   return members.filter((m) => m.sharing || m.user_id === currentUserId);
 }
 
 /** Stable colour per member, by position among the charted members. */
-export function useMemberColors(members: GroupMemberInfo[], currentUserId: string) {
+export function useMemberColors(
+  members: GroupMemberInfo[],
+  currentUserId: string,
+) {
   return useMemo(() => {
     const map = new Map<string, string>();
     chartMembers(members, currentUserId).forEach((m, i) => {
@@ -89,20 +103,30 @@ export function GroupHeartRateChart({
     return max || undefined;
   }, [liveHrData]);
   const timeWindow = useTimeWindow(latestRecordedAt);
-  const { range, setRange, windowEnd, isLive, isRealtime, start, end } = timeWindow;
-  const { containerProps: chartNavProps, panRef: chartPanRef } = useChartNav(timeWindow);
+  const { range, setRange, windowEnd, isLive, isRealtime, start, end } =
+    timeWindow;
+  const { containerProps: chartNavProps, panRef: chartPanRef } =
+    useChartNav(timeWindow);
   const [axisMode, setAxisMode] = useState<AxisMode>("auto");
   const [hidden, setHidden] = useState<Set<string>>(() => new Set());
   const useMinuteStats = range.seconds >= 10800;
   const windowKey = windowEnd ?? "live";
   const queryClient = useQueryClient();
 
-  const visibleMembers = useMemo(() => chartMembers(members, currentUserId), [members, currentUserId]);
+  const visibleMembers = useMemo(
+    () => chartMembers(members, currentUserId),
+    [members, currentUserId],
+  );
   const memberColors = useMemberColors(members, currentUserId);
 
-  const { data: rawResult, isPending: isPendingRaw, isPlaceholderData: isPlaceholderRaw } = useQuery({
+  const {
+    data: rawResult,
+    isPending: isPendingRaw,
+    isPlaceholderData: isPlaceholderRaw,
+  } = useQuery({
     queryKey: ["group-heart-rates", groupId, range.label, windowKey],
-    queryFn: () => getGroupHeartRates(groupId, range.label, windowEnd ?? undefined),
+    queryFn: () =>
+      getGroupHeartRates(groupId, range.label, windowEnd ?? undefined),
     enabled: !useMinuteStats,
     placeholderData: keepWindowData(groupId),
     ...(isLive
@@ -116,13 +140,23 @@ export function GroupHeartRateChart({
       : PAST_QUERY),
   });
 
-  const { data: minuteRecords, isPending: isPendingMinute, isPlaceholderData: isPlaceholderMinute } = useQuery({
+  const {
+    data: minuteRecords,
+    isPending: isPendingMinute,
+    isPlaceholderData: isPlaceholderMinute,
+  } = useQuery({
     queryKey: ["group-minute-stats", groupId, range.label, windowKey],
-    queryFn: () => getGroupMinuteStats(groupId, range.label, windowEnd ?? undefined),
+    queryFn: () =>
+      getGroupMinuteStats(groupId, range.label, windowEnd ?? undefined),
     enabled: useMinuteStats,
     placeholderData: keepWindowData(groupId),
     ...(isLive
-      ? { refetchInterval: 60_000, refetchOnMount: true, refetchOnWindowFocus: true, refetchOnReconnect: true }
+      ? {
+          refetchInterval: 60_000,
+          refetchOnMount: true,
+          refetchOnWindowFocus: true,
+          refetchOnReconnect: true,
+        }
       : PAST_QUERY),
   });
 
@@ -135,26 +169,33 @@ export function GroupHeartRateChart({
     if (wsReconnectCount !== prevReconnectCount.current) {
       prevReconnectCount.current = wsReconnectCount;
       if (isRealtime) {
-        queryClient.invalidateQueries({ queryKey: ["group-heart-rates", groupId, range.label, "live"] });
+        queryClient.invalidateQueries({
+          queryKey: ["group-heart-rates", groupId, range.label, "live"],
+        });
       }
     }
   }, [wsReconnectCount, isRealtime, queryClient, groupId, range.label]);
 
   // Per-user WS buffer for realtime mode
-  const [wsBuffer, setWsBuffer] = useState<Map<string, Array<{ timestamp: number; bpm: number }>>>(
-    new Map(),
-  );
+  const [wsBuffer, setWsBuffer] = useState<
+    Map<string, Array<{ timestamp: number; bpm: number }>>
+  >(new Map());
 
   // Not topped up while looking at the past: refetch the live entry on return.
   const wasLive = useRef(isLive);
   useEffect(() => {
     if (isLive && !wasLive.current) {
       setWsBuffer(new Map());
-      invalidateLiveWindows(queryClient, ["group-heart-rates", "group-minute-stats"], groupId);
+      invalidateLiveWindows(
+        queryClient,
+        ["group-heart-rates", "group-minute-stats"],
+        groupId,
+      );
     }
     wasLive.current = isLive;
   }, [isLive, queryClient, groupId]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 期間・表示対象が変わったら WS バッファを捨てる (依存はトリガーとして意図的)
   useEffect(() => {
     setWsBuffer(new Map());
   }, [range.label, groupId]);
@@ -169,11 +210,17 @@ export function GroupHeartRateChart({
 
       for (const [userId, hr] of liveHrData) {
         const existing = next.get(userId) ?? [];
-        if (existing.length > 0 && existing[existing.length - 1].timestamp === hr.recorded_at) {
+        if (
+          existing.length > 0 &&
+          existing[existing.length - 1].timestamp === hr.recorded_at
+        ) {
           continue;
         }
         changed = true;
-        const updated = [...existing, { timestamp: hr.recorded_at, bpm: hr.bpm }];
+        const updated = [
+          ...existing,
+          { timestamp: hr.recorded_at, bpm: hr.bpm },
+        ];
         const firstValid = updated.findIndex((p) => p.timestamp >= cutoff);
         next.set(userId, firstValid > 0 ? updated.slice(firstValid) : updated);
       }
@@ -182,7 +229,10 @@ export function GroupHeartRateChart({
     });
   }, [liveHrData, isRealtime, range.seconds]);
 
-  const formatTimestamp = useMemo(() => makeTimeFormatter(range.seconds), [range.seconds]);
+  const formatTimestamp = useMemo(
+    () => makeTimeFormatter(range.seconds),
+    [range.seconds],
+  );
 
   // Build chart data: bucket-based for raw, per-user lines for minute-stats
   const chartData = useMemo(() => {
@@ -202,7 +252,10 @@ export function GroupHeartRateChart({
     // buckets up to 2 s outside the window, where `allowDataOverflow` would
     // clip them, so pin them to the window's ends.
     const bucketOf = (ts: number) =>
-      Math.min(Math.max(Math.round(ts / BUCKET_SIZE) * BUCKET_SIZE, start), end);
+      Math.min(
+        Math.max(Math.round(ts / BUCKET_SIZE) * BUCKET_SIZE, start),
+        end,
+      );
     const bucketMap = new Map<number, Record<string, unknown>>();
 
     const apiTimestamps = new Set<string>();
@@ -227,11 +280,22 @@ export function GroupHeartRateChart({
     return [...bucketMap.values()]
       .sort((a, b) => (a._ts as number) - (b._ts as number))
       .map((row) => ({ ...row, timestamp: (row._ts as number) * 1000 }));
-  }, [rawResult, wsBuffer, minuteRecords, isRealtime, start, end, useMinuteStats]);
+  }, [
+    rawResult,
+    wsBuffer,
+    minuteRecords,
+    isRealtime,
+    start,
+    end,
+    useMinuteStats,
+  ]);
 
   const startMs = start * 1000;
   const endMs = end * 1000;
-  const xTicks = useMemo(() => computeWindowTicks(startMs, endMs), [startMs, endMs]);
+  const xTicks = useMemo(
+    () => computeWindowTicks(startMs, endMs),
+    [startMs, endMs],
+  );
 
   const shownMembers = visibleMembers.filter((m) => !hidden.has(m.user_id));
 
@@ -263,7 +327,11 @@ export function GroupHeartRateChart({
           <p className="mt-0.5 text-xs text-muted-foreground">
             {useMinuteStats ? "1 分ごとの平均" : "生データ"}
             {" · "}
-            {!isLive ? "過去の表示" : isRealtime ? "リアルタイム更新" : "1 分ごとに更新"}
+            {!isLive
+              ? "過去の表示"
+              : isRealtime
+                ? "リアルタイム更新"
+                : "1 分ごとに更新"}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -276,7 +344,12 @@ export function GroupHeartRateChart({
       <CardContent className="px-2 pt-4 pb-3 sm:px-4">
         {/* Member legend: click to emphasise, eye to hide. */}
         {visibleMembers.length > 0 && (
-          <div className="mb-3 flex flex-wrap gap-1.5 px-2 sm:px-0" role="group" aria-label="表示するメンバー">
+          // biome-ignore lint/a11y/useSemanticElements: チップ群のラッパー。fieldset は既定スタイル (枠線・min-width) が flex レイアウトと干渉する
+          <div
+            className="mb-3 flex flex-wrap gap-1.5 px-2 sm:px-0"
+            role="group"
+            aria-label="表示するメンバー"
+          >
             {visibleMembers.map((m) => {
               const color = memberColors.get(m.user_id) ?? "#a1a1aa";
               const isHidden = hidden.has(m.user_id);
@@ -286,21 +359,38 @@ export function GroupHeartRateChart({
                   key={m.user_id}
                   className={cn(
                     "inline-flex items-center rounded-full border text-xs transition-colors",
-                    isHighlighted ? "border-white/25 bg-white/10" : "bg-white/[0.02]",
+                    isHighlighted
+                      ? "border-white/25 bg-white/10"
+                      : "bg-white/[0.02]",
                     isHidden && "opacity-50",
                   )}
                 >
                   <button
                     type="button"
-                    onClick={() => onHighlight(isHighlighted ? null : m.user_id)}
+                    onClick={() =>
+                      onHighlight(isHighlighted ? null : m.user_id)
+                    }
                     aria-pressed={isHighlighted}
                     disabled={isHidden}
                     title="クリックで強調表示"
                     className="inline-flex items-center gap-1.5 rounded-l-full py-1 pr-1.5 pl-1 outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
-                    <UserAvatar src={m.avatar_url} name={m.display_name} size="xs" />
-                    <span className="size-2 rounded-full" style={{ backgroundColor: color }} aria-hidden="true" />
-                    <span className={cn("max-w-[8rem] truncate", isHidden && "line-through")}>
+                    <UserAvatar
+                      src={m.avatar_url}
+                      name={m.display_name}
+                      size="xs"
+                    />
+                    <span
+                      className="size-2 rounded-full"
+                      style={{ backgroundColor: color }}
+                      aria-hidden="true"
+                    />
+                    <span
+                      className={cn(
+                        "max-w-[8rem] truncate",
+                        isHidden && "line-through",
+                      )}
+                    >
                       {m.display_name}
                     </span>
                   </button>
@@ -310,10 +400,18 @@ export function GroupHeartRateChart({
                       if (!isHidden && isHighlighted) onHighlight(null);
                       toggleHidden(m.user_id);
                     }}
-                    aria-label={isHidden ? `${m.display_name} を表示` : `${m.display_name} を非表示`}
+                    aria-label={
+                      isHidden
+                        ? `${m.display_name} を表示`
+                        : `${m.display_name} を非表示`
+                    }
                     className="rounded-r-full py-1 pr-2 pl-1 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                   >
-                    {isHidden ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+                    {isHidden ? (
+                      <EyeOff className="size-3.5" />
+                    ) : (
+                      <Eye className="size-3.5" />
+                    )}
                   </button>
                 </div>
               );
@@ -335,9 +433,15 @@ export function GroupHeartRateChart({
             ) : chartData.length === 0 ? (
               <EmptyState
                 icon={<Activity />}
-                title={isLive ? `過去 ${range.label} の心拍データはありません` : "この時間帯の心拍データはありません"}
+                title={
+                  isLive
+                    ? `過去 ${range.label} の心拍データはありません`
+                    : "この時間帯の心拍データはありません"
+                }
                 description={
-                  isLive ? "共有中のメンバーのデータが届くと、ここに表示されます。" : "← / → またはドラッグで表示する時間を移動できます。"
+                  isLive
+                    ? "共有中のメンバーのデータが届くと、ここに表示されます。"
+                    : "← / → またはドラッグで表示する時間を移動できます。"
                 }
                 className="h-[300px]"
               />
@@ -345,9 +449,15 @@ export function GroupHeartRateChart({
               <ResponsiveContainer
                 width="100%"
                 height={300}
-                className={cn("transition-opacity", isPlaceholder && "opacity-50")}
+                className={cn(
+                  "transition-opacity",
+                  isPlaceholder && "opacity-50",
+                )}
               >
-                <LineChart data={chartData as Record<string, unknown>[]} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
+                <LineChart
+                  data={chartData as Record<string, unknown>[]}
+                  margin={{ top: 8, right: 8, bottom: 0, left: -12 }}
+                >
                   <CartesianGrid {...GRID_PROPS} />
                   {renderZoneBands(yDomain)}
                   <XAxis
@@ -360,14 +470,24 @@ export function GroupHeartRateChart({
                     {...AXIS_PROPS}
                     minTickGap={24}
                   />
-                  <YAxis domain={yDomain} allowDataOverflow {...AXIS_PROPS} width={44} />
+                  <YAxis
+                    domain={yDomain}
+                    allowDataOverflow
+                    {...AXIS_PROPS}
+                    width={44}
+                  />
                   <Tooltip
-                    cursor={{ stroke: "rgb(255 255 255 / 0.2)", strokeDasharray: "3 3" }}
+                    cursor={{
+                      stroke: "rgb(255 255 255 / 0.2)",
+                      strokeDasharray: "3 3",
+                    }}
                     content={({ active, payload, label }) => {
                       if (!active || !payload?.length) return null;
                       const rows = payload
                         .filter((p) => typeof p.value === "number")
-                        .sort((a, b) => (b.value as number) - (a.value as number));
+                        .sort(
+                          (a, b) => (b.value as number) - (a.value as number),
+                        );
                       return (
                         <TooltipCard title={formatTimestamp(label as number)}>
                           {rows.map((p) => (
@@ -384,7 +504,8 @@ export function GroupHeartRateChart({
                     }}
                   />
                   {shownMembers.map((m) => {
-                    const dim = highlighted !== null && highlighted !== m.user_id;
+                    const dim =
+                      highlighted !== null && highlighted !== m.user_id;
                     return (
                       <Line
                         key={m.user_id}

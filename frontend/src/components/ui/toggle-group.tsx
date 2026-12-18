@@ -1,5 +1,5 @@
-import type { ComponentProps } from "react";
 import { ToggleGroup as ToggleGroupPrimitive } from "radix-ui";
+import type { ComponentProps } from "react";
 import { cn } from "@/lib/utils";
 
 /** Segmented control (range presets, axis mode). */

@@ -1,7 +1,7 @@
-import { useRef, type KeyboardEvent, type PointerEvent } from "react";
 import { ChevronLeft, ChevronRight, Radio } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { type KeyboardEvent, type PointerEvent, useRef } from "react";
 import { formatWindowLabel } from "@/components/charts/chart-kit";
+import { Button } from "@/components/ui/button";
 import type { TimeWindow } from "@/hooks/use-time-window";
 import { cn } from "@/lib/utils";
 
@@ -11,7 +11,13 @@ import { cn } from "@/lib/utils";
  * One click moves half a window (the previous trace stays half on screen);
  * Shift+click moves a whole window.
  */
-export function TimeNav({ window: w, className }: { window: TimeWindow; className?: string }) {
+export function TimeNav({
+  window: w,
+  className,
+}: {
+  window: TimeWindow;
+  className?: string;
+}) {
   return (
     <div className={cn("flex items-center gap-1.5", className)}>
       <Button
@@ -65,7 +71,11 @@ export const PLOT_INSET_PX = 40;
  * Seconds a drag of `dx` pixels moves the window. Dragging the trace to the
  * right reveals the past, as on a map: positive `dx` → negative delta.
  */
-export function dragDeltaSeconds(dx: number, plotWidth: number, seconds: number): number {
+export function dragDeltaSeconds(
+  dx: number,
+  plotWidth: number,
+  seconds: number,
+): number {
   if (plotWidth <= 0) return 0;
   return (-dx / plotWidth) * seconds;
 }
@@ -74,8 +84,14 @@ export function dragDeltaSeconds(dx: number, plotWidth: number, seconds: number)
  * Clamp a drag so the window's right edge cannot pass now: `forwardSeconds`
  * is how far the window can still move forward (0 while live).
  */
-export function clampDragPx(dx: number, forwardSeconds: number, plotWidth: number, seconds: number): number {
-  const maxLeft = forwardSeconds > 0 ? (forwardSeconds / seconds) * plotWidth : 0;
+export function clampDragPx(
+  dx: number,
+  forwardSeconds: number,
+  plotWidth: number,
+  seconds: number,
+): number {
+  const maxLeft =
+    forwardSeconds > 0 ? (forwardSeconds / seconds) * plotWidth : 0;
   return dx < -maxLeft ? 0 - maxLeft : dx;
 }
 
@@ -116,7 +132,8 @@ export function useChartNav(w: TimeWindow, plotInset = PLOT_INSET_PX) {
   const containerProps = {
     tabIndex: 0,
     role: "group",
-    "aria-label": "心拍グラフ。左右の矢印キーまたはドラッグで表示する時間を移動",
+    "aria-label":
+      "心拍グラフ。左右の矢印キーまたはドラッグで表示する時間を移動",
     onKeyDown: (e: KeyboardEvent) => {
       if (e.key === "ArrowLeft") {
         e.preventDefault();
@@ -154,7 +171,8 @@ export function useChartNav(w: TimeWindow, plotInset = PLOT_INSET_PX) {
         e.currentTarget.dataset.dragging = "";
       }
       d.dx = clampDragPx(raw, d.forwardSeconds, d.plotWidth, w.range.seconds);
-      if (panRef.current) panRef.current.style.transform = `translateX(${d.dx}px)`;
+      if (panRef.current)
+        panRef.current.style.transform = `translateX(${d.dx}px)`;
     },
     onPointerUp: (e: PointerEvent<HTMLElement>) => {
       if (drag.current?.pointerId === e.pointerId) end(e.currentTarget, true);

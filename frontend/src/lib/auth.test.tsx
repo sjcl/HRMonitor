@@ -1,13 +1,28 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import type { ReactNode } from "react";
-import { __resetHttpStateForTests } from "./http";
-import { logout, logoutAll, LogoutAllReauthRequiredError, LogoutUnavailableError } from "./auth";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProtectedRoute } from "../App";
+import {
+  LogoutAllReauthRequiredError,
+  LogoutUnavailableError,
+  logout,
+  logoutAll,
+} from "./auth";
+import { __resetHttpStateForTests } from "./http";
 
-function res(status: number, body: unknown = {}, ok = status >= 200 && status < 300) {
+function res(
+  status: number,
+  body: unknown = {},
+  ok = status >= 200 && status < 300,
+) {
   return { ok, status, json: async () => body } as Response;
 }
 
@@ -100,7 +115,6 @@ describe("route protection", () => {
     await waitFor(() => expect(assign).toHaveBeenCalled());
     expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/users/me"]);
   });
-
 });
 
 describe("recovery from a transient outage", () => {
@@ -209,13 +223,17 @@ describe("logoutAll", () => {
     const fetchMock = vi.fn().mockResolvedValue(res(204));
     vi.stubGlobal("fetch", fetchMock);
     await expect(logoutAll()).resolves.toBeUndefined();
-    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/auth/logout-all"]);
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual([
+      "/api/auth/logout-all",
+    ]);
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: "POST" });
   });
 
   it("does not treat 401 as success: nothing was revoked", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(401, {}, false)));
-    await expect(logoutAll()).rejects.toBeInstanceOf(LogoutAllReauthRequiredError);
+    await expect(logoutAll()).rejects.toBeInstanceOf(
+      LogoutAllReauthRequiredError,
+    );
   });
 
   it("fails loudly on 503 or a network error", async () => {
@@ -231,7 +249,9 @@ describe("no browser-side token storage", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(200, ALICE)));
 
     render(wrapper(protectedRoutes()));
-    await waitFor(() => expect(screen.getByText("secret content")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText("secret content")).toBeInTheDocument(),
+    );
 
     expect(window.localStorage.length).toBe(0);
     expect(window.sessionStorage.length).toBe(0);

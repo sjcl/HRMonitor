@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPulsoidConnect } from "./api";
-import { ApiError, TransientError, __resetHttpStateForTests } from "./http";
+import { __resetHttpStateForTests, ApiError, TransientError } from "./http";
 
 /** Minimal `Response` stand-in — only what the client actually reads. */
 function res(
@@ -43,7 +43,9 @@ function calls(fetchMock: ReturnType<typeof vi.fn>): string[] {
 
 describe("createPulsoidConnect", () => {
   it("mints the ticket in one request, with no session top-up", async () => {
-    const fetchMock = vi.fn().mockResolvedValueOnce(res(200, { request_id: "r1" }));
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(res(200, { request_id: "r1" }));
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(createPulsoidConnect("/settings")).resolves.toEqual({
@@ -55,14 +57,18 @@ describe("createPulsoidConnect", () => {
   it("sends the user to login when the session is gone", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(res(401)));
 
-    await expect(createPulsoidConnect("/settings")).rejects.toBeInstanceOf(ApiError);
+    await expect(createPulsoidConnect("/settings")).rejects.toBeInstanceOf(
+      ApiError,
+    );
     expect(assign).toHaveBeenCalledWith("/login?return_to=%2Fsettings");
   });
 
   it("stays put while the session store is unavailable", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(res(503)));
 
-    await expect(createPulsoidConnect("/settings")).rejects.toBeInstanceOf(TransientError);
+    await expect(createPulsoidConnect("/settings")).rejects.toBeInstanceOf(
+      TransientError,
+    );
     expect(assign).not.toHaveBeenCalled();
   });
 });

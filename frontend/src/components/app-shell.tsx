@@ -1,19 +1,37 @@
+import { HeartPulse, Settings, Users } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link, useLocation } from "react-router";
-import { HeartPulse, Settings, Users } from "lucide-react";
-import type { SelfUser } from "@/lib/api";
-import { cn } from "@/lib/utils";
 import { Logo } from "@/components/brand";
 import { UserMenu } from "@/components/user-menu";
+import type { SelfUser } from "@/lib/api";
+import { cn } from "@/lib/utils";
 
 const NAV = [
-  { to: "/me", label: "マイ心拍", short: "マイ心拍", icon: HeartPulse, match: ["/me"] },
-  { to: "/groups", label: "共有グループ", short: "共有", icon: Users, match: ["/groups", "/users"] },
+  {
+    to: "/me",
+    label: "マイ心拍",
+    short: "マイ心拍",
+    icon: HeartPulse,
+    match: ["/me"],
+  },
+  {
+    to: "/groups",
+    label: "共有グループ",
+    short: "共有",
+    icon: Users,
+    match: ["/groups", "/users"],
+  },
 ] as const;
 
 const MOBILE_NAV = [
   ...NAV,
-  { to: "/settings", label: "設定", short: "設定", icon: Settings, match: ["/settings"] },
+  {
+    to: "/settings",
+    label: "設定",
+    short: "設定",
+    icon: Settings,
+    match: ["/settings"],
+  },
 ] as const;
 
 /**
@@ -23,7 +41,13 @@ const MOBILE_NAV = [
  * Mobile: the top bar keeps only logo and avatar, and primary navigation moves
  * to a fixed bottom tab bar within thumb reach.
  */
-export function AppShell({ user, children }: { user: SelfUser; children: ReactNode }) {
+export function AppShell({
+  user,
+  children,
+}: {
+  user: SelfUser;
+  children: ReactNode;
+}) {
   const { pathname } = useLocation();
   // Other people's pages (/users/:id) are reached from a group, so they
   // light up "共有" rather than "マイ心拍".
@@ -34,10 +58,16 @@ export function AppShell({ user, children }: { user: SelfUser; children: ReactNo
     <div className="min-h-dvh">
       <header className="sticky top-0 z-40 border-b bg-background/75 backdrop-blur-xl supports-[backdrop-filter]:bg-background/60">
         <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 md:grid md:grid-cols-[1fr_auto_1fr] px-4 sm:px-6">
-          <Link to="/me" className="justify-self-start rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          <Link
+            to="/me"
+            className="justify-self-start rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
             <Logo />
           </Link>
-          <nav aria-label="メイン" className="hidden items-center gap-1 md:flex">
+          <nav
+            aria-label="メイン"
+            className="hidden items-center gap-1 md:flex"
+          >
             {NAV.map((item) => {
               const active = isUnder(item.match);
               return (
@@ -64,7 +94,9 @@ export function AppShell({ user, children }: { user: SelfUser; children: ReactNo
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl px-4 pt-6 pb-28 sm:px-6 md:pb-12">{children}</main>
+      <main className="mx-auto max-w-6xl px-4 pt-6 pb-28 sm:px-6 md:pb-12">
+        {children}
+      </main>
 
       <nav
         aria-label="メイン"
@@ -101,4 +133,3 @@ export function AppShell({ user, children }: { user: SelfUser; children: ReactNo
     </div>
   );
 }
-
