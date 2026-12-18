@@ -38,7 +38,7 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ)
 - TanStack React Query 5 (データ取得)
 - Recharts 3 (心拍グラフ)
 - Tailwind CSS 4
-- Vitest + Testing Library, ESLint
+- Vitest + Testing Library, Biome (lint + format)
 
 ## アーキテクチャ
 
