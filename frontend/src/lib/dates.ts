@@ -60,7 +60,11 @@ export function getDateBoundsMs(dateStr: string, tz: string): [number, number] {
 
   const dayStart = findMidnight(y, m, d);
   const nextDay = new Date(y, m - 1, d + 1);
-  const dayEnd = findMidnight(nextDay.getFullYear(), nextDay.getMonth() + 1, nextDay.getDate());
+  const dayEnd = findMidnight(
+    nextDay.getFullYear(),
+    nextDay.getMonth() + 1,
+    nextDay.getDate(),
+  );
   return [dayStart, dayEnd];
 }
 
@@ -74,7 +78,11 @@ export function formatDateDisplay(dateStr: string): string {
   });
 }
 
-export function formatClock(epochSecs: number, timeZone?: string, seconds = true): string {
+export function formatClock(
+  epochSecs: number,
+  timeZone?: string,
+  seconds = true,
+): string {
   return new Date(epochSecs * 1000).toLocaleTimeString("ja-JP", {
     timeZone,
     hour: "2-digit",

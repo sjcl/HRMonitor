@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  ApiError,
-  TransientError,
   __resetHttpStateForTests,
+  ApiError,
   checkSession,
   fetchJson,
   fetchJsonWithHeaders,
   redirectToLogin,
+  TransientError,
 } from "./http";
 
 /** Minimal `Response` stand-in — only what the client actually reads. */
@@ -24,7 +24,12 @@ function res(
 
 /** What `fetch` returns for a redirect under `redirect: "manual"`. */
 function opaqueRedirect(): Response {
-  return { ok: false, status: 0, type: "opaqueredirect", json: async () => ({}) } as Response;
+  return {
+    ok: false,
+    status: 0,
+    type: "opaqueredirect",
+    json: async () => ({}),
+  } as Response;
 }
 
 let assign: ReturnType<typeof vi.fn>;
@@ -67,7 +72,9 @@ describe("fetchJson", () => {
 
   it("returns undefined for 204", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(204)));
-    await expect(fetchJson("/api/groups/g1", { method: "DELETE" })).resolves.toBeUndefined();
+    await expect(
+      fetchJson("/api/groups/g1", { method: "DELETE" }),
+    ).resolves.toBeUndefined();
   });
 
   it("goes to login on 401, without any refresh request", async () => {
@@ -76,7 +83,9 @@ describe("fetchJson", () => {
     const fetchMock = vi.fn().mockResolvedValue(res(401));
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(fetchJson("/api/users/me/pulsoid-token")).rejects.toMatchObject({
+    await expect(
+      fetchJson("/api/users/me/pulsoid-token"),
+    ).rejects.toMatchObject({
       status: 401,
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -86,7 +95,11 @@ describe("fetchJson", () => {
   it("never calls the removed refresh endpoint", async () => {
     const fetchMock = vi.fn().mockResolvedValue(res(401));
     vi.stubGlobal("fetch", fetchMock);
-    await Promise.allSettled([fetchJson("/a"), fetchJson("/b"), fetchJson("/c")]);
+    await Promise.allSettled([
+      fetchJson("/a"),
+      fetchJson("/b"),
+      fetchJson("/c"),
+    ]);
     expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/a", "/b", "/c"]);
     // Three failures, one navigation.
     expect(assign).toHaveBeenCalledTimes(1);
@@ -98,14 +111,21 @@ describe("fetchJson", () => {
       // The whole point of separating 401 from 5xx: a Redis restart must not
       // turn into a mass logout.
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(status, {}, false)));
-      await expect(fetchJson("/api/users/me")).rejects.toBeInstanceOf(TransientError);
+      await expect(fetchJson("/api/users/me")).rejects.toBeInstanceOf(
+        TransientError,
+      );
       expect(assign).not.toHaveBeenCalled();
     },
   );
 
   it("treats a network failure as transient", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
-    await expect(fetchJson("/api/users/me")).rejects.toBeInstanceOf(TransientError);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockRejectedValue(new TypeError("Failed to fetch")),
+    );
+    await expect(fetchJson("/api/users/me")).rejects.toBeInstanceOf(
+      TransientError,
+    );
     expect(assign).not.toHaveBeenCalled();
   });
 
@@ -121,7 +141,10 @@ describe("fetchJson", () => {
   });
 
   it("keeps a plain 500 an ApiError (not retried as transient)", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(500, { error: "boom" }, false)));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(res(500, { error: "boom" }, false)),
+    );
     const err = await fetchJson("/api/x").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect(err).not.toBeInstanceOf(TransientError);
@@ -129,7 +152,9 @@ describe("fetchJson", () => {
   });
 
   it("surfaces 403 as an ApiError without navigating", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(res(403, { error: "Not allowed" }, false));
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(res(403, { error: "Not allowed" }, false));
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(fetchJson("/api/users/other")).rejects.toMatchObject({
@@ -145,7 +170,9 @@ describe("redirectToLogin", () => {
   it("preserves the current location as return_to", () => {
     stubLocation("/users/u1", "?period=1h");
     redirectToLogin();
-    expect(assign).toHaveBeenCalledWith("/login?return_to=%2Fusers%2Fu1%3Fperiod%3D1h");
+    expect(assign).toHaveBeenCalledWith(
+      "/login?return_to=%2Fusers%2Fu1%3Fperiod%3D1h",
+    );
   });
 
   it("does nothing on the login page", () => {
@@ -173,7 +200,9 @@ describe("redirectToLogin", () => {
 
 describe("checkSession", () => {
   it("asks the session endpoint, uncached", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(res(200, { authenticated: true, expires_at: 1 }));
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(res(200, { authenticated: true, expires_at: 1 }));
     vi.stubGlobal("fetch", fetchMock);
     await expect(checkSession()).resolves.toBe("authenticated");
     expect(fetchMock).toHaveBeenCalledWith("/api/auth/session", {
@@ -219,7 +248,11 @@ describe("authentication proxy redirect", () => {
 
   it("reloads the page once for a burst of redirected requests", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(opaqueRedirect()));
-    const results = await Promise.allSettled([fetchJson("/a"), fetchJson("/b"), checkSession()]);
+    const results = await Promise.allSettled([
+      fetchJson("/a"),
+      fetchJson("/b"),
+      checkSession(),
+    ]);
     expect(results[0]).toMatchObject({ status: "rejected" });
     expect(results[2]).toEqual({ status: "fulfilled", value: "unavailable" });
     expect(reload).toHaveBeenCalledTimes(1);
@@ -237,7 +270,9 @@ describe("authentication proxy redirect", () => {
     // reloading again would loop. Fall back to retrying as an outage.
     vi.mocked(performance.now).mockReturnValue(5_000);
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(opaqueRedirect()));
-    await expect(fetchJson("/api/users/me")).rejects.toBeInstanceOf(TransientError);
+    await expect(fetchJson("/api/users/me")).rejects.toBeInstanceOf(
+      TransientError,
+    );
     expect(reload).not.toHaveBeenCalled();
   });
 });
@@ -259,7 +294,10 @@ describe("fetchJsonWithHeaders", () => {
   });
 
   it("throws ApiError on failure like fetchJson", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res(400, { error: "bad" })));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(res(400, { error: "bad" })),
+    );
     await expect(fetchJsonWithHeaders("/api/x")).rejects.toMatchObject({
       status: 400,
       message: "bad",

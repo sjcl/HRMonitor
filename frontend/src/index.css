@@ -17,8 +17,8 @@
  */
 @theme {
   --font-sans:
-    "Inter Variable", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP",
-    "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+    "Inter Variable", "Hiragino Sans", "Hiragino Kaku Gothic ProN",
+    "Noto Sans JP", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
   --font-mono:
     ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
 
@@ -112,6 +112,7 @@
 
   body {
     min-height: 100vh;
+    /* biome-ignore lint/suspicious/noDuplicateProperties: 上の 100vh は dvh 非対応ブラウザ向けのフォールバック */
     min-height: 100dvh;
     background-color: var(--color-background);
     color: var(--color-foreground);
@@ -137,9 +138,11 @@
   *,
   *::before,
   *::after {
+    /* biome-ignore-start lint/complexity/noImportantStyles: 利用者の OS 設定 (視差効果を減らす) を確実に優先させる */
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+    /* biome-ignore-end lint/complexity/noImportantStyles: 同上 */
   }
 }

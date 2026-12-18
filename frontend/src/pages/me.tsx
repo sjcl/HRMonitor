@@ -1,7 +1,7 @@
-import { UserDetailView } from "../components/user-detail-view";
-import { LiveHeroSkeleton } from "../components/live-hero-card";
-import { useCurrentUser } from "../lib/auth";
 import { useEffect } from "react";
+import { LiveHeroSkeleton } from "../components/live-hero-card";
+import { UserDetailView } from "../components/user-detail-view";
+import { useCurrentUser } from "../lib/auth";
 
 export function MePage() {
   const { data: user } = useCurrentUser();

@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { __resetHttpStateForTests } from "./http";
 import {
   CLOSE_PERMISSION_REVOKED,
   CLOSE_SESSION_ENDED,
@@ -8,7 +9,6 @@ import {
   jitterDelay,
   useUserHeartRateWs,
 } from "./ws";
-import { __resetHttpStateForTests } from "./http";
 
 /**
  * Mostly pins the contract the hook and the gateway share: the close codes and
@@ -99,7 +99,10 @@ describe("WebSocket auth contract", () => {
 });
 
 /** Mounts the hook and opens its first socket. */
-async function openSocket(onRevoked?: () => void, ...sessionStatuses: number[]) {
+async function openSocket(
+  onRevoked?: () => void,
+  ...sessionStatuses: number[]
+) {
   const fetchMock = sessionAnswers(200, ...sessionStatuses);
   vi.stubGlobal("WebSocket", FakeWebSocket);
   const hook = renderHook(() => useUserHeartRateWs("user-1", { onRevoked }));
@@ -117,7 +120,9 @@ describe("pre-connect session check", () => {
     const { unmount } = renderHook(() => useUserHeartRateWs("user-1"));
     await vi.waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
     expect(FakeWebSocket.instances).toHaveLength(0);
-    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/auth/session"]);
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual([
+      "/api/auth/session",
+    ]);
     unmount();
   });
 
@@ -126,14 +131,18 @@ describe("pre-connect session check", () => {
     vi.stubGlobal("WebSocket", FakeWebSocket);
     vi.useFakeTimers();
     try {
-      const { result, unmount } = renderHook(() => useUserHeartRateWs("user-1"));
+      const { result, unmount } = renderHook(() =>
+        useUserHeartRateWs("user-1"),
+      );
       await act(() => vi.advanceTimersByTimeAsync(0));
       expect(FakeWebSocket.instances).toHaveLength(0);
       expect(result.current.status).toBe("reconnecting");
       await act(() => vi.advanceTimersByTimeAsync(1_000));
       expect(FakeWebSocket.instances).toHaveLength(1);
       expect(assign).not.toHaveBeenCalled();
-      expect(fetchMock.mock.calls.every((c) => c[0] === "/api/auth/session")).toBe(true);
+      expect(
+        fetchMock.mock.calls.every((c) => c[0] === "/api/auth/session"),
+      ).toBe(true);
       unmount();
     } finally {
       vi.useRealTimers();
@@ -145,7 +154,9 @@ describe("pre-connect session check", () => {
     vi.stubGlobal("WebSocket", FakeWebSocket);
     const { unmount } = renderHook(() => useUserHeartRateWs("user-1"));
     await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
-    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/auth/session"]);
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual([
+      "/api/auth/session",
+    ]);
     unmount();
   });
 });
@@ -226,7 +237,10 @@ describe("close handling", () => {
 
 describe("waking up", () => {
   function setVisibility(state: DocumentVisibilityState) {
-    Object.defineProperty(document, "visibilityState", { configurable: true, value: state });
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: state,
+    });
   }
 
   afterEach(() => setVisibility("visible"));
@@ -237,7 +251,9 @@ describe("waking up", () => {
     try {
       // Grow the backoff, as hours of failed retries in the background would.
       for (let i = 0; i < 5; i++) {
-        FakeWebSocket.instances[FakeWebSocket.instances.length - 1].onclose?.({ code: 1006 });
+        FakeWebSocket.instances[FakeWebSocket.instances.length - 1].onclose?.({
+          code: 1006,
+        });
         await vi.advanceTimersByTimeAsync(30_000);
       }
       const before = FakeWebSocket.instances.length;
@@ -274,9 +290,13 @@ describe("waking up", () => {
 
   it("replaces a socket that died in the back/forward cache", async () => {
     const { unmount } = await openSocket();
-    const dead = FakeWebSocket.instances[0] as FakeWebSocket & { readyState: number };
+    const dead = FakeWebSocket.instances[0] as FakeWebSocket & {
+      readyState: number;
+    };
     dead.readyState = 3; // CLOSED, with no close event delivered
-    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    window.dispatchEvent(
+      new PageTransitionEvent("pageshow", { persisted: true }),
+    );
     await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
     unmount();
   });
@@ -307,7 +327,9 @@ describe("connection status", () => {
     act(() => FakeWebSocket.instances[0].onclose?.({ code: 1006 }));
     expect(result.current.status).toBe("reconnecting");
 
-    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2), { timeout: 2000 });
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2), {
+      timeout: 2000,
+    });
     act(() => FakeWebSocket.instances[1].onopen?.());
     expect(result.current.status).toBe("connected");
     expect(result.current.reconnectCount).toBe(1);

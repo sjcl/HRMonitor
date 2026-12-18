@@ -115,7 +115,9 @@ const REAUTH_RELOAD_MIN_DOCUMENT_AGE_MS = 30_000;
 export function reloadForReauth(): boolean {
   if (redirecting) return true;
   if (performance.now() < REAUTH_RELOAD_MIN_DOCUMENT_AGE_MS) {
-    console.warn("API request was redirected right after page load; not reloading again");
+    console.warn(
+      "API request was redirected right after page load; not reloading again",
+    );
     return false;
   }
   redirecting = true;

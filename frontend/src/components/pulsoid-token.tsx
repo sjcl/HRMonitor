@@ -1,34 +1,62 @@
-import { useState, useEffect, useRef, type ReactNode } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  CheckCircle2,
+  CircleAlert,
+  Info,
+  Loader2,
+  Radio,
+  Unplug,
+} from "lucide-react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { CheckCircle2, CircleAlert, Info, Loader2, Unplug, Radio } from "lucide-react";
-import { getPulsoidToken, createPulsoidConnect, setManualPulsoidToken, deletePulsoidToken } from "@/lib/api";
-import { cn } from "@/lib/utils";
 import { useConfirm } from "@/components/confirm-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  createPulsoidConnect,
+  deletePulsoidToken,
+  getPulsoidToken,
+  setManualPulsoidToken,
+} from "@/lib/api";
+import { cn } from "@/lib/utils";
 
-const RESULT_MESSAGES: Record<string, { text: string; tone: "info" | "warning" | "error" }> = {
+const RESULT_MESSAGES: Record<
+  string,
+  { text: string; tone: "info" | "warning" | "error" }
+> = {
   authorized: {
     text: "Pulsoid の認可が完了しました。通常は数秒で接続されます（最大 1 分ほどかかる場合があります）。",
     tone: "info",
   },
   denied: { text: "Pulsoid の認可がキャンセルされました。", tone: "warning" },
-  exchange_failed: { text: "接続に失敗しました。もう一度お試しください。", tone: "error" },
-  invalid_state: { text: "セキュリティ確認に失敗しました。もう一度お試しください。", tone: "error" },
+  exchange_failed: {
+    text: "接続に失敗しました。もう一度お試しください。",
+    tone: "error",
+  },
+  invalid_state: {
+    text: "セキュリティ確認に失敗しました。もう一度お試しください。",
+    tone: "error",
+  },
 };
 
-function Notice({ tone, children }: { tone: "info" | "warning" | "error"; children: ReactNode }) {
+function Notice({
+  tone,
+  children,
+}: {
+  tone: "info" | "warning" | "error";
+  children: ReactNode;
+}) {
   const Icon = tone === "error" ? CircleAlert : Info;
   return (
     <p
       className={cn(
         "flex items-start gap-2 rounded-lg border px-3 py-2 text-sm",
         tone === "info" && "border-sky-400/20 bg-sky-400/[0.06] text-sky-200",
-        tone === "warning" && "border-amber-400/20 bg-amber-400/[0.06] text-amber-200",
+        tone === "warning" &&
+          "border-amber-400/20 bg-amber-400/[0.06] text-amber-200",
         tone === "error" && "border-red-400/20 bg-red-400/[0.06] text-red-300",
       )}
     >
@@ -87,7 +115,9 @@ export function PulsoidToken({ oauthResult }: { oauthResult?: string | null }) {
   const manualMutation = useMutation({
     mutationFn: (accessToken: string) => setManualPulsoidToken(accessToken),
     onSuccess: () => {
-      setPendingWarning("保存しました。通常は数秒で接続されます（最大 1 分ほどかかる場合があります）。");
+      setPendingWarning(
+        "保存しました。通常は数秒で接続されます（最大 1 分ほどかかる場合があります）。",
+      );
       if (warningTimerRef.current) clearTimeout(warningTimerRef.current);
       setManualToken("");
       toast.success("Pulsoid のトークンを保存しました");
@@ -99,9 +129,14 @@ export function PulsoidToken({ oauthResult }: { oauthResult?: string | null }) {
   const disconnectMutation = useMutation({
     mutationFn: () => deletePulsoidToken(),
     onSuccess: () => {
-      setPendingWarning("連携を解除しました。受信は通常数秒で停止します（最大 1 分ほどかかる場合があります）。");
+      setPendingWarning(
+        "連携を解除しました。受信は通常数秒で停止します（最大 1 分ほどかかる場合があります）。",
+      );
       if (warningTimerRef.current) clearTimeout(warningTimerRef.current);
-      warningTimerRef.current = setTimeout(() => setPendingWarning(null), 90_000);
+      warningTimerRef.current = setTimeout(
+        () => setPendingWarning(null),
+        90_000,
+      );
       toast.success("Pulsoid との連携を解除しました");
       queryClient.invalidateQueries({ queryKey: ["pulsoid-token"] });
       queryClient.invalidateQueries({ queryKey: ["users"] });
@@ -116,7 +151,9 @@ export function PulsoidToken({ oauthResult }: { oauthResult?: string | null }) {
   const resultMessage = oauthResult ? RESULT_MESSAGES[oauthResult] : null;
   const notices = (
     <>
-      {resultMessage && <Notice tone={resultMessage.tone}>{resultMessage.text}</Notice>}
+      {resultMessage && (
+        <Notice tone={resultMessage.tone}>{resultMessage.text}</Notice>
+      )}
       {pendingWarning && <Notice tone="warning">{pendingWarning}</Notice>}
     </>
   );
@@ -133,15 +170,27 @@ export function PulsoidToken({ oauthResult }: { oauthResult?: string | null }) {
             </span>
             <div>
               <p className="text-sm font-medium">Pulsoid アカウントで連携</p>
-              <p className="text-xs text-muted-foreground">おすすめ。トークンは自動で更新されます。</p>
+              <p className="text-xs text-muted-foreground">
+                おすすめ。トークンは自動で更新されます。
+              </p>
             </div>
           </div>
-          <Button variant="brand" onClick={() => connectMutation.mutate()} disabled={connectMutation.isPending}>
-            {connectMutation.isPending && <Loader2 className="animate-spin" aria-hidden="true" />}
+          <Button
+            variant="brand"
+            onClick={() => connectMutation.mutate()}
+            disabled={connectMutation.isPending}
+          >
+            {connectMutation.isPending && (
+              <Loader2 className="animate-spin" aria-hidden="true" />
+            )}
             Pulsoid と連携する
           </Button>
         </div>
-        {connectMutation.error && <p className="text-sm text-red-400">{connectMutation.error.message}</p>}
+        {connectMutation.error && (
+          <p className="text-sm text-red-400">
+            {connectMutation.error.message}
+          </p>
+        )}
 
         <div className="flex items-center gap-3">
           <div className="h-px flex-1 bg-border" />
@@ -156,7 +205,9 @@ export function PulsoidToken({ oauthResult }: { oauthResult?: string | null }) {
             if (manualToken.trim()) manualMutation.mutate(manualToken);
           }}
         >
-          <Label htmlFor="pulsoid-manual-token">アクセストークンを手動で入力</Label>
+          <Label htmlFor="pulsoid-manual-token">
+            アクセストークンを手動で入力
+          </Label>
           <div className="flex gap-2">
             <Input
               id="pulsoid-manual-token"
@@ -166,11 +217,19 @@ export function PulsoidToken({ oauthResult }: { oauthResult?: string | null }) {
               placeholder="Pulsoid のアクセストークンを貼り付け"
               autoComplete="off"
             />
-            <Button type="submit" variant="secondary" disabled={manualMutation.isPending || !manualToken.trim()}>
+            <Button
+              type="submit"
+              variant="secondary"
+              disabled={manualMutation.isPending || !manualToken.trim()}
+            >
               {manualMutation.isPending ? "保存中..." : "保存"}
             </Button>
           </div>
-          {manualMutation.error && <p className="text-sm text-red-400">{manualMutation.error.message}</p>}
+          {manualMutation.error && (
+            <p className="text-sm text-red-400">
+              {manualMutation.error.message}
+            </p>
+          )}
         </form>
       </div>
     );
@@ -221,7 +280,8 @@ export function PulsoidToken({ oauthResult }: { oauthResult?: string | null }) {
           onClick={async () => {
             const ok = await confirm({
               title: "Pulsoid との連携を解除しますか？",
-              description: "心拍データの受信が停止します。あとで再び連携できます。",
+              description:
+                "心拍データの受信が停止します。あとで再び連携できます。",
               confirmLabel: "解除する",
               destructive: true,
             });

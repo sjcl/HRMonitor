@@ -1,22 +1,31 @@
-import { Link } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Lock, Settings } from "lucide-react";
-import { ApiError, getHeartRateProfile, getPulsoidToken, listIngestTokens } from "@/lib/api";
+import { Link } from "react-router";
+import { DailyStats } from "@/components/daily-stats";
+import { HeartRateChart } from "@/components/heart-rate-chart";
+import { INGEST_TOKENS_KEY } from "@/components/ingest-tokens";
+import { LiveHeroCard, LiveHeroSkeleton } from "@/components/live-hero-card";
+import { EmptyState } from "@/components/page";
+import { SetupCard } from "@/components/setup-card";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import { useInView } from "@/hooks/use-in-view";
+import {
+  ApiError,
+  getHeartRateProfile,
+  getPulsoidToken,
+  listIngestTokens,
+} from "@/lib/api";
 import { useCurrentUser } from "@/lib/auth";
 import { useUserHeartRateWs } from "@/lib/ws";
-import { useInView } from "@/hooks/use-in-view";
-import { HeartRateChart } from "@/components/heart-rate-chart";
-import { DailyStats } from "@/components/daily-stats";
-import { LiveHeroCard, LiveHeroSkeleton } from "@/components/live-hero-card";
-import { SetupCard } from "@/components/setup-card";
-import { INGEST_TOKENS_KEY } from "@/components/ingest-tokens";
-import { EmptyState } from "@/components/page";
-import { Card } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
-import { Skeleton } from "@/components/ui/skeleton";
 
 export function UserDetailView({ userId }: { userId: string }) {
-  const { data: user, status, error } = useQuery({
+  const {
+    data: user,
+    status,
+    error,
+  } = useQuery({
     queryKey: ["heart-rate-profile", userId],
     queryFn: () => getHeartRateProfile(userId),
     retry: false,
@@ -37,7 +46,10 @@ export function UserDetailView({ userId }: { userId: string }) {
   } = useUserHeartRateWs(authorized ? userId : null, {
     // The gateway closed with 4403: refetch the profile so the 403 lands
     // and the page switches to its "非公開" view right away.
-    onRevoked: () => queryClient.invalidateQueries({ queryKey: ["heart-rate-profile", userId] }),
+    onRevoked: () =>
+      queryClient.invalidateQueries({
+        queryKey: ["heart-rate-profile", userId],
+      }),
   });
 
   // Data-source status, for the onboarding card on one's own page. Same keys
@@ -48,7 +60,11 @@ export function UserDetailView({ userId }: { userId: string }) {
     enabled: isSelf,
     refetchOnWindowFocus: false,
   });
-  const { data: ingestTokens, isSuccess: tokensLoaded, dataUpdatedAt } = useQuery({
+  const {
+    data: ingestTokens,
+    isSuccess: tokensLoaded,
+    dataUpdatedAt,
+  } = useQuery({
     queryKey: INGEST_TOKENS_KEY,
     queryFn: listIngestTokens,
     enabled: isSelf,
@@ -58,7 +74,12 @@ export function UserDetailView({ userId }: { userId: string }) {
     (t) => t.expires_at === null || t.expires_at > nowSecs,
   );
   const needsSetup =
-    isSelf && pulsoidLoaded && tokensLoaded && pulsoid === null && !hasActiveToken && !latestHr;
+    isSelf &&
+    pulsoidLoaded &&
+    tokensLoaded &&
+    pulsoid === null &&
+    !hasActiveToken &&
+    !latestHr;
 
   if (status === "error") {
     const forbidden = error instanceof ApiError && error.status === 403;
@@ -94,7 +115,12 @@ export function UserDetailView({ userId }: { userId: string }) {
 
   return (
     <div className="space-y-4">
-      <LiveHeroCard userId={userId} profile={user} latestHr={latestHr} wsStatus={wsStatus} />
+      <LiveHeroCard
+        userId={userId}
+        profile={user}
+        latestHr={latestHr}
+        wsStatus={wsStatus}
+      />
 
       {needsSetup && <SetupCard />}
 
@@ -115,7 +141,13 @@ export function UserDetailView({ userId }: { userId: string }) {
       />
 
       <section ref={dailyStatsRef} className="min-h-[200px]">
-        {dailyStatsInView && <DailyStats userId={userId} timezone={user.timezone} key={user.timezone} />}
+        {dailyStatsInView && (
+          <DailyStats
+            userId={userId}
+            timezone={user.timezone}
+            key={user.timezone}
+          />
+        )}
       </section>
     </div>
   );

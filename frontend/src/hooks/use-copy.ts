@@ -9,13 +9,22 @@ export type CopyState = "idle" | "copied" | "failed";
  * insecure context) is reported as one — the text is still on screen to
  * copy by hand.
  */
-export function useCopy({ resetMs = 2000, toastOnError = true }: { resetMs?: number; toastOnError?: boolean } = {}) {
+export function useCopy({
+  resetMs = 2000,
+  toastOnError = true,
+}: {
+  resetMs?: number;
+  toastOnError?: boolean;
+} = {}) {
   const [state, setState] = useState<CopyState>("idle");
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => () => {
-    if (timer.current) clearTimeout(timer.current);
-  }, []);
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    [],
+  );
 
   const copy = useCallback(
     async (text: string, successMessage = "コピーしました") => {

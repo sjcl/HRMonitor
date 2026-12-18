@@ -1,11 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetHttpStateForTests } from "../lib/http";
 import { LoginPage } from "./login";
 
-function res(status: number, body: unknown = {}, ok = status >= 200 && status < 300) {
+function res(
+  status: number,
+  body: unknown = {},
+  ok = status >= 200 && status < 300,
+) {
   return { ok, status, json: async () => body } as Response;
 }
 
@@ -55,7 +59,9 @@ describe("LoginPage", () => {
 
     renderAt("/login");
 
-    expect(await screen.findByRole("button", { name: /Discord でログイン/ })).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: /Discord でログイン/ }),
+    ).toBeInTheDocument();
     expect(assign).not.toHaveBeenCalled();
   });
 

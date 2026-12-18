@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
-import { useNow } from "@/hooks/use-now";
 import { PRESETS, type Preset } from "@/components/charts/chart-kit";
+import { useNow } from "@/hooks/use-now";
 
 /**
  * How close to now a forward shift has to land to snap back to live: a few
@@ -67,7 +67,10 @@ export function zoomWindowEnd(
  * re-anchored every couple of seconds so the X axis always spans exactly
  * one range. A number pins the right edge in the past.
  */
-export function useTimeWindow(latestRecordedAt?: number, initial: Preset = PRESETS[2]) {
+export function useTimeWindow(
+  latestRecordedAt?: number,
+  initial: Preset = PRESETS[2],
+) {
   const [range, setRangeState] = useState<Preset>(initial);
   const [windowEnd, setWindowEnd] = useState<number | null>(null);
 
@@ -83,7 +86,13 @@ export function useTimeWindow(latestRecordedAt?: number, initial: Preset = PRESE
   const shift = useCallback(
     (direction: -1 | 1, fraction = 0.5) =>
       setWindowEnd((cur) =>
-        nextWindowEnd(cur, range.seconds, direction, fraction, Math.floor(Date.now() / 1000)),
+        nextWindowEnd(
+          cur,
+          range.seconds,
+          direction,
+          fraction,
+          Math.floor(Date.now() / 1000),
+        ),
       ),
     [range.seconds],
   );
@@ -91,7 +100,9 @@ export function useTimeWindow(latestRecordedAt?: number, initial: Preset = PRESE
   /** Move by any number of seconds (negative = past); used by drag panning. */
   const shiftBy = useCallback(
     (delta: number) =>
-      setWindowEnd((cur) => panWindowEnd(cur, delta, range.seconds, Math.floor(Date.now() / 1000))),
+      setWindowEnd((cur) =>
+        panWindowEnd(cur, delta, range.seconds, Math.floor(Date.now() / 1000)),
+      ),
     [range.seconds],
   );
 
@@ -100,14 +111,30 @@ export function useTimeWindow(latestRecordedAt?: number, initial: Preset = PRESE
   const setRange = useCallback(
     (next: Preset) => {
       setWindowEnd((cur) =>
-        zoomWindowEnd(cur, range.seconds, next.seconds, Math.floor(Date.now() / 1000)),
+        zoomWindowEnd(
+          cur,
+          range.seconds,
+          next.seconds,
+          Math.floor(Date.now() / 1000),
+        ),
       );
       setRangeState(next);
     },
     [range.seconds],
   );
 
-  return { range, setRange, windowEnd, isLive, isRealtime, start, end, shift, shiftBy, goLive };
+  return {
+    range,
+    setRange,
+    windowEnd,
+    isLive,
+    isRealtime,
+    start,
+    end,
+    shift,
+    shiftBy,
+    goLive,
+  };
 }
 
 export type TimeWindow = ReturnType<typeof useTimeWindow>;

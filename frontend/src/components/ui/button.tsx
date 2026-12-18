@@ -1,6 +1,6 @@
-import type { ComponentProps } from "react";
-import { Slot } from "radix-ui";
 import { cva, type VariantProps } from "class-variance-authority";
+import { Slot } from "radix-ui";
+import type { ComponentProps } from "react";
 import { cn } from "@/lib/utils";
 
 export const buttonVariants = cva(
@@ -8,14 +8,19 @@ export const buttonVariants = cva(
   {
     variants: {
       variant: {
-        default: "bg-primary text-primary-foreground shadow-sm hover:bg-primary/90",
-        brand: "bg-brand text-white shadow-sm shadow-brand/20 hover:bg-brand/90",
-        destructive: "bg-destructive text-white shadow-sm hover:bg-destructive/90",
+        default:
+          "bg-primary text-primary-foreground shadow-sm hover:bg-primary/90",
+        brand:
+          "bg-brand text-white shadow-sm shadow-brand/20 hover:bg-brand/90",
+        destructive:
+          "bg-destructive text-white shadow-sm hover:bg-destructive/90",
         "destructive-outline":
           "border border-destructive/40 text-red-400 hover:bg-destructive/10 hover:text-red-300",
-        outline: "border border-input bg-transparent hover:bg-accent hover:text-accent-foreground",
+        outline:
+          "border border-input bg-transparent hover:bg-accent hover:text-accent-foreground",
         secondary: "bg-secondary text-secondary-foreground hover:bg-white/10",
-        ghost: "text-muted-foreground hover:bg-accent hover:text-accent-foreground",
+        ghost:
+          "text-muted-foreground hover:bg-accent hover:text-accent-foreground",
         link: "text-foreground underline-offset-4 hover:underline",
       },
       size: {
@@ -37,7 +42,8 @@ export function Button({
   asChild = false,
   type,
   ...props
-}: ComponentProps<"button"> & VariantProps<typeof buttonVariants> & { asChild?: boolean }) {
+}: ComponentProps<"button"> &
+  VariantProps<typeof buttonVariants> & { asChild?: boolean }) {
   const Comp = asChild ? Slot.Root : "button";
   return (
     <Comp

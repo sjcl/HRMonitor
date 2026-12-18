@@ -1,5 +1,5 @@
-import type { ComponentProps } from "react";
 import { ChevronDown } from "lucide-react";
+import type { ComponentProps } from "react";
 import { cn } from "@/lib/utils";
 import { inputClassName } from "./input";
 
@@ -10,12 +10,19 @@ import { inputClassName } from "./input";
  * the OS picker (especially on phones) beats any custom listbox, and a native
  * control keeps form semantics and label association for free.
  */
-export function NativeSelect({ className, children, ...props }: ComponentProps<"select">) {
+export function NativeSelect({
+  className,
+  children,
+  ...props
+}: ComponentProps<"select">) {
   return (
     <div className={cn("relative", className)}>
       <select
         data-slot="native-select"
-        className={cn(inputClassName, "appearance-none pr-9 [&>optgroup]:bg-popover [&>option]:bg-popover")}
+        className={cn(
+          inputClassName,
+          "appearance-none pr-9 [&>optgroup]:bg-popover [&>option]:bg-popover",
+        )}
         {...props}
       >
         {children}

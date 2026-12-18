@@ -1,5 +1,5 @@
-import type { WsStatus } from "@/lib/ws";
 import { cn } from "@/lib/utils";
+import type { WsStatus } from "@/lib/ws";
 
 /**
  * Small live/reconnecting indicator for a page fed by a WebSocket.
@@ -7,9 +7,19 @@ import { cn } from "@/lib/utils";
  * `role="status"` makes screen readers announce the change when the
  * connection drops or comes back, without stealing focus.
  */
-export function WsStatusBadge({ status, className }: { status: WsStatus; className?: string }) {
+export function WsStatusBadge({
+  status,
+  className,
+}: {
+  status: WsStatus;
+  className?: string;
+}) {
   const live = status === "connected";
-  const label = live ? "Live" : status === "connecting" ? "接続中..." : "再接続中...";
+  const label = live
+    ? "Live"
+    : status === "connecting"
+      ? "接続中..."
+      : "再接続中...";
   return (
     <span
       role="status"

@@ -1,43 +1,50 @@
-import { useState, useEffect, useRef, useMemo, useId, type ReactNode } from "react";
-import { useTimeWindow } from "@/hooks/use-time-window";
-import { TimeNav, useChartNav } from "@/components/charts/time-nav";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity } from "lucide-react";
 import {
-  ComposedChart,
+  type ReactNode,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
   Area,
+  CartesianGrid,
+  ComposedChart,
   Line,
+  ResponsiveContainer,
+  Tooltip,
   XAxis,
   YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
 } from "recharts";
-import { getHeartRates, getMinuteStats } from "@/lib/api";
-import type { LatestHeartRate } from "@/lib/ws";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { EmptyState } from "@/components/page";
-import { cn } from "@/lib/utils";
 import {
-  AXIS_PROPS,
   AreaGradient,
+  AXIS_PROPS,
+  type AxisMode,
   AxisModeToggle,
   ChartLoadingBadge,
   ChartSkeleton,
-  GRID_PROPS,
-  PAST_QUERY,
-  RangeSelect,
-  TooltipCard,
-  TooltipRow,
-  ZoneRow,
   computeWindowTicks,
   computeYDomain,
+  GRID_PROPS,
   invalidateLiveWindows,
   keepWindowData,
   makeTimeFormatter,
+  PAST_QUERY,
+  RangeSelect,
   renderZoneBands,
-  type AxisMode,
+  TooltipCard,
+  TooltipRow,
+  ZoneRow,
 } from "@/components/charts/chart-kit";
+import { TimeNav, useChartNav } from "@/components/charts/time-nav";
+import { EmptyState } from "@/components/page";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { useTimeWindow } from "@/hooks/use-time-window";
+import { getHeartRates, getMinuteStats } from "@/lib/api";
+import { cn } from "@/lib/utils";
+import type { LatestHeartRate } from "@/lib/ws";
 
 const LINE = "#fb7185";
 
@@ -54,8 +61,10 @@ export function HeartRateChart({
   emptyAction?: ReactNode;
 }) {
   const timeWindow = useTimeWindow(latestHr?.recorded_at);
-  const { range, setRange, windowEnd, isLive, isRealtime, start, end } = timeWindow;
-  const { containerProps: chartNavProps, panRef: chartPanRef } = useChartNav(timeWindow);
+  const { range, setRange, windowEnd, isLive, isRealtime, start, end } =
+    timeWindow;
+  const { containerProps: chartNavProps, panRef: chartPanRef } =
+    useChartNav(timeWindow);
   const [axisMode, setAxisMode] = useState<AxisMode>("auto");
   const useMinuteStats = range.seconds >= 10800;
   // Part of every query key: "live" is one cache entry that the WebSocket
@@ -64,7 +73,11 @@ export function HeartRateChart({
   const queryClient = useQueryClient();
   const gradientId = `hr-fill-${useId().replace(/:/g, "")}`;
 
-  const { data: records, isPending: isPendingRaw, isPlaceholderData: isPlaceholderRaw } = useQuery({
+  const {
+    data: records,
+    isPending: isPendingRaw,
+    isPlaceholderData: isPlaceholderRaw,
+  } = useQuery({
     queryKey: ["heart-rates", userId, range.label, windowKey],
     queryFn: () => getHeartRates(userId, range.label, windowEnd ?? undefined),
     enabled: !useMinuteStats,
@@ -80,13 +93,22 @@ export function HeartRateChart({
       : PAST_QUERY),
   });
 
-  const { data: minuteRecords, isPending: isPendingMinute, isPlaceholderData: isPlaceholderMinute } = useQuery({
+  const {
+    data: minuteRecords,
+    isPending: isPendingMinute,
+    isPlaceholderData: isPlaceholderMinute,
+  } = useQuery({
     queryKey: ["minute-stats", userId, range.label, windowKey],
     queryFn: () => getMinuteStats(userId, range.label, windowEnd ?? undefined),
     enabled: useMinuteStats,
     placeholderData: keepWindowData(userId),
     ...(isLive
-      ? { refetchInterval: 60_000, refetchOnMount: true, refetchOnWindowFocus: true, refetchOnReconnect: true }
+      ? {
+          refetchInterval: 60_000,
+          refetchOnMount: true,
+          refetchOnWindowFocus: true,
+          refetchOnReconnect: true,
+        }
       : PAST_QUERY),
   });
 
@@ -94,15 +116,22 @@ export function HeartRateChart({
   const isPlaceholder = useMinuteStats ? isPlaceholderMinute : isPlaceholderRaw;
 
   // WS buffer for realtime mode
-  const [wsBuffer, setWsBuffer] = useState<Array<{ timestamp: number; bpm: number }>>([]);
+  const [wsBuffer, setWsBuffer] = useState<
+    Array<{ timestamp: number; bpm: number }>
+  >([]);
 
   // Refetch on WS reconnect to fill gaps
   const prevReconnectCount = useRef(wsReconnectCount);
   useEffect(() => {
-    if (wsReconnectCount !== undefined && wsReconnectCount !== prevReconnectCount.current) {
+    if (
+      wsReconnectCount !== undefined &&
+      wsReconnectCount !== prevReconnectCount.current
+    ) {
       prevReconnectCount.current = wsReconnectCount;
       if (isRealtime) {
-        queryClient.invalidateQueries({ queryKey: ["heart-rates", userId, range.label, "live"] });
+        queryClient.invalidateQueries({
+          queryKey: ["heart-rates", userId, range.label, "live"],
+        });
       }
     }
   }, [wsReconnectCount, isRealtime, queryClient, userId, range.label]);
@@ -113,12 +142,16 @@ export function HeartRateChart({
   useEffect(() => {
     if (isLive && !wasLive.current) {
       setWsBuffer([]);
-      invalidateLiveWindows(queryClient, ["heart-rates", "minute-stats"], userId);
+      invalidateLiveWindows(
+        queryClient,
+        ["heart-rates", "minute-stats"],
+        userId,
+      );
     }
     wasLive.current = isLive;
   }, [isLive, queryClient, userId]);
 
-
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 期間・表示対象が変わったら WS バッファを捨てる (依存はトリガーとして意図的)
   useEffect(() => {
     setWsBuffer([]);
   }, [range.label, userId]);
@@ -127,22 +160,37 @@ export function HeartRateChart({
     if (!isRealtime || !latestHr) return;
     const cutoff = Date.now() / 1000 - range.seconds;
     setWsBuffer((prev) => {
-      if (prev.length > 0 && prev[prev.length - 1].timestamp === latestHr.recorded_at) return prev;
-      const next = [...prev, { timestamp: latestHr.recorded_at, bpm: latestHr.bpm }];
+      if (
+        prev.length > 0 &&
+        prev[prev.length - 1].timestamp === latestHr.recorded_at
+      )
+        return prev;
+      const next = [
+        ...prev,
+        { timestamp: latestHr.recorded_at, bpm: latestHr.bpm },
+      ];
       const firstValid = next.findIndex((p) => p.timestamp >= cutoff);
       return firstValid > 0 ? next.slice(firstValid) : next;
     });
   }, [latestHr, isRealtime, range.seconds]);
 
-  const formatTimestamp = useMemo(() => makeTimeFormatter(range.seconds), [range.seconds]);
+  const formatTimestamp = useMemo(
+    () => makeTimeFormatter(range.seconds),
+    [range.seconds],
+  );
 
   // Merge API + WS data with moving window cutoff (raw mode)
   const rawChartData = useMemo(() => {
     if (useMinuteStats) return [];
 
-    const apiPoints = (records ?? []).map((r) => ({ timestamp: r.timestamp, bpm: r.bpm }));
+    const apiPoints = (records ?? []).map((r) => ({
+      timestamp: r.timestamp,
+      bpm: r.bpm,
+    }));
     const apiTimestamps = new Set(apiPoints.map((p) => p.timestamp));
-    const uniqueWsPoints = isRealtime ? wsBuffer.filter((p) => !apiTimestamps.has(p.timestamp)) : [];
+    const uniqueWsPoints = isRealtime
+      ? wsBuffer.filter((p) => !apiTimestamps.has(p.timestamp))
+      : [];
 
     return [...apiPoints, ...uniqueWsPoints]
       .filter((p) => p.timestamp >= start && p.timestamp <= end)
@@ -165,7 +213,10 @@ export function HeartRateChart({
   const chartData = useMinuteStats ? minuteChartData : rawChartData;
   const startMs = start * 1000;
   const endMs = end * 1000;
-  const xTicks = useMemo(() => computeWindowTicks(startMs, endMs), [startMs, endMs]);
+  const xTicks = useMemo(
+    () => computeWindowTicks(startMs, endMs),
+    [startMs, endMs],
+  );
 
   const yDomain = useMemo(() => {
     const values = useMinuteStats
@@ -182,7 +233,11 @@ export function HeartRateChart({
           <p className="mt-0.5 text-xs text-muted-foreground">
             {useMinuteStats ? "1 分ごとの平均と範囲" : "生データ"}
             {" · "}
-            {!isLive ? "過去の表示" : isRealtime ? "リアルタイム更新" : "1 分ごとに更新"}
+            {!isLive
+              ? "過去の表示"
+              : isRealtime
+                ? "リアルタイム更新"
+                : "1 分ごとに更新"}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -200,8 +255,16 @@ export function HeartRateChart({
             ) : chartData.length === 0 ? (
               <EmptyState
                 icon={<Activity />}
-                title={isLive ? `過去 ${range.label} の心拍データはありません` : "この時間帯の心拍データはありません"}
-                description={isLive ? "データが届くと、ここに波形が表示されます。" : "← / → またはドラッグで表示する時間を移動できます。"}
+                title={
+                  isLive
+                    ? `過去 ${range.label} の心拍データはありません`
+                    : "この時間帯の心拍データはありません"
+                }
+                description={
+                  isLive
+                    ? "データが届くと、ここに波形が表示されます。"
+                    : "← / → またはドラッグで表示する時間を移動できます。"
+                }
                 action={isLive ? emptyAction : undefined}
                 className="h-[300px]"
               />
@@ -209,9 +272,15 @@ export function HeartRateChart({
               <ResponsiveContainer
                 width="100%"
                 height={300}
-                className={cn("transition-opacity", isPlaceholder && "opacity-50")}
+                className={cn(
+                  "transition-opacity",
+                  isPlaceholder && "opacity-50",
+                )}
               >
-                <ComposedChart data={chartData as Record<string, unknown>[]} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
+                <ComposedChart
+                  data={chartData as Record<string, unknown>[]}
+                  margin={{ top: 8, right: 8, bottom: 0, left: -12 }}
+                >
                   <AreaGradient id={gradientId} color={LINE} />
                   <CartesianGrid {...GRID_PROPS} />
                   {renderZoneBands(yDomain)}
@@ -225,23 +294,43 @@ export function HeartRateChart({
                     {...AXIS_PROPS}
                     minTickGap={24}
                   />
-                  <YAxis domain={yDomain} allowDataOverflow {...AXIS_PROPS} width={44} />
+                  <YAxis
+                    domain={yDomain}
+                    allowDataOverflow
+                    {...AXIS_PROPS}
+                    width={44}
+                  />
                   <Tooltip
-                    cursor={{ stroke: "rgb(255 255 255 / 0.2)", strokeDasharray: "3 3" }}
+                    cursor={{
+                      stroke: "rgb(255 255 255 / 0.2)",
+                      strokeDasharray: "3 3",
+                    }}
                     content={({ active, payload }) => {
                       if (!active || !payload?.length) return null;
-                      const d = payload[0]?.payload as Record<string, number> | undefined;
+                      const d = payload[0]?.payload as
+                        | Record<string, number>
+                        | undefined;
                       if (!d) return null;
                       return useMinuteStats ? (
                         <TooltipCard title={formatTimestamp(d.timestamp)}>
-                          <TooltipRow color={LINE} label="平均" value={`${d.avg_bpm} BPM`} strong />
+                          <TooltipRow
+                            color={LINE}
+                            label="平均"
+                            value={`${d.avg_bpm} BPM`}
+                            strong
+                          />
                           <TooltipRow label="最小" value={`${d.min_bpm} BPM`} />
                           <TooltipRow label="最大" value={`${d.max_bpm} BPM`} />
                           <ZoneRow bpm={d.avg_bpm} />
                         </TooltipCard>
                       ) : (
                         <TooltipCard title={formatTimestamp(d.timestamp)}>
-                          <TooltipRow color={LINE} label="心拍数" value={`${d.bpm} BPM`} strong />
+                          <TooltipRow
+                            color={LINE}
+                            label="心拍数"
+                            value={`${d.bpm} BPM`}
+                            strong
+                          />
                           <ZoneRow bpm={d.bpm} />
                         </TooltipCard>
                       );

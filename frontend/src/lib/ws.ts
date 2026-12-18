@@ -1,4 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { checkSession, redirectToLogin } from "./http";
 
 /**
@@ -105,7 +111,10 @@ const MAX_BACKOFF_MS = 30000;
  * doing a session check and an upgrade. Randomising the wait spreads that
  * load out. Never longer than `delay`, so the backoff ceiling still holds.
  */
-export function jitterDelay(delay: number, random: () => number = Math.random): number {
+export function jitterDelay(
+  delay: number,
+  random: () => number = Math.random,
+): number {
   return Math.round(delay * (0.5 + random() * 0.5));
 }
 
@@ -416,6 +425,7 @@ export function useGroupHeartRateWs(
   );
 
   // Reset data and cancel pending updates when groupId changes (or on unmount)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: groupId の変化をトリガーにリセットする (意図的)
   useEffect(() => {
     setData(new Map());
     return () => {

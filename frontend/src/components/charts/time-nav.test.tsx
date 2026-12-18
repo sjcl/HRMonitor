@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import type { TimeWindow } from "@/hooks/use-time-window";
 import { clampDragPx, dragDeltaSeconds, useChartNav } from "./time-nav";
 
@@ -27,18 +27,18 @@ describe("clampDragPx", () => {
   });
 });
 
-describe("useChartNav drag", () => {
-  function Harness({ w }: { w: TimeWindow }) {
-    const { containerProps, panRef } = useChartNav(w);
-    return (
-      <div {...containerProps} data-testid="plot">
-        <div ref={panRef}>
-          <button type="button">設定する</button>
-        </div>
+function Harness({ w }: { w: TimeWindow }) {
+  const { containerProps, panRef } = useChartNav(w);
+  return (
+    <div {...containerProps} data-testid="plot">
+      <div ref={panRef}>
+        <button type="button">設定する</button>
       </div>
-    );
-  }
+    </div>
+  );
+}
 
+describe("useChartNav drag", () => {
   function setup() {
     const w = {
       isLive: true,
@@ -54,9 +54,12 @@ describe("useChartNav drag", () => {
     return { w, plot };
   }
 
-  const down = (el: Element, x: number) => fireEvent.pointerDown(el, { button: 0, pointerId: 1, clientX: x });
-  const move = (el: Element, x: number) => fireEvent.pointerMove(el, { pointerId: 1, clientX: x });
-  const up = (el: Element, x: number) => fireEvent.pointerUp(el, { pointerId: 1, clientX: x });
+  const down = (el: Element, x: number) =>
+    fireEvent.pointerDown(el, { button: 0, pointerId: 1, clientX: x });
+  const move = (el: Element, x: number) =>
+    fireEvent.pointerMove(el, { pointerId: 1, clientX: x });
+  const up = (el: Element, x: number) =>
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: x });
 
   it("pans by the dragged distance on release", () => {
     const { w, plot } = setup();

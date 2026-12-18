@@ -1,10 +1,10 @@
+import { windowParam } from "./api";
 import {
-  RESULT_TRUNCATED_HEADER,
   fetchJson,
   fetchJsonWithHeaders,
   jsonBody,
+  RESULT_TRUNCATED_HEADER,
 } from "./http";
-import { windowParam } from "./api";
 
 // --- Types ---
 
@@ -113,10 +113,7 @@ export function getGroups() {
   return fetchJson<GroupListItem[]>("/api/groups");
 }
 
-export function createGroup(data: {
-  name?: string;
-  invite_policy?: string;
-}) {
+export function createGroup(data: { name?: string; invite_policy?: string }) {
   return fetchJson<GroupDetail>("/api/groups", jsonBody("POST", data));
 }
 
@@ -136,11 +133,16 @@ export function deleteGroup(id: string) {
 }
 
 export function updateMyMembership(groupId: string, sharing: boolean) {
-  return fetchJson<void>(`/api/groups/${groupId}/members/me`, jsonBody("PATCH", { sharing }));
+  return fetchJson<void>(
+    `/api/groups/${groupId}/members/me`,
+    jsonBody("PATCH", { sharing }),
+  );
 }
 
 export function leaveGroup(groupId: string) {
-  return fetchJson<void>(`/api/groups/${groupId}/members/me`, { method: "DELETE" });
+  return fetchJson<void>(`/api/groups/${groupId}/members/me`, {
+    method: "DELETE",
+  });
 }
 
 export function createInvite(
@@ -151,7 +153,10 @@ export function createInvite(
     target_user_id?: string;
   },
 ) {
-  return fetchJson<CreateInviteResponse>(`/api/groups/${groupId}/invites`, jsonBody("POST", data));
+  return fetchJson<CreateInviteResponse>(
+    `/api/groups/${groupId}/invites`,
+    jsonBody("POST", data),
+  );
 }
 
 export function listInvites(groupId: string) {
@@ -159,7 +164,9 @@ export function listInvites(groupId: string) {
 }
 
 export function revokeInvite(groupId: string, inviteId: string) {
-  return fetchJson<void>(`/api/groups/${groupId}/invites/${inviteId}`, { method: "DELETE" });
+  return fetchJson<void>(`/api/groups/${groupId}/invites/${inviteId}`, {
+    method: "DELETE",
+  });
 }
 
 export function getInviteInfo(token: string) {
@@ -167,7 +174,10 @@ export function getInviteInfo(token: string) {
 }
 
 export function acceptInvite(token: string, sharing: boolean = true) {
-  return fetchJson<AcceptInviteResponse>(`/api/invites/${token}/accept`, jsonBody("POST", { sharing }));
+  return fetchJson<AcceptInviteResponse>(
+    `/api/invites/${token}/accept`,
+    jsonBody("POST", { sharing }),
+  );
 }
 
 /**
@@ -182,10 +192,17 @@ export async function getGroupHeartRates(
   const { data, headers } = await fetchJsonWithHeaders<GroupHeartRateRecord[]>(
     `/api/groups/${groupId}/heart-rates?period=${period}${windowParam(to)}`,
   );
-  return { records: data, truncated: headers.get(RESULT_TRUNCATED_HEADER) === "true" };
+  return {
+    records: data,
+    truncated: headers.get(RESULT_TRUNCATED_HEADER) === "true",
+  };
 }
 
-export function getGroupMinuteStats(groupId: string, period: string, to?: number) {
+export function getGroupMinuteStats(
+  groupId: string,
+  period: string,
+  to?: number,
+) {
   return fetchJson<GroupMinuteStats[]>(
     `/api/groups/${groupId}/heart-rates/minute-stats?period=${period}${windowParam(to)}`,
   );

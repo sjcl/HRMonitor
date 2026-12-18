@@ -1,27 +1,20 @@
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  Crown,
+  Loader2,
+  Plus,
+  User,
+  Users,
+} from "lucide-react";
+import { type ReactNode, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { toast } from "sonner";
-import { Check, Copy, Crown, Loader2, Plus, User, Users, ArrowLeft } from "lucide-react";
-import {
-  getGroups,
-  createGroup,
-  createInvite,
-  updateMyMembership,
-  formatGroupDisplayName,
-  type GroupListItem,
-} from "@/lib/groups-api";
-import { useCopy } from "@/hooks/use-copy";
-import { cn } from "@/lib/utils";
-import { AvatarStack, UserAvatar } from "@/components/user-avatar";
 import { EmptyState, PageHeader } from "@/components/page";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { NativeSelect } from "@/components/ui/native-select";
-import { Skeleton } from "@/components/ui/skeleton";
-import { Switch } from "@/components/ui/switch";
 import {
   Dialog,
   DialogContent,
@@ -30,8 +23,25 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
+import { AvatarStack, UserAvatar } from "@/components/user-avatar";
+import { useCopy } from "@/hooks/use-copy";
+import {
+  createGroup,
+  createInvite,
+  formatGroupDisplayName,
+  type GroupListItem,
+  getGroups,
+  updateMyMembership,
+} from "@/lib/groups-api";
+import { cn } from "@/lib/utils";
 
-type ModalStep = null | "choose" | "group" | "personal-pending" | "personal-result";
+type ModalStep =
+  null | "choose" | "group" | "personal-pending" | "personal-result";
 
 export function GroupsListView() {
   const queryClient = useQueryClient();
@@ -70,7 +80,10 @@ export function GroupsListView() {
     try {
       const group = await createGroup({});
       try {
-        const invite = await createInvite(group.id, { max_uses: 1, expires_in_hours: 24 });
+        const invite = await createInvite(group.id, {
+          max_uses: 1,
+          expires_in_hours: 24,
+        });
         setInviteUrl(`${window.location.origin}/invite/${invite.token}`);
         setCreatedGroupId(group.id);
         setModalStep("personal-result");
@@ -88,7 +101,10 @@ export function GroupsListView() {
 
   const createGroupMutation = useMutation({
     mutationFn: () =>
-      createGroup({ name: newName.trim() || undefined, invite_policy: newPolicy }),
+      createGroup({
+        name: newName.trim() || undefined,
+        invite_policy: newPolicy,
+      }),
     onSuccess: (group) => {
       queryClient.invalidateQueries({ queryKey: ["groups"] });
       setModalStep(null);
@@ -104,7 +120,11 @@ export function GroupsListView() {
       updateMyMembership(groupId, sharing),
     onSuccess: (_d, { sharing }) => {
       queryClient.invalidateQueries({ queryKey: ["groups"] });
-      toast.success(sharing ? "心拍データの共有を開始しました" : "心拍データの共有を停止しました");
+      toast.success(
+        sharing
+          ? "心拍データの共有を開始しました"
+          : "心拍データの共有を停止しました",
+      );
     },
     onError: () => toast.error("共有設定を変更できませんでした"),
   });
@@ -113,7 +133,10 @@ export function GroupsListView() {
     ? [
         { label: "個人", items: groups.filter((g) => g.member_count === 2) },
         { label: "グループ", items: groups.filter((g) => g.member_count >= 3) },
-        { label: "空のグループ", items: groups.filter((g) => g.member_count === 1) },
+        {
+          label: "空のグループ",
+          items: groups.filter((g) => g.member_count === 1),
+        },
       ].filter((s) => s.items.length > 0)
     : [];
 
@@ -130,7 +153,10 @@ export function GroupsListView() {
         }
       />
 
-      <Dialog open={modalStep !== null} onOpenChange={(open) => !open && closeModal()}>
+      <Dialog
+        open={modalStep !== null}
+        onOpenChange={(open) => !open && closeModal()}
+      >
         <DialogContent>
           {modalStep === "choose" && (
             <>
@@ -157,9 +183,15 @@ export function GroupsListView() {
           )}
 
           {modalStep === "personal-pending" && (
-            <div className="flex flex-col items-center gap-3 py-10" role="status">
+            <div
+              className="flex flex-col items-center gap-3 py-10"
+              role="status"
+            >
               <DialogTitle className="sr-only">作成中</DialogTitle>
-              <Loader2 className="size-7 animate-spin text-muted-foreground" aria-hidden="true" />
+              <Loader2
+                className="size-7 animate-spin text-muted-foreground"
+                aria-hidden="true"
+              />
               <p className="text-sm text-muted-foreground">作成中...</p>
             </div>
           )}
@@ -181,8 +213,15 @@ export function GroupsListView() {
                   onFocus={(e) => e.currentTarget.select()}
                   className="min-w-0 flex-1 bg-transparent font-mono text-xs text-secondary-foreground outline-none"
                 />
-                <Button size="sm" onClick={() => copy(inviteUrl, "招待リンクをコピーしました")}>
-                  {copyState === "copied" ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+                <Button
+                  size="sm"
+                  onClick={() => copy(inviteUrl, "招待リンクをコピーしました")}
+                >
+                  {copyState === "copied" ? (
+                    <Check aria-hidden="true" />
+                  ) : (
+                    <Copy aria-hidden="true" />
+                  )}
                   {copyState === "copied" ? "コピー済み" : "コピー"}
                 </Button>
               </div>
@@ -204,7 +243,9 @@ export function GroupsListView() {
             >
               <DialogHeader>
                 <DialogTitle>グループを作成</DialogTitle>
-                <DialogDescription>作成後に招待リンクを発行してメンバーを招待できます。</DialogDescription>
+                <DialogDescription>
+                  作成後に招待リンクを発行してメンバーを招待できます。
+                </DialogDescription>
               </DialogHeader>
               <div className="grid gap-2">
                 <Label htmlFor="new-group-name">グループ名（任意）</Label>
@@ -228,7 +269,9 @@ export function GroupsListView() {
                 </NativeSelect>
               </div>
               {createGroupMutation.isError && (
-                <p className="text-sm text-red-400">作成に失敗しました。もう一度お試しください。</p>
+                <p className="text-sm text-red-400">
+                  作成に失敗しました。もう一度お試しください。
+                </p>
               )}
               <DialogFooter>
                 <Button variant="ghost" onClick={() => setModalStep("choose")}>
@@ -237,9 +280,14 @@ export function GroupsListView() {
                 </Button>
                 <Button
                   type="submit"
-                  disabled={createGroupMutation.isPending || [...newName.trim()].length > 50}
+                  disabled={
+                    createGroupMutation.isPending ||
+                    [...newName.trim()].length > 50
+                  }
                 >
-                  {createGroupMutation.isPending && <Loader2 className="animate-spin" aria-hidden="true" />}
+                  {createGroupMutation.isPending && (
+                    <Loader2 className="animate-spin" aria-hidden="true" />
+                  )}
                   作成
                 </Button>
               </DialogFooter>
@@ -251,6 +299,7 @@ export function GroupsListView() {
       {isLoading && (
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {Array.from({ length: 3 }, (_, i) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: 固定数のスケルトンで並び替えは起きない
             <Card key={i} className="p-5">
               <div className="flex items-center gap-3">
                 <Skeleton className="size-9 rounded-full" />
@@ -283,15 +332,22 @@ export function GroupsListView() {
         <section key={s.label} className="mb-8">
           <h2 className="mb-3 flex items-center gap-2 text-sm font-medium text-muted-foreground">
             {s.label}
-            <span className="rounded-full bg-white/[0.06] px-1.5 text-xs tabular-nums">{s.items.length}</span>
+            <span className="rounded-full bg-white/[0.06] px-1.5 text-xs tabular-nums">
+              {s.items.length}
+            </span>
           </h2>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {s.items.map((group) => (
               <GroupCard
                 key={group.id}
                 group={group}
-                onToggleSharing={(sharing) => sharingMutation.mutate({ groupId: group.id, sharing })}
-                toggling={sharingMutation.isPending && sharingMutation.variables?.groupId === group.id}
+                onToggleSharing={(sharing) =>
+                  sharingMutation.mutate({ groupId: group.id, sharing })
+                }
+                toggling={
+                  sharingMutation.isPending &&
+                  sharingMutation.variables?.groupId === group.id
+                }
               />
             ))}
           </div>
@@ -336,9 +392,14 @@ function GroupCard({
   onToggleSharing: (sharing: boolean) => void;
   toggling: boolean;
 }) {
-  const title = formatGroupDisplayName(group.display_name, group.name, group.member_count);
+  const title = formatGroupDisplayName(
+    group.display_name,
+    group.name,
+    group.member_count,
+  );
   const switchId = `share-${group.id}`;
-  const soloOther = group.member_count >= 2 ? group.member_previews[0] : undefined;
+  const soloOther =
+    group.member_count >= 2 ? group.member_previews[0] : undefined;
   return (
     // The whole card is clickable through the title link's ::after overlay;
     // the switch sits above it so it is not a control nested in a link.
@@ -353,7 +414,11 @@ function GroupCard({
             size="xl"
           />
         ) : (
-          <AvatarStack people={group.member_previews} total={group.member_count} max={3} />
+          <AvatarStack
+            people={group.member_previews}
+            total={group.member_count}
+            max={3}
+          />
         )}
         <div className="min-w-0 flex-1">
           <Link
@@ -376,19 +441,33 @@ function GroupCard({
             {group.member_count >= 3 && (
               <>
                 <span aria-hidden="true">·</span>
-                <span>{group.invite_policy === "group+" ? "全員招待可" : "オーナーのみ招待可"}</span>
+                <span>
+                  {group.invite_policy === "group+"
+                    ? "全員招待可"
+                    : "オーナーのみ招待可"}
+                </span>
               </>
             )}
           </p>
         </div>
       </div>
       <div className="relative z-10 flex items-center justify-between rounded-lg border bg-white/[0.02] px-3 py-2">
-        <label htmlFor={switchId} className="flex cursor-pointer items-center gap-2 text-sm">
+        <label
+          htmlFor={switchId}
+          className="flex cursor-pointer items-center gap-2 text-sm"
+        >
           <span
             aria-hidden="true"
-            className={cn("size-1.5 rounded-full", group.my_sharing ? "bg-emerald-400" : "bg-zinc-600")}
+            className={cn(
+              "size-1.5 rounded-full",
+              group.my_sharing ? "bg-emerald-400" : "bg-zinc-600",
+            )}
           />
-          <span className={group.my_sharing ? "text-foreground" : "text-muted-foreground"}>
+          <span
+            className={
+              group.my_sharing ? "text-foreground" : "text-muted-foreground"
+            }
+          >
             {group.my_sharing ? "自分の心拍を共有中" : "自分の心拍は非共有"}
           </span>
         </label>

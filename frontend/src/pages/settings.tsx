@@ -1,22 +1,37 @@
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Eye,
+  EyeOff,
+  KeyRound,
+  Loader2,
+  MonitorSmartphone,
+  Radio,
+  UserRound,
+} from "lucide-react";
+import { type ReactNode, useEffect, useState } from "react";
 import { useLocation, useSearchParams } from "react-router";
-import { useState, useEffect, type ReactNode } from "react";
 import { toast } from "sonner";
-import { Eye, EyeOff, KeyRound, Loader2, MonitorSmartphone, Radio, UserRound } from "lucide-react";
-import { getSelfUser, updateUser, type HeartRateVisibility } from "../lib/api";
-import { CURRENT_USER_KEY, useCurrentUser } from "../lib/auth";
-import { PulsoidToken } from "../components/pulsoid-token";
 import { IngestTokens } from "../components/ingest-tokens";
 import { LogoutAll } from "../components/logout-all";
-import { TimezoneSelect } from "../components/timezone-select";
 import { PageHeader } from "../components/page";
-import { UserAvatar } from "../components/user-avatar";
-import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "../components/ui/card";
+import { PulsoidToken } from "../components/pulsoid-token";
+import { TimezoneSelect } from "../components/timezone-select";
 import { Button } from "../components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "../components/ui/card";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { RadioCard, RadioGroup } from "../components/ui/radio-group";
 import { Skeleton } from "../components/ui/skeleton";
+import { UserAvatar } from "../components/user-avatar";
+import { getSelfUser, type HeartRateVisibility, updateUser } from "../lib/api";
+import { CURRENT_USER_KEY, useCurrentUser } from "../lib/auth";
 
 const SECTIONS = [
   { id: "profile", label: "プロフィール・公開範囲", icon: UserRound },
@@ -41,14 +56,20 @@ export function SettingsPage() {
   useEffect(() => {
     if (!hash) return;
     const el = document.getElementById(hash.slice(1));
-    if (el) requestAnimationFrame(() => el.scrollIntoView({ behavior: "smooth", block: "start" }));
+    if (el)
+      requestAnimationFrame(() =>
+        el.scrollIntoView({ behavior: "smooth", block: "start" }),
+      );
   }, [hash]);
 
   if (!userId) return null;
 
   return (
     <div>
-      <PageHeader title="設定" description="プロフィール・心拍データの送信元・ログイン中の端末を管理します" />
+      <PageHeader
+        title="設定"
+        description="プロフィール・心拍データの送信元・ログイン中の端末を管理します"
+      />
       <div className="grid gap-8 lg:grid-cols-[13rem_1fr]">
         <nav aria-label="設定の項目" className="hidden lg:block">
           <ul className="sticky top-20 space-y-0.5">
@@ -84,9 +105,15 @@ export function SettingsPage() {
             title="Ingest API トークン"
             description={
               <>
-                自前のクライアントから <code className="text-zinc-300">POST /api/ingest/heart-rates</code>{" "}
+                自前のクライアントから{" "}
+                <code className="text-zinc-300">
+                  POST /api/ingest/heart-rates
+                </code>{" "}
                 に心拍数を送信するためのトークンです。
-                <code className="text-zinc-300">Authorization: Bearer &lt;token&gt;</code> ヘッダで送信してください。
+                <code className="text-zinc-300">
+                  Authorization: Bearer &lt;token&gt;
+                </code>{" "}
+                ヘッダで送信してください。
               </>
             }
           >
@@ -148,7 +175,8 @@ function ProfileSection() {
 
   const [editName, setEditName] = useState("");
   const [editTimezone, setEditTimezone] = useState("");
-  const [editVisibility, setEditVisibility] = useState<HeartRateVisibility>("group_default");
+  const [editVisibility, setEditVisibility] =
+    useState<HeartRateVisibility>("group_default");
 
   useEffect(() => {
     if (user) {
@@ -171,7 +199,8 @@ function ProfileSection() {
       queryClient.invalidateQueries({ queryKey: CURRENT_USER_KEY });
       toast.success("プロフィールを保存しました");
     },
-    onError: (e) => toast.error("保存できませんでした", { description: e.message }),
+    onError: (e) =>
+      toast.error("保存できませんでした", { description: e.message }),
   });
 
   const hasChanges =
@@ -209,8 +238,13 @@ function ProfileSection() {
               元に戻す
             </Button>
           )}
-          <Button onClick={save} disabled={!hasChanges || updateMutation.isPending || nameInvalid}>
-            {updateMutation.isPending && <Loader2 className="animate-spin" aria-hidden="true" />}
+          <Button
+            onClick={save}
+            disabled={!hasChanges || updateMutation.isPending || nameInvalid}
+          >
+            {updateMutation.isPending && (
+              <Loader2 className="animate-spin" aria-hidden="true" />
+            )}
             {updateMutation.isPending ? "保存中..." : "保存"}
           </Button>
         </>
@@ -234,7 +268,11 @@ function ProfileSection() {
             <div className="grid gap-2">
               <Label htmlFor="profile-name">表示名</Label>
               <div className="flex items-center gap-2">
-                <UserAvatar src={user.avatar_url} name={editName || user.display_name} size="md" />
+                <UserAvatar
+                  src={user.avatar_url}
+                  name={editName || user.display_name}
+                  size="md"
+                />
                 <Input
                   id="profile-name"
                   value={editName}
@@ -246,12 +284,18 @@ function ProfileSection() {
             </div>
             <div className="grid gap-2">
               <Label htmlFor="profile-timezone">タイムゾーン</Label>
-              <TimezoneSelect id="profile-timezone" value={editTimezone} onChange={setEditTimezone} />
+              <TimezoneSelect
+                id="profile-timezone"
+                value={editTimezone}
+                onChange={setEditTimezone}
+              />
             </div>
           </div>
 
           <fieldset className="grid gap-2">
-            <legend className="mb-2 text-sm font-medium text-secondary-foreground">心拍データの公開範囲</legend>
+            <legend className="mb-2 text-sm font-medium text-secondary-foreground">
+              心拍データの公開範囲
+            </legend>
             <RadioGroup
               value={editVisibility}
               onValueChange={(v) => setEditVisibility(v as HeartRateVisibility)}
@@ -260,7 +304,10 @@ function ProfileSection() {
             >
               <RadioCard value="group_default">
                 <span className="flex items-center gap-1.5 text-sm font-medium">
-                  <Eye className="size-4 text-muted-foreground" aria-hidden="true" />
+                  <Eye
+                    className="size-4 text-muted-foreground"
+                    aria-hidden="true"
+                  />
                   グループごとの設定に従う
                 </span>
                 <span className="mt-1 block text-xs text-muted-foreground">
@@ -269,7 +316,10 @@ function ProfileSection() {
               </RadioCard>
               <RadioCard value="private">
                 <span className="flex items-center gap-1.5 text-sm font-medium">
-                  <EyeOff className="size-4 text-muted-foreground" aria-hidden="true" />
+                  <EyeOff
+                    className="size-4 text-muted-foreground"
+                    aria-hidden="true"
+                  />
                   非公開
                 </span>
                 <span className="mt-1 block text-xs text-muted-foreground">

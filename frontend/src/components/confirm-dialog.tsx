@@ -1,4 +1,11 @@
-import { createContext, useCallback, useContext, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useRef,
+  useState,
+} from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -59,14 +66,19 @@ export function ConfirmDialogProvider({ children }: { children: ReactNode }) {
             <AlertDialogHeader>
               <AlertDialogTitle>{options.title}</AlertDialogTitle>
               {options.description && (
-                <AlertDialogDescription>{options.description}</AlertDialogDescription>
+                <AlertDialogDescription>
+                  {options.description}
+                </AlertDialogDescription>
               )}
             </AlertDialogHeader>
             <AlertDialogFooter>
               <AlertDialogCancel onClick={() => settle(false)}>
                 {options.cancelLabel ?? "キャンセル"}
               </AlertDialogCancel>
-              <AlertDialogAction destructive={options.destructive} onClick={() => settle(true)}>
+              <AlertDialogAction
+                destructive={options.destructive}
+                onClick={() => settle(true)}
+              >
                 {options.confirmLabel ?? "OK"}
               </AlertDialogAction>
             </AlertDialogFooter>
@@ -79,6 +91,7 @@ export function ConfirmDialogProvider({ children }: { children: ReactNode }) {
 
 export function useConfirm(): ConfirmFn {
   const confirm = useContext(ConfirmContext);
-  if (!confirm) throw new Error("useConfirm must be used inside <ConfirmDialogProvider>");
+  if (!confirm)
+    throw new Error("useConfirm must be used inside <ConfirmDialogProvider>");
   return confirm;
 }

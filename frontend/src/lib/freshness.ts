@@ -21,7 +21,11 @@ export function isStale(recordedAt: number, now: number): boolean {
  * - under 1 h:   "N分前"
  * - otherwise:   "最終: HH:MM" (in `timeZone` when given)
  */
-export function formatStaleAge(recordedAt: number, now: number, timeZone?: string): string {
+export function formatStaleAge(
+  recordedAt: number,
+  now: number,
+  timeZone?: string,
+): string {
   const age = readingAge(recordedAt, now);
   if (age < 60) return "1分以内";
   if (age < 3600) return `${Math.floor(age / 60)}分前`;

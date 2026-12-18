@@ -1,19 +1,19 @@
-import { Navigate, Outlet, Route, Routes } from "react-router";
 import { Loader2, WifiOff } from "lucide-react";
+import { useEffect } from "react";
+import { Navigate, Outlet, Route, Routes } from "react-router";
 import { AppShell } from "./components/app-shell";
 import { Logo } from "./components/brand";
 import { Button } from "./components/ui/button";
 import { useCurrentUser } from "./lib/auth";
 import { redirectToLogin } from "./lib/http";
-import { LoginPage } from "./pages/login";
-import { InvitePage } from "./pages/invite";
-import { MePage } from "./pages/me";
-import { UserDetailPage } from "./pages/user-detail";
-import { GroupsPage } from "./pages/groups";
 import { GroupDetailPage } from "./pages/group-detail";
-import { SettingsPage } from "./pages/settings";
+import { GroupsPage } from "./pages/groups";
+import { InvitePage } from "./pages/invite";
+import { LoginPage } from "./pages/login";
+import { MePage } from "./pages/me";
 import { NotFoundPage } from "./pages/not-found";
-import { useEffect } from "react";
+import { SettingsPage } from "./pages/settings";
+import { UserDetailPage } from "./pages/user-detail";
 
 /**
  * Gate for the authenticated area.
@@ -24,8 +24,13 @@ import { useEffect } from "react";
  * must not be mistaken for one.
  */
 export function ProtectedRoute() {
-  const { data: user, isPending, isError, isFetching, refetch } =
-    useCurrentUser();
+  const {
+    data: user,
+    isPending,
+    isError,
+    isFetching,
+    refetch,
+  } = useCurrentUser();
 
   useEffect(() => {
     if (!isPending && !isError && user === null) redirectToLogin();
@@ -33,7 +38,10 @@ export function ProtectedRoute() {
 
   if (isPending) {
     return (
-      <div className="flex min-h-dvh flex-col items-center justify-center gap-4" role="status">
+      <div
+        className="flex min-h-dvh flex-col items-center justify-center gap-4"
+        role="status"
+      >
         <Logo compact className="animate-pulse" />
         <span className="sr-only">読み込み中...</span>
       </div>
@@ -59,8 +67,14 @@ export function ProtectedRoute() {
             ? "サーバーに接続できません。再試行しています..."
             : "サーバーに接続できません。"}
         </p>
-        <Button variant="outline" onClick={() => void refetch()} disabled={isFetching}>
-          {isFetching && <Loader2 className="animate-spin" aria-hidden="true" />}
+        <Button
+          variant="outline"
+          onClick={() => void refetch()}
+          disabled={isFetching}
+        >
+          {isFetching && (
+            <Loader2 className="animate-spin" aria-hidden="true" />
+          )}
           再試行
         </Button>
       </div>

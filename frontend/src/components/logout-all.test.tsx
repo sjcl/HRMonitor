@@ -1,16 +1,22 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetHttpStateForTests } from "../lib/http";
 import { ConfirmDialogProvider } from "./confirm-dialog";
 import { LogoutAll } from "./logout-all";
 
 function res(status: number, body: unknown = {}) {
-  return { ok: status >= 200 && status < 300, status, json: async () => body } as Response;
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  } as Response;
 }
 
 function renderIt() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
   return render(
     <QueryClientProvider client={client}>
       <ConfirmDialogProvider>
@@ -30,7 +36,12 @@ beforeEach(() => {
   assign = vi.fn();
   Object.defineProperty(window, "location", {
     configurable: true,
-    value: { assign, pathname: "/settings", search: "", href: "http://localhost/settings" },
+    value: {
+      assign,
+      pathname: "/settings",
+      search: "",
+      href: "http://localhost/settings",
+    },
   });
 });
 
@@ -39,7 +50,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const openButton = () => screen.getByRole("button", { name: "すべての端末からログアウト" });
+const openButton = () =>
+  screen.getByRole("button", { name: "すべての端末からログアウト" });
 
 describe("LogoutAll", () => {
   it("asks for confirmation and does nothing when cancelled", async () => {
@@ -51,7 +63,9 @@ describe("LogoutAll", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
 
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument(),
+    );
     expect(fetchMock).not.toHaveBeenCalled();
     expect(assign).not.toHaveBeenCalled();
   });
@@ -68,7 +82,9 @@ describe("LogoutAll", () => {
     );
 
     await waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
-    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["/api/auth/logout-all"]);
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual([
+      "/api/auth/logout-all",
+    ]);
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: "POST" });
     expect(assign.mock.calls[0][0]).toMatch(/^\/login/);
     expect(assign.mock.calls[0][0]).not.toContain("error=");
