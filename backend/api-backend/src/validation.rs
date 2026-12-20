@@ -2,8 +2,15 @@ use std::fmt::Display;
 
 use common::error::AppError;
 
+use crate::models::HeartRateZones;
+
 const MAX_NAME_CHARS: usize = 50;
 const MAX_TIMEZONE_BYTES: usize = 64;
+
+pub const ZONE_COUNT: usize = 4;
+pub const MAX_ZONE_LABEL_CHARS: usize = 16;
+pub const MIN_ZONE_THRESHOLD: i32 = 30;
+pub const MAX_ZONE_THRESHOLD: i32 = 250;
 
 pub fn validate_required_name(raw: &str, field: &str) -> Result<String, AppError> {
     let trimmed = raw.trim();
@@ -78,9 +85,102 @@ pub fn validate_secret<'a>(raw: &'a str, max: usize, field: &str) -> Result<&'a 
     Ok(trimmed)
 }
 
+/// Four non-empty labels (trimmed, ≤ 16 chars) and three strictly increasing
+/// thresholds in 30..=250 BPM.
+pub fn validate_heart_rate_zones(z: &HeartRateZones) -> Result<HeartRateZones, AppError> {
+    if z.labels.len() != ZONE_COUNT {
+        return Err(AppError::BadRequest(format!(
+            "heart_rate_zones.labels must have exactly {ZONE_COUNT} entries"
+        )));
+    }
+    if z.thresholds.len() != ZONE_COUNT - 1 {
+        return Err(AppError::BadRequest(format!(
+            "heart_rate_zones.thresholds must have exactly {} entries",
+            ZONE_COUNT - 1
+        )));
+    }
+    let labels = z
+        .labels
+        .iter()
+        .map(|l| {
+            let t = l.trim();
+            if t.is_empty() {
+                return Err(AppError::BadRequest(
+                    "heart_rate_zones.labels cannot be empty".into(),
+                ));
+            }
+            if t.chars().count() > MAX_ZONE_LABEL_CHARS {
+                return Err(AppError::BadRequest(format!(
+                    "heart_rate_zones.labels must be {MAX_ZONE_LABEL_CHARS} characters or fewer"
+                )));
+            }
+            if t.chars().any(char::is_control) {
+                return Err(AppError::BadRequest(
+                    "heart_rate_zones.labels cannot contain control characters".into(),
+                ));
+            }
+            Ok(t.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for &t in &z.thresholds {
+        validate_range(
+            t,
+            MIN_ZONE_THRESHOLD,
+            MAX_ZONE_THRESHOLD,
+            "heart_rate_zones.thresholds",
+        )?;
+    }
+    if z.thresholds.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(AppError::BadRequest(
+            "heart_rate_zones.thresholds must be strictly increasing".into(),
+        ));
+    }
+    Ok(HeartRateZones {
+        labels,
+        thresholds: z.thresholds.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn zones(labels: &[&str], thresholds: &[i32]) -> HeartRateZones {
+        HeartRateZones {
+            labels: labels.iter().map(|s| s.to_string()).collect(),
+            thresholds: thresholds.to_vec(),
+        }
+    }
+
+    #[test]
+    fn zones_accept_and_trim() {
+        let ok =
+            validate_heart_rate_zones(&zones(&[" 休憩 ", "b", "c", "d"], &[30, 31, 250])).unwrap();
+        assert_eq!(ok.labels[0], "休憩");
+        assert_eq!(ok.thresholds, vec![30, 31, 250]);
+    }
+
+    #[test]
+    fn zones_reject_bad_shapes() {
+        let l4 = ["a", "b", "c", "d"];
+        assert!(validate_heart_rate_zones(&zones(&["a", "b", "c"], &[80, 110, 150])).is_err());
+        assert!(validate_heart_rate_zones(&zones(&l4, &[80, 110])).is_err());
+        assert!(validate_heart_rate_zones(&zones(&["a", " ", "c", "d"], &[80, 110, 150])).is_err());
+        assert!(
+            validate_heart_rate_zones(&zones(&["a", "b\u{7}c", "c", "d"], &[80, 110, 150]))
+                .is_err()
+        );
+        let long = "あ".repeat(MAX_ZONE_LABEL_CHARS + 1);
+        assert!(
+            validate_heart_rate_zones(&zones(&["a", &long, "c", "d"], &[80, 110, 150])).is_err()
+        );
+        let max = "あ".repeat(MAX_ZONE_LABEL_CHARS);
+        assert!(validate_heart_rate_zones(&zones(&["a", &max, "c", "d"], &[80, 110, 150])).is_ok());
+        assert!(validate_heart_rate_zones(&zones(&l4, &[80, 80, 150])).is_err());
+        assert!(validate_heart_rate_zones(&zones(&l4, &[110, 80, 150])).is_err());
+        assert!(validate_heart_rate_zones(&zones(&l4, &[29, 110, 150])).is_err());
+        assert!(validate_heart_rate_zones(&zones(&l4, &[80, 110, 251])).is_err());
+    }
 
     #[test]
     fn required_name_rejects_empty_and_whitespace() {

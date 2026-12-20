@@ -94,6 +94,7 @@ describe("LoginPage", () => {
           avatar_url: null,
           timezone: "UTC",
           heart_rate_visibility: "group_default",
+          heart_rate_zones: null,
         }),
       ),
     );

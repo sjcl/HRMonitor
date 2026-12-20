@@ -10,7 +10,7 @@ import { formatClock, todayInTz } from "@/lib/dates";
 import { formatStaleAge, isStale } from "@/lib/freshness";
 import { cn } from "@/lib/utils";
 import type { LatestHeartRate, WsStatus } from "@/lib/ws";
-import { ZONES, zoneFor } from "@/lib/zones";
+import { useZones, zoneFor } from "@/lib/zones";
 
 interface Profile {
   display_name: string;
@@ -47,7 +47,8 @@ export function LiveHeroCard({
   });
 
   const stale = latestHr ? isStale(latestHr.recorded_at, now) : true;
-  const zone = latestHr ? zoneFor(latestHr.bpm) : null;
+  const zones = useZones();
+  const zone = latestHr ? zoneFor(latestHr.bpm, zones) : null;
   const live = !!latestHr && !stale;
 
   return (
@@ -167,7 +168,8 @@ function TodayStat({
   value: number | undefined;
   pending: boolean;
 }) {
-  const zone = value !== undefined ? zoneFor(value) : null;
+  const zones = useZones();
+  const zone = value !== undefined ? zoneFor(value, zones) : null;
   return (
     <div className="rounded-lg border bg-white/[0.02] px-3 py-2.5">
       <dt className="text-[11px] text-muted-foreground">{label}</dt>
@@ -194,14 +196,17 @@ function TodayStat({
 
 /** Four-segment zone bar with a marker at the current reading. */
 function ZoneScale({ bpm }: { bpm: number | null }) {
-  const lo = 40;
-  const hi = 190;
+  const zones = useZones();
+  // Widen the default 40–190 view when a boundary sits outside it, so every
+  // segment stays visible.
+  const lo = Math.min(40, zones[1].min - 10);
+  const hi = Math.max(190, zones[3].min + 10);
   const pos =
     bpm === null ? null : Math.min(1, Math.max(0, (bpm - lo) / (hi - lo)));
   return (
     <div className="mt-5 max-w-md" aria-hidden="true">
       <div className="relative flex h-1.5 gap-0.5">
-        {ZONES.map((z) => {
+        {zones.map((z) => {
           const from = Math.max(z.min, lo);
           const to = Math.min(z.max, hi);
           return (
@@ -224,7 +229,7 @@ function ZoneScale({ bpm }: { bpm: number | null }) {
         )}
       </div>
       <div className="mt-1.5 flex text-[10px] text-subtle-foreground">
-        {ZONES.map((z) => {
+        {zones.map((z) => {
           const from = Math.max(z.min, lo);
           const to = Math.min(z.max, hi);
           return (

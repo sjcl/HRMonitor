@@ -2,39 +2,35 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Eye,
   EyeOff,
+  HeartPulse,
   KeyRound,
   Loader2,
   MonitorSmartphone,
   Radio,
   UserRound,
 } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { useLocation, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { IngestTokens } from "../components/ingest-tokens";
 import { LogoutAll } from "../components/logout-all";
 import { PageHeader } from "../components/page";
 import { PulsoidToken } from "../components/pulsoid-token";
+import { SettingsCard } from "../components/settings-card";
 import { TimezoneSelect } from "../components/timezone-select";
 import { Button } from "../components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardFooter,
-  CardHeader,
-  CardTitle,
-} from "../components/ui/card";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { RadioCard, RadioGroup } from "../components/ui/radio-group";
 import { Skeleton } from "../components/ui/skeleton";
 import { UserAvatar } from "../components/user-avatar";
+import { ZoneSettings } from "../components/zone-settings";
 import { getSelfUser, type HeartRateVisibility, updateUser } from "../lib/api";
 import { CURRENT_USER_KEY, useCurrentUser } from "../lib/auth";
 
 const SECTIONS = [
   { id: "profile", label: "プロフィール・公開範囲", icon: UserRound },
+  { id: "zones", label: "心拍ゾーン", icon: HeartPulse },
   { id: "pulsoid", label: "Pulsoid 連携", icon: Radio },
   { id: "ingest-tokens", label: "Ingest API トークン", icon: KeyRound },
   { id: "sessions", label: "ログイン中の端末", icon: MonitorSmartphone },
@@ -68,7 +64,7 @@ export function SettingsPage() {
     <div>
       <PageHeader
         title="設定"
-        description="プロフィール・心拍データの送信元・ログイン中の端末を管理します"
+        description="プロフィール・心拍ゾーン・心拍データの送信元・ログイン中の端末を管理します"
       />
       <div className="grid gap-8 lg:grid-cols-[13rem_1fr]">
         <nav aria-label="設定の項目" className="hidden lg:block">
@@ -89,6 +85,8 @@ export function SettingsPage() {
 
         <div className="min-w-0 space-y-6">
           <ProfileSection />
+
+          <ZoneSettings />
 
           <SettingsCard
             id="pulsoid"
@@ -134,39 +132,7 @@ export function SettingsPage() {
   );
 }
 
-function SettingsCard({
-  id,
-  icon,
-  title,
-  description,
-  children,
-  footer,
-}: {
-  id: string;
-  icon: ReactNode;
-  title: string;
-  description?: ReactNode;
-  children: ReactNode;
-  footer?: ReactNode;
-}) {
-  return (
-    <Card id={id} className="scroll-mt-20">
-      <CardHeader className="justify-start gap-3">
-        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border bg-white/[0.03] text-muted-foreground [&_svg]:size-4">
-          {icon}
-        </span>
-        <div className="min-w-0 flex-1">
-          <CardTitle>{title}</CardTitle>
-          {description && <CardDescription>{description}</CardDescription>}
-        </div>
-      </CardHeader>
-      <CardContent>{children}</CardContent>
-      {footer && <CardFooter className="justify-end">{footer}</CardFooter>}
-    </Card>
-  );
-}
-
-function ProfileSection() {
+export function ProfileSection() {
   const queryClient = useQueryClient();
   const { data: user } = useQuery({
     queryKey: ["self-user"],
@@ -178,13 +144,21 @@ function ProfileSection() {
   const [editVisibility, setEditVisibility] =
     useState<HeartRateVisibility>("group_default");
 
+  // Reset each field only when its own saved value changes: the zone
+  // section saves through the same query, and a refetch from there must not
+  // wipe an unsaved edit here.
+  const savedName = user?.display_name;
+  const savedTimezone = user?.timezone;
+  const savedVisibility = user?.heart_rate_visibility;
   useEffect(() => {
-    if (user) {
-      setEditName(user.display_name);
-      setEditTimezone(user.timezone);
-      setEditVisibility(user.heart_rate_visibility);
-    }
-  }, [user]);
+    if (savedName !== undefined) setEditName(savedName);
+  }, [savedName]);
+  useEffect(() => {
+    if (savedTimezone !== undefined) setEditTimezone(savedTimezone);
+  }, [savedTimezone]);
+  useEffect(() => {
+    if (savedVisibility !== undefined) setEditVisibility(savedVisibility);
+  }, [savedVisibility]);
 
   const updateMutation = useMutation({
     mutationFn: (data: {

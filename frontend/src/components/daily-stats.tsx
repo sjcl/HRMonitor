@@ -42,7 +42,7 @@ import {
   todayInTz,
 } from "@/lib/dates";
 import { cn } from "@/lib/utils";
-import { zoneFor } from "@/lib/zones";
+import { useZones, zoneFor } from "@/lib/zones";
 
 const LINE = "#fb7185";
 
@@ -124,6 +124,7 @@ export const DailyStats = memo(function DailyStats({
     [records],
   );
 
+  const zones = useZones();
   const yDomain = useMemo(
     () =>
       computeYDomain(
@@ -268,7 +269,7 @@ export const DailyStats = memo(function DailyStats({
                 margin={{ top: 8, right: 8, bottom: 0, left: -12 }}
               >
                 <CartesianGrid {...GRID_PROPS} />
-                {renderZoneBands(yDomain)}
+                {renderZoneBands(yDomain, zones)}
                 <XAxis
                   dataKey="time"
                   type="number"
@@ -347,9 +348,10 @@ function Kpi({
   unit?: string;
   pending: boolean;
 }) {
+  const zones = useZones();
   const color =
     bpm !== undefined
-      ? zoneFor(bpm).text
+      ? zoneFor(bpm, zones).text
       : value !== undefined
         ? "text-foreground"
         : "text-zinc-500";

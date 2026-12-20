@@ -40,6 +40,7 @@ import {
 } from "@/lib/groups-api";
 import { cn } from "@/lib/utils";
 import type { LatestHeartRate } from "@/lib/ws";
+import { useZones } from "@/lib/zones";
 
 /** Distinct, dark-background-friendly series colours. */
 export const MEMBER_COLORS = [
@@ -299,6 +300,7 @@ export function GroupHeartRateChart({
 
   const shownMembers = visibleMembers.filter((m) => !hidden.has(m.user_id));
 
+  const zones = useZones();
   const yDomain = useMemo(() => {
     const values: number[] = [];
     for (const row of chartData as Record<string, unknown>[]) {
@@ -459,7 +461,7 @@ export function GroupHeartRateChart({
                   margin={{ top: 8, right: 8, bottom: 0, left: -12 }}
                 >
                   <CartesianGrid {...GRID_PROPS} />
-                  {renderZoneBands(yDomain)}
+                  {renderZoneBands(yDomain, zones)}
                   <XAxis
                     dataKey="timestamp"
                     type="number"

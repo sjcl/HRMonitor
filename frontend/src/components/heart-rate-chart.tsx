@@ -45,6 +45,7 @@ import { useTimeWindow } from "@/hooks/use-time-window";
 import { getHeartRates, getMinuteStats } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { LatestHeartRate } from "@/lib/ws";
+import { useZones } from "@/lib/zones";
 
 const LINE = "#fb7185";
 
@@ -218,6 +219,7 @@ export function HeartRateChart({
     [startMs, endMs],
   );
 
+  const zones = useZones();
   const yDomain = useMemo(() => {
     const values = useMinuteStats
       ? minuteChartData.flatMap((d) => [d.min_bpm, d.max_bpm])
@@ -283,7 +285,7 @@ export function HeartRateChart({
                 >
                   <AreaGradient id={gradientId} color={LINE} />
                   <CartesianGrid {...GRID_PROPS} />
-                  {renderZoneBands(yDomain)}
+                  {renderZoneBands(yDomain, zones)}
                   <XAxis
                     dataKey="timestamp"
                     type="number"

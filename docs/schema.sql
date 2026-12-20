@@ -21,8 +21,17 @@ CREATE TABLE users (
     -- 'private':       never visible to anyone else, whatever the groups say.
     heart_rate_visibility TEXT NOT NULL DEFAULT 'group_default'
         CHECK (heart_rate_visibility IN ('group_default', 'private')),
+    -- Heart-rate zones. Both NULL = defaults (80 / 110 / 150); otherwise four
+    -- labels (low to high) and the three strictly increasing boundaries.
+    hr_zone_labels        TEXT[],
+    hr_zone_thresholds    INTEGER[],
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT users_hr_zones_shape CHECK (
+        (hr_zone_labels IS NULL AND hr_zone_thresholds IS NULL)
+        OR (hr_zone_labels IS NOT NULL AND hr_zone_thresholds IS NOT NULL
+            AND cardinality(hr_zone_labels) = 4 AND cardinality(hr_zone_thresholds) = 3)
+    )
 );
 
 -- Links a local user to an external identity provider. The UNIQUE constraint
