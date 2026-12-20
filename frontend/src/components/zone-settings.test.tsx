@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HeartRateZoneSettings } from "../lib/api";
 import { __resetHttpStateForTests } from "../lib/http";
+import { ProfileSection } from "../pages/settings";
 import { ZoneSettings } from "./zone-settings";
 
 function res(status: number, body: unknown = {}) {
@@ -30,6 +31,15 @@ beforeEach(() => {
   __resetHttpStateForTests();
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
+  // Radix (profile section) measures with it; jsdom has none.
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
 });
 
 afterEach(() => {
@@ -120,5 +130,51 @@ describe("ZoneSettings", () => {
     await waitFor(() =>
       expect(patchBodies()).toEqual([{ heart_rate_zones: null }]),
     );
+  });
+
+  it("keeps unsaved edits in the other section when one section saves", async () => {
+    let current = user(null);
+    fetchMock.mockImplementation(async (_url, init) => {
+      if (init?.method === "PATCH") {
+        current = { ...current, ...JSON.parse(init.body as string) };
+      }
+      return res(200, current);
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <ProfileSection />
+        <ZoneSettings />
+      </QueryClientProvider>,
+    );
+
+    // Unsaved profile edit, then save the zones.
+    const name = await screen.findByLabelText("表示名");
+    fireEvent.change(name, { target: { value: "Bob" } });
+    fireEvent.change(screen.getByLabelText("ゾーン 4 の名前"), {
+      target: { value: "全力" },
+    });
+    const [saveProfile, saveZones] = screen.getAllByRole("button", {
+      name: "保存",
+    });
+    fireEvent.click(saveZones);
+    await waitFor(() => expect(current.heart_rate_zones).not.toBeNull());
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter(([, i]) => !i?.method || i.method === "GET")
+          .length,
+      ).toBeGreaterThan(1),
+    );
+    expect(name).toHaveProperty("value", "Bob");
+
+    // Unsaved zone edit, then save the profile.
+    const zone1 = screen.getByLabelText("ゾーン 1 の名前");
+    fireEvent.change(zone1, { target: { value: "休憩" } });
+    fireEvent.click(saveProfile);
+    await waitFor(() => expect(current.display_name).toBe("Bob"));
+    await waitFor(() => expect(name).toHaveProperty("value", "Bob"));
+    expect(zone1).toHaveProperty("value", "休憩");
   });
 });

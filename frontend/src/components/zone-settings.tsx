@@ -61,9 +61,13 @@ export function ZoneSettings() {
   });
 
   const [draft, setDraft] = useState<Draft>(() => toDraft(null));
+  // Reset the draft only when the saved zones themselves change (by
+  // content): the profile section saves through the same query, and its
+  // refetch must not wipe an unsaved edit here.
+  const savedKey = user ? JSON.stringify(user.heart_rate_zones) : undefined;
   useEffect(() => {
-    if (user) setDraft(toDraft(user.heart_rate_zones));
-  }, [user]);
+    if (savedKey !== undefined) setDraft(toDraft(JSON.parse(savedKey)));
+  }, [savedKey]);
 
   const mutation = useMutation({
     mutationFn: (zones: HeartRateZoneSettings | null) =>

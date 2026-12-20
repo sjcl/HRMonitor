@@ -10,5 +10,12 @@ ALTER TABLE users
   ADD COLUMN hr_zone_thresholds INTEGER[],
   ADD CONSTRAINT users_hr_zones_shape CHECK (
     (hr_zone_labels IS NULL AND hr_zone_thresholds IS NULL)
-    OR (cardinality(hr_zone_labels) = 4 AND cardinality(hr_zone_thresholds) = 3)
+    -- IS NOT NULL is required: cardinality(NULL) is NULL, and a CHECK that
+    -- evaluates to NULL passes, which would let one column alone be NULL.
+    OR (
+      hr_zone_labels IS NOT NULL
+      AND hr_zone_thresholds IS NOT NULL
+      AND cardinality(hr_zone_labels) = 4
+      AND cardinality(hr_zone_thresholds) = 3
+    )
   );

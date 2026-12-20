@@ -1,6 +1,8 @@
 use axum::Extension;
 use axum::Json;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
+use axum::response::{IntoResponse, Response};
 use common::time::unix_now_secs;
 use std::sync::Arc;
 
@@ -63,8 +65,18 @@ pub async fn get_heart_rate_profile(
 pub async fn update_user(
     State(state): State<Arc<AppState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
-    Json(body): Json<UpdateUserRequest>,
-) -> Result<Json<SelfUser>, AppError> {
+    body: Result<Json<UpdateUserRequest>, JsonRejection>,
+) -> Result<Response, AppError> {
+    // A body that parses but has the wrong types (e.g. a fractional
+    // threshold) is a 400 like every other invalid value, not axum's 422.
+    // Content-Type / size rejections keep their own status.
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(r @ (JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_))) => {
+            return Err(AppError::BadRequest(r.body_text()));
+        }
+        Err(r) => return Ok(r.into_response()),
+    };
     let id = auth_user.id.clone();
 
     let display_name = body
@@ -139,5 +151,5 @@ pub async fn update_user(
         .fetch_one(&state.db)
         .await?;
 
-    Ok(Json(SelfUser::from(row)))
+    Ok(Json(SelfUser::from(row)).into_response())
 }

@@ -132,7 +132,7 @@ export function SettingsPage() {
   );
 }
 
-function ProfileSection() {
+export function ProfileSection() {
   const queryClient = useQueryClient();
   const { data: user } = useQuery({
     queryKey: ["self-user"],
@@ -144,13 +144,21 @@ function ProfileSection() {
   const [editVisibility, setEditVisibility] =
     useState<HeartRateVisibility>("group_default");
 
+  // Reset each field only when its own saved value changes: the zone
+  // section saves through the same query, and a refetch from there must not
+  // wipe an unsaved edit here.
+  const savedName = user?.display_name;
+  const savedTimezone = user?.timezone;
+  const savedVisibility = user?.heart_rate_visibility;
   useEffect(() => {
-    if (user) {
-      setEditName(user.display_name);
-      setEditTimezone(user.timezone);
-      setEditVisibility(user.heart_rate_visibility);
-    }
-  }, [user]);
+    if (savedName !== undefined) setEditName(savedName);
+  }, [savedName]);
+  useEffect(() => {
+    if (savedTimezone !== undefined) setEditTimezone(savedTimezone);
+  }, [savedTimezone]);
+  useEffect(() => {
+    if (savedVisibility !== undefined) setEditVisibility(savedVisibility);
+  }, [savedVisibility]);
 
   const updateMutation = useMutation({
     mutationFn: (data: {

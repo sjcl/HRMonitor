@@ -71,22 +71,36 @@ struct MemberRow {
     hr_zone_thresholds: Option<Vec<i32>>,
 }
 
-async fn fetch_active_members(
-    db: &sqlx::PgPool,
-    group_id: &str,
-) -> Result<Vec<GroupMemberInfo>, AppError> {
-    let rows: Vec<MemberRow> = sqlx::query_as(
-        "SELECT gm.user_id, u.display_name, a.provider_image as avatar_url,
-                gm.role, gm.sharing, u.hr_zone_labels, u.hr_zone_thresholds
+/// Active members of `$1`, as seen by `$2` (see `fetch_active_members`).
+pub const ACTIVE_MEMBERS_SQL: &str =
+    "SELECT gm.user_id, u.display_name, a.provider_image as avatar_url,
+                gm.role, gm.sharing,
+                CASE WHEN gm.user_id = $2
+                       OR (gm.sharing AND u.heart_rate_visibility = 'group_default')
+                     THEN u.hr_zone_labels END AS hr_zone_labels,
+                CASE WHEN gm.user_id = $2
+                       OR (gm.sharing AND u.heart_rate_visibility = 'group_default')
+                     THEN u.hr_zone_thresholds END AS hr_zone_thresholds
          FROM group_members gm
          JOIN users u ON u.id = gm.user_id
          LEFT JOIN accounts a ON a.user_id = u.id AND a.provider = 'discord'
          WHERE gm.group_id = $1 AND gm.status = 'active'
-         ORDER BY gm.created_at, gm.user_id",
-    )
-    .bind(group_id)
-    .fetch_all(db)
-    .await?;
+         ORDER BY gm.created_at, gm.user_id";
+
+/// `heart_rate_zones` is only filled in for members whose heart rate
+/// `viewer_id` may see in this group (themselves, or sharing here and not
+/// `private`), the same rule as the heart-rate endpoints. Zone names are free
+/// text and must not leak past that.
+async fn fetch_active_members(
+    db: &sqlx::PgPool,
+    group_id: &str,
+    viewer_id: &str,
+) -> Result<Vec<GroupMemberInfo>, AppError> {
+    let rows: Vec<MemberRow> = sqlx::query_as(ACTIVE_MEMBERS_SQL)
+        .bind(group_id)
+        .bind(viewer_id)
+        .fetch_all(db)
+        .await?;
 
     Ok(rows
         .into_iter()
@@ -149,7 +163,7 @@ pub async fn create_group(
 
     tx.commit().await?;
 
-    let members = fetch_active_members(&state.db, &group_id).await?;
+    let members = fetch_active_members(&state.db, &group_id, &auth_user.id).await?;
     let display_name = compute_display_name(
         &name,
         &members,
@@ -304,7 +318,7 @@ pub async fn get_group(
     .await?
     .ok_or_else(|| AppError::NotFound("Group not found".into()))?;
 
-    let members = fetch_active_members(&state.db, &id).await?;
+    let members = fetch_active_members(&state.db, &id, &auth_user.id).await?;
     let display_name = compute_display_name(
         &group.name,
         &members,
@@ -714,7 +728,7 @@ pub async fn get_invite_info(
     }
 
     // Compute display name
-    let members = fetch_active_members(&state.db, &row.group_id).await?;
+    let members = fetch_active_members(&state.db, &row.group_id, &auth_user.id).await?;
     let group_display_name = compute_display_name(
         &row.group_name,
         &members,
