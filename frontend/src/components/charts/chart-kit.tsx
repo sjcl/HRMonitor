@@ -2,7 +2,7 @@ import type { Query, QueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { ReferenceArea } from "recharts";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { ZONES, zoneFor } from "@/lib/zones";
+import { useZones, type Zone, zoneFor } from "@/lib/zones";
 
 export const PRESETS = [
   { seconds: 600, label: "10m" },
@@ -180,9 +180,13 @@ export function makeTimeFormatter(seconds: number, timeZone?: string) {
  * Returned as an array (not a component) because Recharts discovers
  * reference areas among the chart's direct children.
  */
-export function renderZoneBands(domain: [number, number]) {
-  return ZONES.filter((z) => z.max > domain[0] && z.min < domain[1]).map(
-    (z) => (
+export function renderZoneBands(
+  domain: [number, number],
+  zones: readonly Zone[],
+) {
+  return zones
+    .filter((z) => z.max > domain[0] && z.min < domain[1])
+    .map((z) => (
       <ReferenceArea
         key={z.id}
         y1={Math.max(z.min, domain[0])}
@@ -192,8 +196,7 @@ export function renderZoneBands(domain: [number, number]) {
         stroke="none"
         ifOverflow="hidden"
       />
-    ),
-  );
+    ));
 }
 
 export const AXIS_PROPS = {
@@ -272,7 +275,7 @@ export function TooltipRow({
 
 /** Zone label + colour for a BPM, as a tooltip row. */
 export function ZoneRow({ bpm }: { bpm: number }) {
-  const z = zoneFor(bpm);
+  const z = zoneFor(bpm, useZones());
   return <TooltipRow color={z.color} label="ゾーン" value={z.label} />;
 }
 

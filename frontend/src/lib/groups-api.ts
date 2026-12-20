@@ -1,4 +1,4 @@
-import { windowParam } from "./api";
+import { type HeartRateZoneSettings, windowParam } from "./api";
 import {
   fetchJson,
   fetchJsonWithHeaders,
@@ -32,6 +32,7 @@ export interface GroupMemberInfo {
   avatar_url: string | null;
   role: string;
   sharing: boolean;
+  heart_rate_zones: HeartRateZoneSettings | null;
 }
 
 export interface GroupDetail {

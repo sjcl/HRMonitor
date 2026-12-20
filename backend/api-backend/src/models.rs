@@ -11,6 +11,29 @@ pub struct UserRow {
     pub timezone: String,
     pub avatar_url: Option<String>,
     pub heart_rate_visibility: String,
+    pub hr_zone_labels: Option<Vec<String>>,
+    pub hr_zone_thresholds: Option<Vec<i32>>,
+}
+
+/// 心拍ゾーンの名前としきい値 (ユーザー設定)。
+///
+/// `labels` は低い方から 4 つ、`thresholds` はその間の境界 3 つ (BPM、狭義単調増加)。
+/// `labels[i]` は `thresholds[i-1] <= bpm < thresholds[i]`。API では未設定 = `null`
+/// (既定値はフロントエンドが持つ)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartRateZones {
+    pub labels: Vec<String>,
+    pub thresholds: Vec<i32>,
+}
+
+impl HeartRateZones {
+    /// The two columns move together (DB CHECK); anything else reads as unset.
+    pub fn from_columns(labels: Option<Vec<String>>, thresholds: Option<Vec<i32>>) -> Option<Self> {
+        match (labels, thresholds) {
+            (Some(labels), Some(thresholds)) => Some(Self { labels, thresholds }),
+            _ => None,
+        }
+    }
 }
 
 /// 自分の設定取得・更新用
@@ -21,6 +44,7 @@ pub struct SelfUser {
     pub avatar_url: Option<String>,
     pub timezone: String,
     pub heart_rate_visibility: String,
+    pub heart_rate_zones: Option<HeartRateZones>,
 }
 
 impl From<UserRow> for SelfUser {
@@ -31,6 +55,7 @@ impl From<UserRow> for SelfUser {
             avatar_url: r.avatar_url,
             timezone: r.timezone,
             heart_rate_visibility: r.heart_rate_visibility,
+            heart_rate_zones: HeartRateZones::from_columns(r.hr_zone_labels, r.hr_zone_thresholds),
         }
     }
 }
@@ -42,6 +67,8 @@ pub struct HeartRateProfile {
     pub display_name: String,
     pub avatar_url: Option<String>,
     pub timezone: String,
+    /// 本人が設定したゾーン。他人のグラフも本人の基準で色分けする
+    pub heart_rate_zones: Option<HeartRateZones>,
 }
 
 impl From<UserRow> for HeartRateProfile {
@@ -51,6 +78,7 @@ impl From<UserRow> for HeartRateProfile {
             display_name: r.display_name,
             avatar_url: r.avatar_url,
             timezone: r.timezone,
+            heart_rate_zones: HeartRateZones::from_columns(r.hr_zone_labels, r.hr_zone_thresholds),
         }
     }
 }
@@ -72,6 +100,19 @@ pub struct UpdateUserRequest {
     pub display_name: Option<String>,
     pub timezone: Option<String>,
     pub heart_rate_visibility: Option<String>,
+    /// 省略 = 変更しない、`null` = 既定値に戻す、オブジェクト = 設定
+    #[serde(default, deserialize_with = "present")]
+    pub heart_rate_zones: Option<Option<HeartRateZones>>,
+}
+
+/// Tells an absent field (`None`, via `#[serde(default)]`) from an explicit
+/// `null` (`Some(None)`).
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -207,6 +248,7 @@ pub struct GroupMemberInfo {
     pub avatar_url: Option<String>,
     pub role: String,
     pub sharing: bool,
+    pub heart_rate_zones: Option<HeartRateZones>,
 }
 
 #[derive(Debug, Serialize)]
@@ -265,4 +307,31 @@ pub struct GroupMinuteStatsResponse {
     pub min_bpm: i32,
     pub max_bpm: i32,
     pub sample_count: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_request_tells_absent_from_null() {
+        let absent: UpdateUserRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.heart_rate_zones, None);
+
+        let null: UpdateUserRequest =
+            serde_json::from_str(r#"{"heart_rate_zones": null}"#).unwrap();
+        assert_eq!(null.heart_rate_zones, Some(None));
+
+        let set: UpdateUserRequest = serde_json::from_str(
+            r#"{"heart_rate_zones": {"labels": ["a","b","c","d"], "thresholds": [70,100,140]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            set.heart_rate_zones,
+            Some(Some(HeartRateZones {
+                labels: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+                thresholds: vec![70, 100, 140],
+            }))
+        );
+    }
 }

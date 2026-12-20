@@ -151,7 +151,9 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - Tailwind CSS 4 (`@tailwindcss/vite`)。デザイントークン (zinc-950 ベース、card / popover の 2 段サーフェス、`white/8` ボーダー、心拍ゾーン色) は `src/index.css` の `@theme`
 - UI プリミティブは shadcn/ui 流儀で `src/components/ui/` に手書き (Radix UI `radix-ui` + `cva` + `cn`)。アイコンは `lucide-react`、トーストは `sonner`
 - 確認は `useConfirm()` (AlertDialog、`window.confirm` は使わない)。コピーは `useCopy()` (トースト付き)
-- 心拍ゾーン (安静 <80 / 通常 <110 / 有酸素 <150 / 高強度) の判定は `lib/zones.ts` の `zoneFor` だけ。チャートの Y 軸は `chart-kit.tsx` の `computeYDomain` (自動 ±10 BPM / 固定 40–200)
+- 心拍ゾーン (既定: 安静 <80 / 通常 <110 / 有酸素 <150 / 高強度) の判定は `lib/zones.tsx` の `zoneFor` だけ。名前と境界はユーザーごとに設定可能
+  (`users.hr_zone_labels` / `hr_zone_thresholds`、API は `heart_rate_zones`、`null` = 既定)。心拍はその人の設定で色分けし (`ZonesProvider` / `useZones`)、
+  グループのグラフの帯だけ閲覧者自身の設定。色は位置 (低→高) に固定。チャートの Y 軸は `chart-kit.tsx` の `computeYDomain` (自動 ±10 BPM / 固定 40–200)
 - UI 文言は日本語に統一 (`BPM` / `Live` / `10m` などの単位・バッジのみ英語)
 - 心拍の推移 / ライブ比較グラフは `useTimeWindow` (`windowEnd: null` = Live 追従) で時間窓を持ち、X 軸は常に `[start, end]` 固定 (`computeWindowTicks`)。
   ← / → (ボタン・チャートフォーカス時のキー) で半画面、Shift で 1 画面送り。チャートの横ドラッグでも任意量パンできる (`useChartNav`、ドラッグ中は CSS transform のみ、離した時点で `shiftBy`)。過去窓は WS 追記・定期再取得を止め、queryKey に `windowEnd ?? "live"` を含めてキャッシュする
@@ -223,7 +225,7 @@ docker compose up --build
 
 - `GET /api/auth/login/discord?return_to=&tz=`, `GET /api/auth/callback/discord`
 - `POST /api/auth/logout`, `POST /api/auth/logout-all`, `GET /api/auth/session`
-- `GET /api/users/{id}` (閲覧、`{id}` に `me` 可), `PATCH /api/users/me`
+- `GET /api/users/{id}` (閲覧、`{id}` に `me` 可), `PATCH /api/users/me` (`heart_rate_zones` で心拍ゾーンの名前・しきい値)
 - `GET/PUT/DELETE /api/users/me/pulsoid-token`
 - `GET /api/users/{id}/heart-rates?period=&to=`, `GET /api/users/{id}/heart-rates/by-date?date=` (`{id}` に `me` 可)
 - `GET /api/users/{id}/heart-rates/daily-stats?date=`, `GET /api/users/{id}/heart-rates/minute-stats?period=&to=`

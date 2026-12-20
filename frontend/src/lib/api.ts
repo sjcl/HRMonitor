@@ -13,12 +13,22 @@ export { ApiError, TransientError } from "./http";
 
 export type HeartRateVisibility = "group_default" | "private";
 
+/**
+ * A user's own zone names (low to high) and the three BPM boundaries between
+ * them. `null` on a user = the built-in defaults (`lib/zones.ts`).
+ */
+export interface HeartRateZoneSettings {
+  labels: [string, string, string, string];
+  thresholds: [number, number, number];
+}
+
 export interface SelfUser {
   id: string;
   display_name: string;
   avatar_url: string | null;
   timezone: string;
   heart_rate_visibility: HeartRateVisibility;
+  heart_rate_zones: HeartRateZoneSettings | null;
 }
 
 export interface HeartRateProfile {
@@ -26,6 +36,7 @@ export interface HeartRateProfile {
   display_name: string;
   avatar_url: string | null;
   timezone: string;
+  heart_rate_zones: HeartRateZoneSettings | null;
 }
 
 export interface PulsoidTokenStatus {
@@ -66,6 +77,8 @@ export function updateUser(data: {
   display_name?: string;
   timezone?: string;
   heart_rate_visibility?: HeartRateVisibility;
+  /** `null` resets to the defaults; omit to leave unchanged. */
+  heart_rate_zones?: HeartRateZoneSettings | null;
 }) {
   return fetchJson<SelfUser>(`/api/users/me`, jsonBody("PATCH", data));
 }

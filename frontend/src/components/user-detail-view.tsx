@@ -19,6 +19,7 @@ import {
 } from "@/lib/api";
 import { useCurrentUser } from "@/lib/auth";
 import { useUserHeartRateWs } from "@/lib/ws";
+import { ZonesProvider } from "@/lib/zones";
 
 export function UserDetailView({ userId }: { userId: string }) {
   const {
@@ -113,42 +114,45 @@ export function UserDetailView({ userId }: { userId: string }) {
     );
   }
 
+  // Colour everything by the zones of the person being viewed.
   return (
-    <div className="space-y-4">
-      <LiveHeroCard
-        userId={userId}
-        profile={user}
-        latestHr={latestHr}
-        wsStatus={wsStatus}
-      />
+    <ZonesProvider settings={user.heart_rate_zones}>
+      <div className="space-y-4">
+        <LiveHeroCard
+          userId={userId}
+          profile={user}
+          latestHr={latestHr}
+          wsStatus={wsStatus}
+        />
 
-      {needsSetup && <SetupCard />}
+        {needsSetup && <SetupCard />}
 
-      <HeartRateChart
-        userId={userId}
-        latestHr={latestHr}
-        wsReconnectCount={reconnectCount}
-        emptyAction={
-          isSelf && !needsSetup ? (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/settings">
-                <Settings aria-hidden="true" />
-                データ送信元の設定
-              </Link>
-            </Button>
-          ) : undefined
-        }
-      />
+        <HeartRateChart
+          userId={userId}
+          latestHr={latestHr}
+          wsReconnectCount={reconnectCount}
+          emptyAction={
+            isSelf && !needsSetup ? (
+              <Button variant="outline" size="sm" asChild>
+                <Link to="/settings">
+                  <Settings aria-hidden="true" />
+                  データ送信元の設定
+                </Link>
+              </Button>
+            ) : undefined
+          }
+        />
 
-      <section ref={dailyStatsRef} className="min-h-[200px]">
-        {dailyStatsInView && (
-          <DailyStats
-            userId={userId}
-            timezone={user.timezone}
-            key={user.timezone}
-          />
-        )}
-      </section>
-    </div>
+        <section ref={dailyStatsRef} className="min-h-[200px]">
+          {dailyStatsInView && (
+            <DailyStats
+              userId={userId}
+              timezone={user.timezone}
+              key={user.timezone}
+            />
+          )}
+        </section>
+      </div>
+    </ZonesProvider>
   );
 }

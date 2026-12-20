@@ -84,11 +84,22 @@ WebSocket 接続前の事前確認に使う (失敗したアップグレード�
 
 | メソッド | パス | 説明 |
 |---|---|---|
-| `GET` | `/api/users/me` | 自分のプロフィール (`id`, `display_name`, `avatar_url`, `timezone`, `heart_rate_visibility`) |
-| `PATCH` | `/api/users/me` | `display_name` / `timezone` / `heart_rate_visibility` を更新 |
-| `GET` | `/api/users/{id}/heart-rate-profile` | 表示用プロフィール。閲覧権限が無ければ **403** |
+| `GET` | `/api/users/me` | 自分のプロフィール (`id`, `display_name`, `avatar_url`, `timezone`, `heart_rate_visibility`, `heart_rate_zones`) |
+| `PATCH` | `/api/users/me` | `display_name` / `timezone` / `heart_rate_visibility` / `heart_rate_zones` を更新 |
+| `GET` | `/api/users/{id}/heart-rate-profile` | 表示用プロフィール (`heart_rate_zones` を含む)。閲覧権限が無ければ **403** |
 
 `heart_rate_visibility` は `group_default` または `private`。
+
+`heart_rate_zones` は心拍ゾーンの名前としきい値。`null` = 既定値 (安静 / 通常 / 有酸素 / 高強度、境界 80 / 110 / 150。既定値は SPA の `lib/zones.tsx` が持つ)。
+
+```json
+{"labels": ["安静", "通常", "有酸素", "高強度"], "thresholds": [80, 110, 150]}
+```
+
+- `labels` は低い方から 4 つ (前後の空白を除いて 1〜16 文字、制御文字不可)。`thresholds` はゾーン間の境界 3 つ (BPM の整数、30〜250、狭義単調増加)。
+  `labels[i]` は `thresholds[i-1] <= bpm < thresholds[i]`。不正なら **400**
+- `PATCH` では省略 = 変更しない、`null` = 既定値に戻す。SPA は既定値と同じ内容を `null` で保存する
+- グループ詳細の `members[]` にも各メンバーの `heart_rate_zones` が入る。心拍は常に**その人の設定**で色分けし、複数人を重ねるグループのグラフの帯だけは閲覧者自身の設定を使う
 
 ## 心拍データ
 

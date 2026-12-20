@@ -16,7 +16,7 @@ use crate::AppState;
 use crate::models::{
     AcceptInviteRequest, AcceptInviteResponse, CreateGroupRequest, CreateInviteRequest,
     CreateInviteResponse, GroupDetail, GroupListItem, GroupMemberInfo, GroupMemberPreview,
-    InviteInfo, InviteListItem, UpdateGroupRequest, UpdateMembershipRequest,
+    HeartRateZones, InviteInfo, InviteListItem, UpdateGroupRequest, UpdateMembershipRequest,
 };
 
 const VALID_INVITE_POLICIES: &[&str] = &["group", "group+"];
@@ -67,6 +67,8 @@ struct MemberRow {
     avatar_url: Option<String>,
     role: String,
     sharing: bool,
+    hr_zone_labels: Option<Vec<String>>,
+    hr_zone_thresholds: Option<Vec<i32>>,
 }
 
 async fn fetch_active_members(
@@ -75,7 +77,7 @@ async fn fetch_active_members(
 ) -> Result<Vec<GroupMemberInfo>, AppError> {
     let rows: Vec<MemberRow> = sqlx::query_as(
         "SELECT gm.user_id, u.display_name, a.provider_image as avatar_url,
-                gm.role, gm.sharing
+                gm.role, gm.sharing, u.hr_zone_labels, u.hr_zone_thresholds
          FROM group_members gm
          JOIN users u ON u.id = gm.user_id
          LEFT JOIN accounts a ON a.user_id = u.id AND a.provider = 'discord'
@@ -94,6 +96,7 @@ async fn fetch_active_members(
             avatar_url: r.avatar_url,
             role: r.role,
             sharing: r.sharing,
+            heart_rate_zones: HeartRateZones::from_columns(r.hr_zone_labels, r.hr_zone_thresholds),
         })
         .collect())
 }

@@ -62,6 +62,7 @@ const ALICE = {
   avatar_url: null,
   timezone: "UTC",
   heart_rate_visibility: "group_default",
+  heart_rate_zones: null,
 };
 
 /** The real gate, wrapped around a page that only signed-in users may see. */

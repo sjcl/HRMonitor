@@ -12,7 +12,7 @@ import {
   Trash2,
   Users,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
 import { useConfirm } from "../components/confirm-dialog";
@@ -60,7 +60,7 @@ import {
 } from "../lib/groups-api";
 import { cn } from "../lib/utils";
 import { type LatestHeartRate, useGroupHeartRateWs } from "../lib/ws";
-import { zoneFor } from "../lib/zones";
+import { buildZones, ZonesProvider, zoneFor } from "../lib/zones";
 
 export function GroupDetailPage() {
   const { id = "" } = useParams<{ id: string }>();
@@ -226,15 +226,19 @@ export function GroupDetailPage() {
 
       <div className="space-y-6">
         {currentUser?.id && (
-          <GroupHeartRateChart
-            groupId={id}
-            members={group.members}
-            currentUserId={currentUser.id}
-            liveHrData={liveHrData}
-            wsReconnectCount={reconnectCount}
-            highlighted={hovered ?? pinned}
-            onHighlight={setPinned}
-          />
+          // Several people on one chart: the bands follow the viewer's own
+          // zones. Each member tile below uses that member's.
+          <ZonesProvider settings={currentUser.heart_rate_zones}>
+            <GroupHeartRateChart
+              groupId={id}
+              members={group.members}
+              currentUserId={currentUser.id}
+              liveHrData={liveHrData}
+              wsReconnectCount={reconnectCount}
+              highlighted={hovered ?? pinned}
+              onHighlight={setPinned}
+            />
+          </ZonesProvider>
         )}
 
         <section>
@@ -301,7 +305,11 @@ function MemberTile({
 }) {
   const now = useNow();
   const stale = hr ? isStale(hr.recorded_at, now) : true;
-  const zone = hr ? zoneFor(hr.bpm) : null;
+  const zones = useMemo(
+    () => buildZones(member.heart_rate_zones),
+    [member.heart_rate_zones],
+  );
+  const zone = hr ? zoneFor(hr.bpm, zones) : null;
   const live = !!hr && !stale;
   const charted = member.sharing || isSelf;
 
