@@ -15,7 +15,6 @@ CREATE TABLE users (
     id                    TEXT PRIMARY KEY DEFAULT gen_random_uuid()::TEXT,
     display_name          TEXT NOT NULL,
     timezone              TEXT NOT NULL DEFAULT 'UTC',
-    primary_email         TEXT,
     role                  TEXT NOT NULL DEFAULT 'user',
     -- 'group_default': follow each group's sharing setting.
     -- 'private':       never visible to anyone else, whatever the groups say.
@@ -46,8 +45,6 @@ CREATE TABLE accounts (
     provider                TEXT NOT NULL,
     provider_account_id     TEXT NOT NULL,
     account_type            TEXT NOT NULL,
-    provider_email          TEXT,
-    provider_email_verified TIMESTAMPTZ,
     provider_name           TEXT,
     provider_image          TEXT,
     access_token            TEXT,
