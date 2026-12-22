@@ -41,8 +41,9 @@ import { UserAvatar } from "../components/user-avatar";
 import { WsStatusBadge } from "../components/ws-status-badge";
 import { useCopy } from "../hooks/use-copy";
 import { useNow } from "../hooks/use-now";
-import { ApiError } from "../lib/api";
-import { useCurrentUser } from "../lib/auth";
+import { useRefreshOnReturn } from "../hooks/use-refresh-on-return";
+import { ApiError, getSelfUser } from "../lib/api";
+import { CURRENT_USER_KEY, useCurrentUser } from "../lib/auth";
 import { formatClock } from "../lib/dates";
 import { formatStaleAge, isStale } from "../lib/freshness";
 import {
@@ -75,6 +76,9 @@ export function GroupDetailPage() {
     queryKey: ["group", id],
     queryFn: () => getGroup(id),
   });
+  // Member tiles use each member's zones, the chart bands the viewer's own.
+  useRefreshOnReturn(["group", id], () => getGroup(id));
+  useRefreshOnReturn(CURRENT_USER_KEY, getSelfUser);
 
   const {
     data: liveHrData,

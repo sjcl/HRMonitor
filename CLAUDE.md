@@ -168,6 +168,8 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   401 ならログインへ、503 ならバックオフ。close code 4401 / 1013 は再接続 (= 再度 session 確認) 経由で処理。4403 なら再接続せず `onRevoked` (React Query の invalidate) で 403/404 画面へ。
   再接続はジッター付き指数バックオフ (遅延の 50-100%)。タブ復帰 (`visibilitychange` / BFCache の `pageshow` / `online`) では待機中のバックオフを捨てて即再接続。`status` (`connecting` / `connected` / `reconnecting`) を返し `WsStatusBadge` で表示
 - 最新心拍は `recorded_at` から 30 秒以上経つとグレー表示 + 「N分前」/「最終: HH:MM」(`lib/freshness.ts`, `hooks/use-now.ts` は 10 秒刻み)
+- タブに戻ったとき (60 秒に 1 回まで、ポーリングなし): `useRefreshOnReturn` がゾーンなどの設定を取り直し、`useAppUpdate` が新しいデプロイを検知したら
+  リロード (`/settings`・`/invite/*`・ダイアログ・入力中・保存中は延期)。index.html は `no-store`
 - localStorage / sessionStorage は使わない (トークンは HttpOnly Cookie)
 - nginx がすべてのプロキシ (HTTP API, WebSocket, Auth) と SPA 配信を担当
 

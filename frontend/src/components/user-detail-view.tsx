@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useInView } from "@/hooks/use-in-view";
+import { useRefreshOnReturn } from "@/hooks/use-refresh-on-return";
 import {
   ApiError,
   getHeartRateProfile,
@@ -31,6 +32,10 @@ export function UserDetailView({ userId }: { userId: string }) {
     queryFn: () => getHeartRateProfile(userId),
     retry: false,
   });
+  // Zones, name and timezone may have been changed on another device.
+  useRefreshOnReturn(["heart-rate-profile", userId], () =>
+    getHeartRateProfile(userId),
+  );
   const { data: currentUser } = useCurrentUser();
   const isSelf = currentUser?.id === userId;
 
