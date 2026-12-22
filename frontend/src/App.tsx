@@ -4,6 +4,7 @@ import { Navigate, Outlet, Route, Routes } from "react-router";
 import { AppShell } from "./components/app-shell";
 import { Logo } from "./components/brand";
 import { Button } from "./components/ui/button";
+import { useAppUpdate } from "./hooks/use-app-update";
 import { useCurrentUser } from "./lib/auth";
 import { redirectToLogin } from "./lib/http";
 import { GroupDetailPage } from "./pages/group-detail";
@@ -100,6 +101,7 @@ function PublicLayout() {
 }
 
 export function App() {
+  useAppUpdate();
   return (
     <Routes>
       <Route element={<PublicLayout />}>
