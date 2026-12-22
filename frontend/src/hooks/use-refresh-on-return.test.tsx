@@ -28,7 +28,7 @@ const advance = (ms: number) =>
   });
 const comeBack = async () => {
   document.dispatchEvent(new Event("visibilitychange"));
-  await advance(10);
+  await advance(600);
 };
 
 beforeEach(async () => {
@@ -59,11 +59,41 @@ it("picks up a change on return, at most once a minute", async () => {
   expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
-it("keeps the page on a transient failure", async () => {
+it("keeps the page on a transient failure and retries", async () => {
   await advance(61_000);
   fetcher.mockRejectedValue(new TransientError());
   await comeBack();
   expect(fetcher).toHaveBeenCalledTimes(2);
+  screen.getByText("success:old");
+
+  fetcher.mockResolvedValue("new");
+  await advance(2_100);
+  screen.getByText("success:new");
+});
+
+it("does not fetch in the same moment the page becomes visible", async () => {
+  await advance(61_000);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await advance(100);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it("gives up on a hung request and tries again", async () => {
+  await advance(61_000);
+  fetcher.mockReturnValueOnce(new Promise(() => {}));
+  fetcher.mockResolvedValue("new");
+  await comeBack();
+  screen.getByText("success:old");
+  await advance(7_100);
+  screen.getByText("success:new");
+});
+
+it("stops retrying eventually", async () => {
+  await advance(61_000);
+  fetcher.mockRejectedValue(new TransientError());
+  await comeBack();
+  await advance(120_000);
+  expect(fetcher).toHaveBeenCalledTimes(5);
   screen.getByText("success:old");
 });
 

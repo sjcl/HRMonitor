@@ -897,7 +897,9 @@ Pub/Sub チャネル: `auth:session_revoked:v2` (セッション失効通知。a
 - 開いたままのタブ: タブに戻ったとき (`visibilitychange` / BFCache 復帰、60 秒に 1 回まで) に `useAppUpdate` が `/` を取得し、
   ハッシュ付きアセット名が違えばリロードする。`/settings`・`/invite/*`・ダイアログ表示中・入力中・保存中は次の画面遷移か復帰まで延期。
   同じタイミングで `useRefreshOnReturn` が心拍プロフィール / グループ / (グループ画面のみ) 自分の設定を取り直す
-  (一時的な失敗は無視して表示を維持)。どちらも定期ポーリングはしない。
+  (一時的な失敗では表示を維持)。どちらも定期ポーリングはしない。
+  取得は復帰の 500ms 後に始め、失敗・5 秒無応答なら 2 / 5 / 15 秒の間隔で再試行する (`lib/page-return.ts`)。iOS Safari は復帰と同時に始めた
+  `fetch` が失敗することがあるため。60 秒の間隔は成功時だけ数え、時計は `Date.now()` (WebKit の `performance.now()` はスリープ中に進まない)。
 - `/api/auth/*`, `/api/ingest/*` — 常に `no-store` (資格情報。api-backend も付ける二重の防御)。
 - `/api/*` (WS 以外) — api-backend の `Cache-Control` をそのまま通し、**上流が何も返さなかったときだけ** nginx が `no-store` を補う
   (`map $upstream_http_cache_control $api_cache_control`)。無条件の `add_header` だと `Cache-Control` が 2 行になり、

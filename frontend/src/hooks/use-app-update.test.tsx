@@ -9,7 +9,6 @@ const html = (v: string) =>
 
 let fetchMock: ReturnType<typeof vi.fn>;
 let reload: ReturnType<typeof vi.fn>;
-let now: number;
 
 function Probe() {
   useAppUpdate();
@@ -31,16 +30,20 @@ function renderAt(path: string) {
   );
 }
 
-const comeBack = () =>
+const advance = (ms: number) =>
   act(async () => {
-    document.dispatchEvent(new Event("visibilitychange"));
-    await new Promise((r) => setTimeout(r, 0));
+    await vi.advanceTimersByTimeAsync(ms);
   });
+const comeBack = async () => {
+  document.dispatchEvent(new Event("visibilitychange"));
+  await advance(600);
+};
 
 beforeEach(() => {
+  vi.useFakeTimers();
   document.head.innerHTML = html("a").replace(/<\/?(!doctype html|head)>/g, "");
-  now = 61_000;
-  vi.spyOn(performance, "now").mockImplementation(() => now);
+  // WebKit: does not advance while the device sleeps.
+  vi.spyOn(performance, "now").mockReturnValue(20_000);
   fetchMock = vi.fn(async () => new Response(html("b")));
   vi.stubGlobal("fetch", fetchMock);
   reload = vi.fn();
@@ -49,12 +52,14 @@ beforeEach(() => {
 
 afterEach(() => {
   document.head.innerHTML = "";
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
 it("reloads when a new build is served", async () => {
   renderAt("/me");
+  await advance(61_000);
   await comeBack();
   expect(reload).toHaveBeenCalledTimes(1);
 });
@@ -62,17 +67,17 @@ it("reloads when a new build is served", async () => {
 it("does nothing for the same build, and checks at most once a minute", async () => {
   fetchMock.mockImplementation(async () => new Response(html("a")));
   renderAt("/me");
+  await advance(61_000);
   await comeBack();
   await comeBack();
   expect(fetchMock).toHaveBeenCalledTimes(1);
-  now += 61_000;
+  await advance(61_000);
   await comeBack();
   expect(fetchMock).toHaveBeenCalledTimes(2);
   expect(reload).not.toHaveBeenCalled();
 });
 
 it("does not check a page that has just loaded", async () => {
-  now = 10_000;
   renderAt("/me");
   await comeBack();
   expect(fetchMock).not.toHaveBeenCalled();
@@ -85,12 +90,14 @@ it.each([
 ])("ignores %s", async (_name, impl) => {
   fetchMock.mockImplementation(impl);
   renderAt("/me");
+  await advance(61_000);
   await comeBack();
   expect(reload).not.toHaveBeenCalled();
 });
 
 it("waits until the settings page is left", async () => {
   renderAt("/settings");
+  await advance(61_000);
   await comeBack();
   expect(reload).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText("me"));
@@ -99,10 +106,21 @@ it("waits until the settings page is left", async () => {
 
 it("waits while a field is focused", async () => {
   renderAt("/me");
+  await advance(61_000);
   screen.getByLabelText("field").focus();
   await comeBack();
   expect(reload).not.toHaveBeenCalled();
   screen.getByLabelText("field").blur();
   await comeBack();
+  expect(reload).toHaveBeenCalledTimes(1);
+});
+
+it("retries when the first request after waking fails", async () => {
+  fetchMock.mockRejectedValueOnce(new TypeError("Load failed"));
+  renderAt("/me");
+  await advance(61_000);
+  await comeBack();
+  expect(reload).not.toHaveBeenCalled();
+  await advance(2_100);
   expect(reload).toHaveBeenCalledTimes(1);
 });
