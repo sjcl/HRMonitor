@@ -35,10 +35,6 @@ CREATE TABLE users (
 
 -- Links a local user to an external identity provider. The UNIQUE constraint
 -- is what makes a returning Discord user resolve to the same users.id.
---
--- The token columns are legacy: the Discord login flow requests `identify`
--- only, uses the access token once, and never persists it. They stay NULL for
--- provider='discord' rows.
 CREATE TABLE accounts (
     id                      TEXT PRIMARY KEY DEFAULT gen_random_uuid()::TEXT,
     user_id                 TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -47,26 +43,9 @@ CREATE TABLE accounts (
     account_type            TEXT NOT NULL,
     provider_name           TEXT,
     provider_image          TEXT,
-    access_token            TEXT,
-    refresh_token           TEXT,
-    expires_at              BIGINT,
-    token_type              TEXT,
-    scope                   TEXT,
-    id_token                TEXT,
     created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (provider, provider_account_id)
-);
-
--- DEPRECATED. Login sessions live in Redis (opaque tokens, SHA-256 hashed,
--- auth:session:v2:*); nothing reads or writes this table any more.
--- Kept only so that dropping it can be a separate change.
-CREATE TABLE sessions (
-    id            TEXT PRIMARY KEY DEFAULT gen_random_uuid()::TEXT,
-    session_token TEXT NOT NULL UNIQUE,
-    user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    expires       TIMESTAMPTZ NOT NULL,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 -- ---------------------------------------------------------------------------
