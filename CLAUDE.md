@@ -259,7 +259,6 @@ docker compose up --build
   - AOF everysec: クラッシュで最悪 1 秒分の作成・失効が失われうる (docs/architecture.md)
   - **認可** (グループ所属・心拍公開範囲) は従来どおりリクエストごとに DB を参照する
   - users (1:N) accounts のリレーション。`accounts (provider, provider_account_id)` で既存ユーザーを引き当てる
-  - `sessions` テーブルは未使用のまま残置 (削除は別 PR)
 - `hrmonitor` コンテナ (3001 / 3002 / 9090) は Docker 内部ネットワーク限定 (expose のみ、ports なし)
 - nginx が唯一のパブリックエントリポイント (SPA ビルド + 配信 + リバースプロキシ)
   - `add_header` は継承されないため、セキュリティヘッダは `nginx/security-headers.conf` を各 location で include する
