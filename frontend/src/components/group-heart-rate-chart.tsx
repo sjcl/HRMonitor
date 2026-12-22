@@ -66,18 +66,21 @@ export function chartMembers(
   return members.filter((m) => m.sharing || m.user_id === currentUserId);
 }
 
-/** Stable colour per member, by position among the charted members. */
-export function useMemberColors(
-  members: GroupMemberInfo[],
-  currentUserId: string,
-) {
-  return useMemo(() => {
-    const map = new Map<string, string>();
-    chartMembers(members, currentUserId).forEach((m, i) => {
-      map.set(m.user_id, MEMBER_COLORS[i % MEMBER_COLORS.length]);
-    });
-    return map;
-  }, [members, currentUserId]);
+/**
+ * Colour per member, by position among all active members (join order).
+ * Non-sharing members get a slot too, so toggling someone's sharing never
+ * shifts the colours of the members after them.
+ */
+export function memberColors(members: GroupMemberInfo[]) {
+  const map = new Map<string, string>();
+  members.forEach((m, i) => {
+    map.set(m.user_id, MEMBER_COLORS[i % MEMBER_COLORS.length]);
+  });
+  return map;
+}
+
+export function useMemberColors(members: GroupMemberInfo[]) {
+  return useMemo(() => memberColors(members), [members]);
 }
 
 export function GroupHeartRateChart({
@@ -118,7 +121,7 @@ export function GroupHeartRateChart({
     () => chartMembers(members, currentUserId),
     [members, currentUserId],
   );
-  const memberColors = useMemberColors(members, currentUserId);
+  const memberColors = useMemberColors(members);
 
   const {
     data: rawResult,
