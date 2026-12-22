@@ -120,10 +120,7 @@ export function GroupDetailPage() {
     if (title) document.title = `${title} | HR Monitor`;
   }, [title]);
 
-  const memberColors = useMemberColors(
-    group?.members ?? [],
-    currentUser?.id ?? "",
-  );
+  const memberColors = useMemberColors(group?.members ?? []);
 
   const backLink = (
     <Link
