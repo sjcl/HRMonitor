@@ -1,5 +1,9 @@
 # Build the SPA, then serve it as static files.
 #
+# In production the SPA is served by Cloudflare Workers (frontend/wrangler.jsonc)
+# and only /api/* reaches this nginx. It still serves dist/ for local
+# `docker compose up` and for requests that reach the origin directly.
+#
 # Node appears only in this build stage: the runtime image is nginx plus a
 # directory of assets, so no Node process exists in production. This replaces
 # the previous arrangement, where a Next.js server ran alongside nginx and
@@ -15,12 +19,13 @@ COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 
 COPY frontend/ ./
-RUN npm run build
+COPY config/security-headers.json /config/
+RUN npm run build && rm dist/_headers && node build/generate-nginx.ts
 
 FROM nginx:alpine
 RUN rm /etc/nginx/conf.d/default.conf
 COPY nginx/nginx.conf /etc/nginx/nginx.conf
-COPY nginx/security-headers.conf /etc/nginx/security-headers.conf
+COPY --from=builder /app/security-headers.conf /app/hsts.conf /etc/nginx/
 # Upstream addresses, rendered at start into /etc/nginx/conf.d/ by the image's
 # envsubst entrypoint step. The defaults target the single `hrmonitor all`
 # container; set API_UPSTREAM / WS_UPSTREAM to route to split role containers.

@@ -22,7 +22,8 @@ backend/
                       + 履歴を JetStream へ送る HistoryPublisher (src/history_publisher.rs)
   history-writer/     [lib] history-writer ロール。JetStream HR_HISTORY を Durable Pull Consumer で消費 → TimescaleDB。DLQ 管理コマンド
   migration/          [lib] migrate。DB マイグレーション (migrations/ は crate 相対で sqlx::migrate! が埋め込む)
-frontend/           Vite + React SPA (React Router + TanStack Query + Recharts) — ビルド成果物のみ
+frontend/           Vite + React SPA (React Router + TanStack Query + Recharts) — ビルド成果物のみ。本番は Cloudflare Workers
+                    Static Assets (wrangler.jsonc、assets のみ・Worker スクリプトなし) が配信
 scripts/            upgrade-timescaledb.sh (Compose の timescaledb-upgrade が実行)、test-timescaledb-upgrade.sh (CI のアップグレード試験)
 nats/               nats.conf (JetStream: File storage /data, max_file_store = NATS_MAX_FILE_STORE)
 nginx/              nginx (SPA ビルド + 配信 + リバースプロキシ) — ポート 80。上流は templates/upstreams.conf.template
@@ -144,7 +145,11 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - リフレッシュ失敗時は既存の sticky-error invariant に従い `connection_state = 'error'` に遷移 (401 / `invalid_grant` のみ terminal)
 
 ### Frontend
-- Vite 8, React 19, TypeScript 6 — **SPA。本番に Node.js プロセスは無い** (nginx イメージのビルド段階で `dist/` を生成)
+- Vite 8, React 19, TypeScript 6 — **SPA。本番に Node.js プロセスは無い**。本番は Cloudflare Workers Static Assets
+  (`frontend/wrangler.jsonc`、`not_found_handling: single-page-application`、`npm run deploy`) が `dist/` を配信し、
+  `/api/*` (と `/healthz`) はダッシュボードの Workers Route (Worker なし) でオリジンの nginx へ。nginx イメージも同じ `dist/` を持つ (ローカル / オリジン直)
+- **セキュリティヘッダは `config/security-headers.json` で管理**。`frontend/build/headers.ts` が Workers の `dist/_headers` と
+  nginx の `security-headers.conf`・`hsts.conf` を生成。CI は nginx と wrangler dev の HTTP レスポンスでヘッダと Cache-Control を検査する
 - React Router 8 (ライブラリモード)。`ProtectedRoute` は UI 制御のみで、認可の強制は Rust 側
 - @tanstack/react-query 5 (ユーザーメタデータ取得)
 - recharts 3 (心拍グラフ)
@@ -171,7 +176,7 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - タブに戻ったとき (60 秒に 1 回まで、ポーリングなし): `useRefreshOnReturn` がゾーンなどの設定を取り直し、`useAppUpdate` が新しいデプロイを検知したら
   リロード (`/settings`・`/invite/*`・ダイアログ・入力中・保存中は延期)。index.html は `no-store`
 - localStorage / sessionStorage は使わない (トークンは HttpOnly Cookie)
-- nginx がすべてのプロキシ (HTTP API, WebSocket, Auth) と SPA 配信を担当
+- nginx がすべてのプロキシ (HTTP API, WebSocket, Auth) を担当 (SPA 配信は本番では Workers)
 
 ## 開発コマンド
 
@@ -260,8 +265,8 @@ docker compose up --build
   - **認可** (グループ所属・心拍公開範囲) は従来どおりリクエストごとに DB を参照する
   - users (1:N) accounts のリレーション。`accounts (provider, provider_account_id)` で既存ユーザーを引き当てる
 - `hrmonitor` コンテナ (3001 / 3002 / 9090) は Docker 内部ネットワーク限定 (expose のみ、ports なし)
-- nginx が唯一のパブリックエントリポイント (SPA ビルド + 配信 + リバースプロキシ)
-  - `add_header` は継承されないため、セキュリティヘッダは `nginx/security-headers.conf` を各 location で include する
+- 公開ホストは 1 つ: `/*` は Cloudflare Workers (SPA)、`/api/*` は Worker を通らず cloudflared → nginx。nginx はオリジンの唯一の入口 (リバースプロキシ + SPA 配信)
+  - `add_header` を持つ location では生成済みの `/etc/nginx/security-headers.conf` を include する
 - cloudflared トンネルで nginx を公開
 - サービス間通信: NATS (Core NATS。心拍履歴だけ JetStream `hr.history.v1` / DLQ `hr.history.dlq.v1`)
   - `hr.received.<user_id>`: pulsoid-ingest / api-backend (ingest API) → ws-gateway (心拍データ、WS broadcast 用。サブジェクトは `subjects::hr_received_for` で組み立てる)

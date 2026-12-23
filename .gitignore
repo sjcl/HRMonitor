@@ -9,6 +9,7 @@ target/
 # Frontend
 node_modules/
 dist/
+.wrangler/
 tsconfig.tsbuildinfo
 
 # Data

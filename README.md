@@ -16,7 +16,7 @@ backend/
   Dockerfile          全ロール共通のイメージ (cargo build -p hrmonitor 1 回)
 frontend/           Vite + React SPA (ビルド成果物のみを配信。本番に Node.js は常駐しない)
 nats/               NATS 設定 (JetStream 有効)
-nginx/              Nginx (SPA 配信 + リバースプロキシ) — ポート 80
+nginx/              Nginx (リバースプロキシ + ローカル用の SPA 配信) — ポート 80
 docs/               仕様書 (API, アーキテクチャ, スキーマ)
 ```
 
@@ -45,7 +45,11 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ)
 ```
 ブラウザ
   ↓ HTTP / WebSocket
-[Nginx :80] ─── 唯一の公開エントリポイント
+[Cloudflare]
+  ├── /*              → [Workers Static Assets] SPA (frontend/wrangler.jsonc)
+  └── /api/*, /healthz → Worker を通さずオリジンへ (cloudflared)
+                          ↓
+[Nginx :80] ─── オリジンの唯一の入口 (ローカルでは SPA も配信)
   ├── /assets/*       → SPA の静的アセット (365日 immutable キャッシュ)
   ├── /api/auth/*     → [api-backend :3001] (Discord OAuth / セッション)
   ├── /api/ws/*       → [ws-gateway :3002]  (WebSocket upgrade)
@@ -178,6 +182,26 @@ docker compose -f docker-compose.yml --profile prod up --build
 
 > `-f docker-compose.yml` を明示指定することで `docker-compose.override.yml` の読み込みをスキップし、Nginx ポートをホストに公開しません。開発用の `AUTH_INSECURE_DEV_COOKIES` も適用されないため、`__Host-` 付きの Secure Cookie が使われます。
 
+フロントエンドは Cloudflare Workers から配信します。
+
+```bash
+cd frontend
+npm ci
+npx wrangler login   # 初回のみ
+npm run deploy       # ビルド (dist/_headers も生成) + wrangler deploy
+```
+
+Cloudflare ダッシュボードの Workers Routes で、同じホストに次のルートを設定します (Custom Domain ではなく Route)。
+
+| ルート | Worker |
+|---|---|
+| `<host>/*` | `hrmonitor-frontend` |
+| `<host>/api/*` | なし (None) — 必須。オリジンの nginx へ流す |
+| `<host>/healthz` | なし (None) — 外部から死活監視する場合 |
+
+`curl -sI https://<host>/api/auth/session` が `401` (JSON) なら設定済みです。HTML が返る場合は `/api/*` の除外ルートが効いていません。
+セキュリティヘッダは `config/security-headers.json` で管理します。ビルド時に nginx と Workers の設定を生成し、CI で両方の HTTP レスポンスを検査します。
+
 ### 4. ローカル開発
 
 ```bash
@@ -244,10 +268,10 @@ PostgreSQL のデータ (ユーザー・心拍・グループ・Pulsoid 連携) 
 | `timescaledb-upgrade` | `timescaledb` と同じイメージ | 起動時に一度だけ、各 DB の TimescaleDB 拡張をイメージのバージョンへ更新 (`scripts/upgrade-timescaledb.sh`)。更新不要なら何もしない |
 | `migration` | `hrmonitor` と同じイメージ | `hrmonitor migrate` (`timescaledb-upgrade` の成功後に一度だけ実行) |
 | `hrmonitor` | ビルド: `./backend` (`backend/Dockerfile`) | `hrmonitor all`: HTTP API + 認証 (:3001)、WebSocket 配信 (:3002)、Pulsoid WS 取り込み + トークン更新、履歴の保存 (history-writer)。`/metrics` は :9090 |
-| `nginx` | ビルド: `.` (`nginx/Dockerfile`) | SPA をビルドして配信 + リバースプロキシ。上流は `API_UPSTREAM` / `WS_UPSTREAM` (既定 `hrmonitor:3001` / `hrmonitor:3002`) |
+| `nginx` | ビルド: `.` (`nginx/Dockerfile`) | リバースプロキシ + SPA 配信 (本番の SPA は Workers)。上流は `API_UPSTREAM` / `WS_UPSTREAM` (既定 `hrmonitor:3001` / `hrmonitor:3002`) |
 | `cloudflared` | `cloudflare/cloudflared:latest` | Cloudflare Tunnel (prod プロファイル) |
 
-SPA は nginx イメージのビルド段階で生成されるため、**本番環境に Node.js プロセスは存在しません**。
+SPA は静的ファイル (Workers Static Assets / nginx イメージ) なので、**本番環境に Node.js プロセスは存在しません**。
 
 ロールを別コンテナに分ける場合は、同じイメージを `command: ["hrmonitor", "api"]` / `["hrmonitor", "ws"]` / `["hrmonitor", "ingest"]` / `["hrmonitor", "history-writer"]` で起動し (history-writer は複数起動可)、
 nginx の `API_UPSTREAM` / `WS_UPSTREAM` をそれぞれのサービスに向けます (nginx の設定ファイルは変更不要)。
