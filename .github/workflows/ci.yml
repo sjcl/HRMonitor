@@ -167,6 +167,13 @@ jobs:
         run: npm run test
       - name: build
         run: npm run build
+      # dist/_headers is generated from nginx/security-headers.conf by the
+      # build (vitest checks the values match); this validates wrangler.jsonc
+      # and the assets upload without deploying.
+      - name: wrangler deploy --dry-run
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: npx wrangler deploy --dry-run
 
   compose:
     name: docker compose config

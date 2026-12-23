@@ -5,17 +5,23 @@
 Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket でブラウザへプッシュ配信する。認証は Rust バックエンドが所有し、フロントエンドは静的な SPA として配信される。
 
 ```
+                      ┌──────────────────────────┐
+   ブラウザ ──────────▶│ Cloudflare (同一ホスト)   │
+                      │  <host>/*     → Worker    │── 静的 SPA (Workers Static Assets, frontend/wrangler.jsonc)
+                      │  <host>/api/* → Worker なし│
+                      └────────┬─────────────────┘
+                               ▼ (/api/*, /healthz)
                       ┌─────────────────┐
-   ブラウザ ──────────▶│  cloudflared    │  (prod プロファイルのみ)
+                      │  cloudflared    │  (prod プロファイルのみ)
                       └────────┬────────┘
                                ▼
                       ┌─────────────────┐
-                      │  nginx :80      │  唯一の公開エントリポイント
+                      │  nginx :80      │  オリジンの唯一の入口
                       └────────┬────────┘
         ┌──────────────────────┼──────────────────────┐
         ▼                      ▼                      ▼
   /assets/*, /*         /api/auth/*, /api/*      /api/ws/*
-  静的 SPA (dist)       API_UPSTREAM             WS_UPSTREAM
+  静的 SPA (dist)※      API_UPSTREAM             WS_UPSTREAM
                         (既定 hrmonitor:3001)    (既定 hrmonitor:3002)
                       ┌────────┴──────────────────────┴───────┐
                       │ hrmonitor all (1 プロセス)             │
@@ -30,11 +36,14 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
                                └── NATS (ロール間通信はプロセス内でも NATS 経由。履歴は JetStream の永続キュー)
 ```
 
+※ 本番の SPA は Cloudflare Workers が配信する (「フロントエンド配信 (Cloudflare Workers)」)。nginx の SPA 配信はローカルの
+`docker compose up` と、Worker を通らずオリジンに届いたリクエスト向けに残している。
+
 ## サービス
 
 | サービス | 役割 |
 |---|---|
-| `nginx` | SPA のビルドと配信、リバースプロキシ、セキュリティヘッダ |
+| `nginx` | リバースプロキシ、セキュリティヘッダ、SPA の配信 (本番の SPA は Cloudflare Workers。nginx はローカルとオリジン直アクセス用) |
 | `hrmonitor` | バックエンド全ロール (`hrmonitor all`)。下表のロールを 1 プロセスで並列起動 |
 | `timescaledb-upgrade` | `timescaledb` と同じイメージで `scripts/upgrade-timescaledb.sh` を一度だけ実行 (TimescaleDB 拡張の更新、「TimescaleDB の更新」) |
 | `migration` | `hrmonitor` と同じイメージで `hrmonitor migrate` を一度だけ実行 (`timescaledb-upgrade` の成功後) |
@@ -42,7 +51,7 @@ Pulsoid から心拍数を取り込み、TimescaleDB に保存し、WebSocket �
 | `redis` | 最新心拍キャッシュ + ログインセッション (唯一の保存先、AOF 有効) |
 | `nats` | サービス間メッセージング (ライブは Core NATS)。心拍履歴の永続キューに JetStream (File storage、`nats-data` ボリューム、`nats/nats.conf`) |
 
-`nginx` 以外はすべて Docker 内部ネットワークのみ (`expose` のみで `ports` なし)。本番に Node.js プロセスは存在しない — SPA は nginx イメージのビルド段階で生成される。
+`nginx` 以外はすべて Docker 内部ネットワークのみ (`expose` のみで `ports` なし)。本番に Node.js プロセスは存在しない — SPA は静的ファイルで、Cloudflare Workers Static Assets (と nginx イメージ) に載る。
 
 ### ロールと単一バイナリ
 
@@ -223,7 +232,7 @@ Redis 接続は `redis::aio::ConnectionManager` (`common::redis_conn`) で、接
 
 ## CSRF / Origin
 
-すべてのブラウザ通信は nginx を通じて単一オリジンになるため、CORS レイヤーは存在しない。
+すべてのブラウザ通信は同じホスト (`PUBLIC_ORIGIN`) に向かう (SPA は Worker、`/api/*` は Worker を通らずオリジンの nginx) ため単一オリジンで、CORS レイヤーは存在しない。
 
 - api-backend: `require_origin_unsafe` — safe メソッド (GET/HEAD/OPTIONS) 以外は `Origin` が `PUBLIC_ORIGIN` と完全一致しなければ 403。欠落も 403。
 - ws-gateway: `require_origin_always` — WebSocket のアップグレードは GET だが状態を持つチャネルを開くため、メソッドに関わらず検証する。
@@ -911,3 +920,29 @@ Pub/Sub チャネル: `auth:session_revoked:v2` (セッション失効通知。a
   接続に限って信頼する (`set_real_ip_from`)。これが無いと全ユーザーが cloudflared の 1 アドレスに集約される。
 - `Strict-Transport-Security` は HTTPS 経由 (`X-Forwarded-Proto: https`) の応答にのみ付与 (1 年, `includeSubDomains`, preload なし)。`server_tokens off`。
 - セキュリティヘッダ (CSP, HSTS, `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`) は `nginx/security-headers.conf` に置き、**`add_header` を持つすべての location で `include` する**。nginx は同一階層に `add_header` が 1 つでもあると上位階層のものを継承しないため、`server` レベルに書くだけでは HTML と JS から消えてしまう。
+- Workers 側も同じ値を送る。`_headers` は `nginx/security-headers.conf` から生成するので、ヘッダを変えるときは nginx 側だけを直す (次節)。
+
+## フロントエンド配信 (Cloudflare Workers)
+
+SPA (`frontend/dist`) は Cloudflare Workers の Static Assets で配信し、`/api/*` は Worker を通さずオリジン (cloudflared → nginx) へ流す。
+同じホストのままなので Cookie (`__Host-`)・Origin 検証・CSP `connect-src 'self'` は変わらない。
+
+- **Worker** (`frontend/wrangler.jsonc`): Worker スクリプトの無い assets だけの Worker。`not_found_handling: "single-page-application"` で
+  未知のパスは index.html (200)。`workers_dev` / `preview_urls` は無効 (`*.workers.dev` には `/api/` が無く、`PUBLIC_ORIGIN` とも違うため)。
+  デプロイは `cd frontend && npm run deploy` (ビルド + `wrangler deploy`)。Workers Builds (Git 連携) を使う場合はルートディレクトリ `frontend`、
+  ビルド `npm run build`、デプロイ `npx wrangler deploy`。
+- **ルート** (ダッシュボードの Workers Routes。リポジトリ外の設定):
+  1. `<host>/*` → `hrmonitor-frontend`
+  2. `<host>/api/*` → **Worker なし (None)**。必須。無いと assets の SPA フォールバックが `/api/...` にも index.html (200) を返し、
+     API・WebSocket・OAuth コールバックがすべて壊れる
+  3. `<host>/healthz` → Worker なし (外部から死活監視する場合)。無いと SPA の HTML が 200 で返る
+  - より具体的なパターンが優先される。Custom Domain ではなく Route で割り当てること (Custom Domain は Worker がオリジンになり、
+    除外ルートでオリジンへ流せない)。DNS はトンネルの CNAME (Proxied) のまま。
+  - 確認: `curl -sI https://<host>/api/auth/session` が `401` + `application/json` (HTML なら除外ルートが効いていない)。
+- **ヘッダ**: `dist/_headers` は Vite のビルド (`frontend/build/workers-headers.ts`) が `nginx/security-headers.conf` の `add_header` 行と
+  `nginx.conf` の `$hsts` (https の値) から毎回生成する。**ヘッダの元は nginx 側の 1 か所だけ**。読めない行や未知の変数があればビルドが失敗し、
+  vitest が生成結果と nginx の値の一致を検査する。Cache-Control は nginx の location と同じ: `/assets/*` は 1 年 `immutable`、
+  `public/` のハッシュ無しファイルは `no-cache`、それ以外 (index.html と全クライアントルート) は `no-store`。
+  `_headers` は request path で照合され、規則はパスのバイト順に適用されるので、`/*` の `no-store` を狭い規則が `! Cache-Control` で外して置き換える。
+- nginx イメージのビルドでは `_headers` を消す (nginx は同じヘッダを自分で付ける)。CI は `wrangler deploy --dry-run` で設定とアップロード内容を検査する。
+- Cloudflare Access でホストを保護している場合も Worker の前で効くので、SPA の配信も従来どおり Access の内側。

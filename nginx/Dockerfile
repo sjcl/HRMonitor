@@ -1,5 +1,9 @@
 # Build the SPA, then serve it as static files.
 #
+# In production the SPA is served by Cloudflare Workers (frontend/wrangler.jsonc)
+# and only /api/* reaches this nginx. It still serves dist/ for local
+# `docker compose up` and for requests that reach the origin directly.
+#
 # Node appears only in this build stage: the runtime image is nginx plus a
 # directory of assets, so no Node process exists in production. This replaces
 # the previous arrangement, where a Next.js server ran alongside nginx and
@@ -15,7 +19,11 @@ COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 
 COPY frontend/ ./
-RUN npm run build
+# The build generates dist/_headers (Cloudflare Workers) from these two files,
+# read as ../nginx relative to the frontend directory. nginx sets the same
+# headers itself, so the generated file is dropped from this image.
+COPY nginx/nginx.conf nginx/security-headers.conf /nginx/
+RUN npm run build && rm dist/_headers
 
 FROM nginx:alpine
 RUN rm /etc/nginx/conf.d/default.conf
