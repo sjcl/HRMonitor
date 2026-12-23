@@ -2,11 +2,11 @@ import { fileURLToPath, URL } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vitest/config";
-import { buildWorkersHeaders } from "./build/workers-headers.ts";
+import { buildWorkersHeaders } from "./build/headers.ts";
 
 /**
  * Emits `_headers` for Cloudflare Workers Static Assets (wrangler.jsonc).
- * Generated from nginx/security-headers.conf on every build, so the headers
+ * Generated from config/security-headers.json on every build, so the headers
  * the Worker sends cannot drift from the ones nginx sends.
  */
 function workersHeaders(): Plugin {

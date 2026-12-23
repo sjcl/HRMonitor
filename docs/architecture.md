@@ -919,8 +919,8 @@ Pub/Sub チャネル: `auth:session_revoked:v2` (セッション失効通知。a
   `/api/ingest/` 5 req/秒 (burst 10, `client_max_body_size 16k`)、`/api/ws/` 同時接続 10。クライアント IP は cloudflared 経由の `CF-Connecting-IP` を、プライベートアドレスからの
   接続に限って信頼する (`set_real_ip_from`)。これが無いと全ユーザーが cloudflared の 1 アドレスに集約される。
 - `Strict-Transport-Security` は HTTPS 経由 (`X-Forwarded-Proto: https`) の応答にのみ付与 (1 年, `includeSubDomains`, preload なし)。`server_tokens off`。
-- セキュリティヘッダ (CSP, HSTS, `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`) は `nginx/security-headers.conf` に置き、**`add_header` を持つすべての location で `include` する**。nginx は同一階層に `add_header` が 1 つでもあると上位階層のものを継承しないため、`server` レベルに書くだけでは HTML と JS から消えてしまう。
-- Workers 側も同じ値を送る。`_headers` は `nginx/security-headers.conf` から生成するので、ヘッダを変えるときは nginx 側だけを直す (次節)。
+- セキュリティヘッダは `config/security-headers.json` で管理する。nginx は同じ階層に `add_header` があると上位の設定を継承しないため、**`add_header` を持つすべての location で生成済みの `/etc/nginx/security-headers.conf` を include する**。
+- CSP の `img-src` は Discord のアバター、`style-src 'unsafe-inline'` は Recharts の SVG 用。`connect-src 'self'` で同一ホストの API と WebSocket に限定する。
 
 ## フロントエンド配信 (Cloudflare Workers)
 
@@ -939,10 +939,12 @@ SPA (`frontend/dist`) は Cloudflare Workers の Static Assets で配信し、`/
   - より具体的なパターンが優先される。Custom Domain ではなく Route で割り当てること (Custom Domain は Worker がオリジンになり、
     除外ルートでオリジンへ流せない)。DNS はトンネルの CNAME (Proxied) のまま。
   - 確認: `curl -sI https://<host>/api/auth/session` が `401` + `application/json` (HTML なら除外ルートが効いていない)。
-- **ヘッダ**: `dist/_headers` は Vite のビルド (`frontend/build/workers-headers.ts`) が `nginx/security-headers.conf` の `add_header` 行と
-  `nginx.conf` の `$hsts` (https の値) から毎回生成する。**ヘッダの元は nginx 側の 1 か所だけ**。読めない行や未知の変数があればビルドが失敗し、
-  vitest が生成結果と nginx の値の一致を検査する。Cache-Control は nginx の location と同じ: `/assets/*` は 1 年 `immutable`、
+- **ヘッダ**は `frontend/build/headers.ts` が共通 JSON から生成する。Vite は `dist/_headers` を出力し、nginx イメージのビルドでは
+  `generate-nginx.ts` が公開ディレクトリの外に `security-headers.conf` と HTTPS 時だけ HSTS を有効にする `hsts.conf` を出力する。
+  Cache-Control は配信環境ごとに設定する。`/assets/*` は 1 年 `immutable`、
   `public/` のハッシュ無しファイルは `no-cache`、それ以外 (index.html と全クライアントルート) は `no-store`。
   `_headers` は request path で照合され、規則はパスのバイト順に適用されるので、`/*` の `no-store` を狭い規則が `! Cache-Control` で外して置き換える。
-- nginx イメージのビルドでは `_headers` を消す (nginx は同じヘッダを自分で付ける)。CI は `wrangler deploy --dry-run` で設定とアップロード内容を検査する。
+- nginx イメージには `_headers` を含めない。CI では `wrangler deploy --dry-run` に加え、nginx イメージと `wrangler dev` を起動し、
+  `frontend/build/compare-headers.ts` で SPA、アイコン、JS、CSS の実レスポンスを共通 JSON とキャッシュ要件に照らして検査する。
+  nginx には `X-Forwarded-Proto: https` を送り、通常の HTTP では HSTS が付かないことも確認する。
 - Cloudflare Access でホストを保護している場合も Worker の前で効くので、SPA の配信も従来どおり Access の内側。

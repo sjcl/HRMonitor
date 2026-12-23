@@ -148,9 +148,8 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 - Vite 8, React 19, TypeScript 6 — **SPA。本番に Node.js プロセスは無い**。本番は Cloudflare Workers Static Assets
   (`frontend/wrangler.jsonc`、`not_found_handling: single-page-application`、`npm run deploy`) が `dist/` を配信し、
   `/api/*` (と `/healthz`) はダッシュボードの Workers Route (Worker なし) でオリジンの nginx へ。nginx イメージも同じ `dist/` を持つ (ローカル / オリジン直)
-- **セキュリティヘッダの元は `nginx/security-headers.conf` だけ**。Vite ビルドのプラグイン (`frontend/build/workers-headers.ts`) が
-  `add_header` 行と `nginx.conf` の `$hsts` (https) から `dist/_headers` を生成 (Cache-Control は nginx の location と同じ)。
-  読めない行はビルド失敗、vitest が値の一致を検査。`_headers` を手で書かない
+- **セキュリティヘッダは `config/security-headers.json` で管理**。`frontend/build/headers.ts` が Workers の `dist/_headers` と
+  nginx の `security-headers.conf`・`hsts.conf` を生成。CI は nginx と wrangler dev の HTTP レスポンスでヘッダと Cache-Control を検査する
 - React Router 8 (ライブラリモード)。`ProtectedRoute` は UI 制御のみで、認可の強制は Rust 側
 - @tanstack/react-query 5 (ユーザーメタデータ取得)
 - recharts 3 (心拍グラフ)
@@ -268,7 +267,7 @@ docker compose up --build
   - `sessions` テーブルは未使用のまま残置 (削除は別 PR)
 - `hrmonitor` コンテナ (3001 / 3002 / 9090) は Docker 内部ネットワーク限定 (expose のみ、ports なし)
 - 公開ホストは 1 つ: `/*` は Cloudflare Workers (SPA)、`/api/*` は Worker を通らず cloudflared → nginx。nginx はオリジンの唯一の入口 (リバースプロキシ + SPA 配信)
-  - `add_header` は継承されないため、セキュリティヘッダは `nginx/security-headers.conf` を各 location で include する
+  - `add_header` を持つ location では生成済みの `/etc/nginx/security-headers.conf` を include する
 - cloudflared トンネルで nginx を公開
 - サービス間通信: NATS (Core NATS。心拍履歴だけ JetStream `hr.history.v1` / DLQ `hr.history.dlq.v1`)
   - `hr.received.<user_id>`: pulsoid-ingest / api-backend (ingest API) → ws-gateway (心拍データ、WS broadcast 用。サブジェクトは `subjects::hr_received_for` で組み立てる)

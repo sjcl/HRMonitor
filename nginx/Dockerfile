@@ -19,16 +19,13 @@ COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 
 COPY frontend/ ./
-# The build generates dist/_headers (Cloudflare Workers) from these two files,
-# read as ../nginx relative to the frontend directory. nginx sets the same
-# headers itself, so the generated file is dropped from this image.
-COPY nginx/nginx.conf nginx/security-headers.conf /nginx/
-RUN npm run build && rm dist/_headers
+COPY config/security-headers.json /config/
+RUN npm run build && rm dist/_headers && node build/generate-nginx.ts
 
 FROM nginx:alpine
 RUN rm /etc/nginx/conf.d/default.conf
 COPY nginx/nginx.conf /etc/nginx/nginx.conf
-COPY nginx/security-headers.conf /etc/nginx/security-headers.conf
+COPY --from=builder /app/security-headers.conf /app/hsts.conf /etc/nginx/
 # Upstream addresses, rendered at start into /etc/nginx/conf.d/ by the image's
 # envsubst entrypoint step. The defaults target the single `hrmonitor all`
 # container; set API_UPSTREAM / WS_UPSTREAM to route to split role containers.

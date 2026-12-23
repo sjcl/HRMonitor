@@ -186,6 +186,7 @@ docker compose -f docker-compose.yml --profile prod up --build
 
 ```bash
 cd frontend
+npm ci
 npx wrangler login   # 初回のみ
 npm run deploy       # ビルド (dist/_headers も生成) + wrangler deploy
 ```
@@ -199,7 +200,7 @@ Cloudflare ダッシュボードの Workers Routes で、同じホストに次�
 | `<host>/healthz` | なし (None) — 外部から死活監視する場合 |
 
 `curl -sI https://<host>/api/auth/session` が `401` (JSON) なら設定済みです。HTML が返る場合は `/api/*` の除外ルートが効いていません。
-セキュリティヘッダは `nginx/security-headers.conf` が唯一の元で、ビルドが Workers 用の `_headers` を生成します (docs/architecture.md「フロントエンド配信 (Cloudflare Workers)」)。
+セキュリティヘッダは `config/security-headers.json` で管理します。ビルド時に nginx と Workers の設定を生成し、CI で両方の HTTP レスポンスを検査します。
 
 ### 4. ローカル開発
 
