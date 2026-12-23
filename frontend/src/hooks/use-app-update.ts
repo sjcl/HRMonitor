@@ -1,8 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef } from "react";
 import { useLocation } from "react-router";
-import { AUTH_PROXY_REDIRECT } from "@/lib/http";
-import { onPageReturn, RETURN_INTERVAL_MS } from "@/lib/page-return";
+import { AUTH_PROXY_REDIRECT, isAuthProxyRedirect } from "@/lib/http";
+import { onPageReturn, reloadOnReturn } from "@/lib/page-return";
 
 /** The hashed files a document loads, or `null` for a dev or foreign page. */
 export function buildId(doc: Document): string | null {
@@ -12,20 +12,20 @@ export function buildId(doc: Document): string | null {
   return `${script.getAttribute("src")}|${css?.getAttribute("href") ?? ""}`;
 }
 
-/** Build served right now; `null` if it cannot be told (offline, proxy login). */
+/**
+ * Build served right now; `null` if the answer is not our page (a proxy's
+ * login). Rejects when the server cannot be reached, so it is tried again.
+ */
 async function fetchBuildId(): Promise<string | null> {
-  try {
-    const res = await fetch("/", {
-      cache: "no-store",
-      redirect: AUTH_PROXY_REDIRECT,
-    });
-    if (!res.ok) return null;
-    return buildId(
-      new DOMParser().parseFromString(await res.text(), "text/html"),
-    );
-  } catch {
-    return null;
-  }
+  const res = await fetch("/", {
+    cache: "no-store",
+    redirect: AUTH_PROXY_REDIRECT,
+  });
+  if (isAuthProxyRedirect(res)) return null;
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return buildId(
+    new DOMParser().parseFromString(await res.text(), "text/html"),
+  );
 }
 
 /** Pages whose unsaved input (or one-time token) a reload would throw away. */
@@ -65,26 +65,23 @@ export function useAppUpdate() {
   }, [queryClient]);
 
   useEffect(() => {
-    let lastCheck = 0; // performance.now() time base: the page load
-    let cancelled = false;
-    const unsubscribe = onPageReturn(async () => {
-      if (outdated.current) {
+    const running = buildId(document);
+    if (!running) return;
+    const loadedAt = Date.now();
+    // Already known to be outdated, but put off.
+    const stopWaiting = onPageReturn(reloadIfSafe);
+    const stopChecking = reloadOnReturn(
+      fetchBuildId,
+      (served) => {
+        if (!served || served === running) return;
+        outdated.current = true;
         reloadIfSafe();
-        return;
-      }
-      const now = performance.now();
-      if (now - lastCheck < RETURN_INTERVAL_MS) return;
-      lastCheck = now;
-      const running = buildId(document);
-      if (!running) return;
-      const served = await fetchBuildId();
-      if (cancelled || !served || served === running) return;
-      outdated.current = true;
-      reloadIfSafe();
-    });
+      },
+      () => loadedAt,
+    );
     return () => {
-      cancelled = true;
-      unsubscribe();
+      stopWaiting();
+      stopChecking();
     };
   }, [reloadIfSafe]);
 
