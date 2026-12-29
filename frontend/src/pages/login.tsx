@@ -7,6 +7,7 @@ import {
   startDiscordLogin,
   useCurrentUser,
 } from "../lib/auth";
+import { APP_NAME, pageTitle } from "../lib/brand";
 
 /**
  * Only same-origin absolute paths are handed back to the server.
@@ -29,7 +30,7 @@ export function LoginPage() {
   const { data: user, isPending } = useCurrentUser();
 
   useEffect(() => {
-    document.title = "ログイン | HR Monitor";
+    document.title = pageTitle("ログイン");
   }, []);
 
   // Already signed in — nothing to do here.
@@ -40,7 +41,7 @@ export function LoginPage() {
       <div className="flex flex-col items-center text-center">
         <Logo compact className="[&>span]:size-11 [&_svg]:size-6" />
         <h1 className="mt-5 text-2xl font-semibold tracking-tight">
-          HR Monitor
+          {APP_NAME}
         </h1>
         <p className="mt-1.5 text-sm text-muted-foreground">
           心拍数をリアルタイムに記録・共有

@@ -2,6 +2,7 @@ import { fileURLToPath, URL } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vitest/config";
+import { appName } from "./build/brand.ts";
 import { buildWorkersHeaders } from "./build/headers.ts";
 
 /**
@@ -25,6 +26,23 @@ function workersHeaders(): Plugin {
   };
 }
 
+/**
+ * Puts the service name from config/brand.json into index.html (`%APP_NAME%`)
+ * while Vite transforms the page, in dev and build alike. The app reads the
+ * same value through `__APP_NAME__` (`define` below, see src/lib/brand.ts).
+ */
+function brandHtml(name: string): Plugin {
+  return {
+    name: "hrmonitor-brand-html",
+    transformIndexHtml: {
+      order: "pre",
+      handler: (html) => html.replaceAll("%APP_NAME%", name),
+    },
+  };
+}
+
+const APP_NAME = appName();
+
 // In production a Cloudflare Worker serves `dist/` (wrangler.jsonc) and a
 // Workers Route sends `/api/*` past it to the origin (nginx), so the browser
 // only ever sees one origin and no build-time API base URL is needed. nginx
@@ -32,7 +50,10 @@ function workersHeaders(): Plugin {
 // below reproduces that same-origin arrangement against locally running
 // services, which keeps cookie behaviour identical between dev and prod.
 export default defineConfig({
-  plugins: [react(), tailwindcss(), workersHeaders()],
+  plugins: [react(), tailwindcss(), workersHeaders(), brandHtml(APP_NAME)],
+  define: {
+    __APP_NAME__: JSON.stringify(APP_NAME),
+  },
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),

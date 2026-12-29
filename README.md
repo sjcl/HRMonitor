@@ -202,6 +202,8 @@ Cloudflare ダッシュボードの Workers Routes で、同じホストに次�
 `curl -sI https://<host>/api/auth/session` が `401` (JSON) なら設定済みです。HTML が返る場合は `/api/*` の除外ルートが効いていません。
 セキュリティヘッダは `config/security-headers.json` で管理します。ビルド時に nginx と Workers の設定を生成し、CI で両方の HTTP レスポンスを検査します。
 
+サービスの表示名 (タイトル・ロゴ横の文字・ページタイトル) は `config/brand.json` の `name` で変更できます。ビルド時に SPA に埋め込まれます。
+
 ### 4. ローカル開発
 
 ```bash

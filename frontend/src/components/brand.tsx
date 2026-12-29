@@ -1,5 +1,6 @@
 import { HeartPulse } from "lucide-react";
 import type { ReactNode } from "react";
+import { APP_NAME } from "@/lib/brand";
 import { cn } from "@/lib/utils";
 
 export function Logo({
@@ -19,7 +20,7 @@ export function Logo({
       <span className="flex size-7 items-center justify-center rounded-lg bg-brand/15 ring-1 ring-brand/30">
         <HeartPulse className="size-4 text-rose-400" aria-hidden="true" />
       </span>
-      {!compact && <span>HR Monitor</span>}
+      {!compact && <span>{APP_NAME}</span>}
     </span>
   );
 }
