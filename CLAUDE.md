@@ -150,6 +150,9 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
   `/api/*` (と `/healthz`) はダッシュボードの Workers Route (Worker なし) でオリジンの nginx へ。nginx イメージも同じ `dist/` を持つ (ローカル / オリジン直)
 - **セキュリティヘッダは `config/security-headers.json` で管理**。`frontend/build/headers.ts` が Workers の `dist/_headers` と
   nginx の `security-headers.conf`・`hsts.conf` を生成。CI は nginx と wrangler dev の HTTP レスポンスでヘッダと Cache-Control を検査する
+- **サービス表示名は `config/brand.json` の `name` だけ**。`vite.config.ts` が `define` (`__APP_NAME__` → `src/lib/brand.ts` の `APP_NAME` / `pageTitle`) と
+  index.html の `%APP_NAME%` (`transformIndexHtml`) に渡す。画面の文言に名前を直書きしないこと。`hrmonitor` (crate・Compose サービス・DB・Cookie 名・`hrm_`) は
+  コード名として固定 (変えると既存のログインやデータに影響するため設定化しない)
 - React Router 8 (ライブラリモード)。`ProtectedRoute` は UI 制御のみで、認可の強制は Rust 側
 - @tanstack/react-query 5 (ユーザーメタデータ取得)
 - recharts 3 (心拍グラフ)

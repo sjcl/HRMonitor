@@ -27,6 +27,7 @@ import { UserAvatar } from "../components/user-avatar";
 import { ZoneSettings } from "../components/zone-settings";
 import { getSelfUser, type HeartRateVisibility, updateUser } from "../lib/api";
 import { CURRENT_USER_KEY, useCurrentUser } from "../lib/auth";
+import { pageTitle } from "../lib/brand";
 
 const SECTIONS = [
   { id: "profile", label: "プロフィール・公開範囲", icon: UserRound },
@@ -44,7 +45,7 @@ export function SettingsPage() {
   const { hash } = useLocation();
 
   useEffect(() => {
-    document.title = "設定 | HR Monitor";
+    document.title = pageTitle("設定");
   }, []);
 
   // React Router does not scroll to #fragments; links like

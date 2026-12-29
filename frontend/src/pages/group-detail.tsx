@@ -44,6 +44,7 @@ import { useNow } from "../hooks/use-now";
 import { useRefreshOnReturn } from "../hooks/use-refresh-on-return";
 import { ApiError, getSelfUser } from "../lib/api";
 import { CURRENT_USER_KEY, useCurrentUser } from "../lib/auth";
+import { pageTitle } from "../lib/brand";
 import { formatClock } from "../lib/dates";
 import { formatStaleAge, isStale } from "../lib/freshness";
 import {
@@ -117,7 +118,7 @@ export function GroupDetailPage() {
     : "";
 
   useEffect(() => {
-    if (title) document.title = `${title} | HR Monitor`;
+    if (title) document.title = pageTitle(title);
   }, [title]);
 
   const memberColors = useMemberColors(group?.members ?? []);

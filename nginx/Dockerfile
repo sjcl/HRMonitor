@@ -19,7 +19,7 @@ COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 
 COPY frontend/ ./
-COPY config/security-headers.json /config/
+COPY config/security-headers.json config/brand.json /config/
 RUN npm run build && rm dist/_headers && node build/generate-nginx.ts
 
 FROM nginx:alpine
