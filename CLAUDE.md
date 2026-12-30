@@ -48,6 +48,7 @@ docs/               仕様書 (API, アーキテクチャ, スキーマ, エー�
 
 ### Backend (api-backend)
 - Rust (edition 2024), axum 0.8, tokio, sqlx (PostgreSQL), async-nats, redis
+- Rust ツールチェーンは `backend/rust-toolchain.toml` で固定 (rustfmt / clippy 込み)。`backend/Dockerfile` の `rust:<版>-slim` と同じ版にする (CI が一致を検査、Renovate は 1 PR で両方更新)
 - DB: TimescaleDB (PostgreSQL)、マイグレーションは専用 migration crate が実行
 - Redis: latest heart rate キャッシュ (`latest_bpm:{user_id}`) + ログインセッション (`auth:session:v2:{sha256}` HASH + `auth:user_sessions:v2:{user_id}` ZSET、唯一の保存先)
 - heart_rate_records は TimescaleDB hypertable (recorded_at でパーティション、1 日 chunk)。`(user_id, recorded_at)` は UNIQUE

@@ -68,9 +68,19 @@ jobs:
           done
           docker logs nats
           exit 1
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      # The toolchain (version and components) comes from
+      # backend/rust-toolchain.toml, the same one local `cargo` uses.
+      - name: install Rust toolchain
+        run: rustup toolchain install
+      - name: rust-toolchain.toml matches the Dockerfile image
+        run: |
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          image=$(sed -n 's/^FROM rust:\([^ ]*\)-slim AS builder$/\1/p' Dockerfile)
+          echo "rust-toolchain.toml: $toolchain, Dockerfile: $image"
+          if [ -z "$toolchain" ] || [ "$toolchain" != "$image" ]; then
+            echo "backend/rust-toolchain.toml and backend/Dockerfile pin different Rust versions" >&2
+            exit 1
+          fi
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
@@ -132,7 +142,9 @@ jobs:
           echo "old=$old" >> "$GITHUB_OUTPUT"
           echo "new=$new" >> "$GITHUB_OUTPUT"
           echo "TimescaleDB image: $old -> $new"
-      - uses: dtolnay/rust-toolchain@stable
+      - name: install Rust toolchain
+        working-directory: backend
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend

@@ -4,7 +4,7 @@
 #
 # Every workspace member is a real crate here, so there are no stub sources to
 # fake the workspace graph, and one `cargo build` produces the only binary.
-FROM rust:1.100-slim AS builder
+FROM rust:1.100.1-slim AS builder
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./

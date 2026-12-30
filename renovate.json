@@ -3,7 +3,24 @@
   "extends": [
     "config:recommended"
   ],
+  "customManagers": [
+    {
+      "description": "backend/rust-toolchain.toml follows the official rust image tags, so it moves with the backend/Dockerfile builder image.",
+      "customType": "regex",
+      "managerFilePatterns": ["/(^|/)rust-toolchain\\.toml$/"],
+      "matchStrings": ["channel = \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "docker"
+    }
+  ],
   "packageRules": [
+    {
+      "description": "Rust toolchain: the Dockerfile builder image (rust:<version>-slim) and backend/rust-toolchain.toml move in one PR. CI fails when they differ.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["rust"],
+      "groupName": "Rust toolchain",
+      "labels": ["rust-toolchain"]
+    },
     {
       "description": "TimescaleDB image (docker-compose.yml timescaledb + timescaledb-upgrade, and the CI service) moves in one PR. Tags are <timescaledb>-pg<postgres>: the PostgreSQL major is the compatibility part, so a pg major change is never proposed (it needs pg_upgrade or dump/restore, not a tag bump), and pre-release tags do not match.",
       "matchDatasources": ["docker"],

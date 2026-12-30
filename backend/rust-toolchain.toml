@@ -1,0 +1,8 @@
+# Rust toolchain for every `cargo` run under backend/ (rustup reads this file).
+# Keep `channel` equal to the builder image tag in backend/Dockerfile
+# (rust:<channel>-slim). CI fails when the two differ, and Renovate updates
+# both in one PR (renovate.json "Rust toolchain").
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
