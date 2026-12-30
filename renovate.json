@@ -3,9 +3,12 @@
   "extends": [
     "config:recommended"
   ],
+  "rust-toolchain": {
+    "enabled": false
+  },
   "customManagers": [
     {
-      "description": "backend/rust-toolchain.toml follows the official rust image tags, so it moves with the backend/Dockerfile builder image.",
+      "description": "backend/rust-toolchain.toml follows the official rust image tags (docker datasource), not the built-in rust-toolchain manager (rust-version datasource, disabled above): a Rust release can land before its rust:<version>-slim image, and the toolchain file must never get ahead of the Dockerfile.",
       "customType": "regex",
       "managerFilePatterns": ["/(^|/)rust-toolchain\\.toml$/"],
       "matchStrings": ["channel = \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""],
