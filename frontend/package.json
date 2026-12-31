@@ -16,7 +16,7 @@
     "preview:workers": "npm run build && wrangler dev"
   },
   "dependencies": {
-    "@fontsource-variable/inter": "6.0.1",
+    "@fontsource-variable/inter": "6.0.2",
     "@tanstack/react-query": "5.109.0",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
