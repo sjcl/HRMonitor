@@ -3,6 +3,6 @@
 # (rust:<channel>-slim). CI fails when the two differ, and Renovate updates
 # both in one PR (renovate.json "Rust toolchain").
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
