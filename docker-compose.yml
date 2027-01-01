@@ -1,3 +1,9 @@
+# Pin the Compose project name. Without it, the project (and so every volume
+# name: hrmonitor_ts-data-pg18 etc.) comes from the checkout directory name,
+# and cloning the renamed repository into a new directory would start on
+# empty volumes. Changing this value detaches the existing data.
+name: hrmonitor
+
 services:
   timescaledb:
     image: timescale/timescaledb:2.32.3-pg18

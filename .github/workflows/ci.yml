@@ -238,6 +238,13 @@ jobs:
               exit 1
             fi
           done
+      - name: assert the Compose project name is pinned
+        run: |
+          # Volume names are <project>_<volume>. If the project name came from
+          # the checkout directory, a clone under another name (e.g. after the
+          # repository rename) would silently start on empty volumes.
+          name=$(docker compose -f docker-compose.yml config --format json | jq -r '.name')
+          [ "$name" = hrmonitor ] || { echo "docker-compose.yml must set name: hrmonitor (got $name)" >&2; exit 1; }
       - name: assert NATS keeps JetStream history on a volume
         run: |
           # Pulsoid history waits in JetStream while the database is down. Without

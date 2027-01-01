@@ -174,6 +174,9 @@ docker compose up --build
 
 http://localhost:3000 でアクセスできます。
 
+> Compose のプロジェクト名は `docker-compose.yml` の `name: hrmonitor` で固定しています。ボリューム名 (`hrmonitor_ts-data-pg18` など) は
+> クローン先のディレクトリ名に依存しないので、リポジトリ名 (HeartMux) のディレクトリに clone し直しても既存のデータをそのまま使います。
+
 ### 3. 本番環境 (Cloudflare Tunnel)
 
 ```bash
